@@ -1,0 +1,29 @@
+# Build
+build/
+
+# Generated obfuscated files
+*.obf.exe
+*.obf.dll
+*.obf.sys
+
+# Debug symbols
+*.pdb
+
+# Logs
+LOGS/
+
+# Temp files
+tmp_*.exe
+tmp_*.log
+
+# IDE
+.vs/
+*.user
+*.suo
+*.sdf
+*.opensdf
+
+# Visual Studio output
+Debug/
+Release/
+x64/

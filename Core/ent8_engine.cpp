@@ -887,8 +887,9 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
     int cnt_cff         = 0;
      int cnt_opaque      = 0;
      int cnt_dead        = 0;
-     int cnt_fake_dep    = 0;
-     int cnt_fake_ctrl   = 0;
+      int cnt_fake_dep    = 0;
+      int cnt_fake_call_graph = 0;
+      int cnt_fake_ctrl   = 0;
      int cnt_reg_pressure = 0;
      int cnt_loop_obf    = 0;
       int cnt_data_corrupt = 0;
@@ -1112,7 +1113,7 @@ int cnt_fns_done    = 0;
                 if (mba_mutate_or(func, ins)) ++cnt_mba_ops;
         }
         if (fa && func->mutateobf) {
-            if (inject_fake_call_graph(func)) ++cnt_fake_dep;
+            if (inject_fake_call_graph(func)) ++cnt_fake_call_graph;
             const uint64_t fb = (uint64_t)pe->buffer()->data();
             size_t n_instrs = func->instructions.size();
             for (size_t i = 0; i < n_instrs; ++i) {
@@ -1199,6 +1200,7 @@ int cnt_fns_done    = 0;
     dbg_log("  Opaque predicates:        %d\n",  cnt_opaque);
     dbg_log("  Dead injections:          %d\n",  cnt_dead);
     dbg_log("  Fake dependency inj:     %d\n",  cnt_fake_dep);
+    dbg_log("  Fake call graph inj:     %d\n",  cnt_fake_call_graph);
      dbg_log("  Fake ctrl dependence:     %d\n",  cnt_fake_ctrl);
      dbg_log("  Register pressure:        %d\n",  cnt_reg_pressure);
      dbg_log("  Loop obfuscations:        %d\n",  cnt_loop_obf);

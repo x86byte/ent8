@@ -139,44 +139,62 @@ bool obfuscator::inject_garbage_junk(
 bool obfuscator::inject_fake_call_graph(
     std::vector<obfuscator::function_t>::iterator& func_iter)
 {
-    if (func_iter->instructions.empty()) return false;
-    if (func_iter->instructions.size() < 4) return false;
-    if (rand() % 3 != 0) return false;
     auto& instrs = func_iter->instructions;
-    for (size_t i = 0; i < instrs.size(); i++) {
-        if (instrs[i].zyinstr.info.mnemonic == ZYDIS_MNEMONIC_RET) {
-            uint64_t fake_target = 0x41410000 + (rand() & 0xFFFF);
-            auto dead_list = get_function_dead_registers(func_iter);
-            ZydisRegister rd = dead_list.empty() ? ZYDIS_REGISTER_RAX : dead_list[0];
-            auto rd_it = lookupmap.find(rd);
-            if (rd_it == lookupmap.end()) rd_it = lookupmap.find(ZYDIS_REGISTER_RAX);
-            if (rd_it == lookupmap.end()) return false;
-            auto asmrd = rd_it->second;
-            if (!asmrd.isGpq()) return false;
-            assm.pushfq();
-            assm.push(asmrd);
-            assm.mov(asmrd, (int32_t)fake_target);
-            assm.test(asmrd, asmrd);
-            assm.pop(asmrd);
-            assm.popfq();
-            uint32_t sz = (uint32_t)code.codeSize();
-            if (sz == 0 || sz > 60) { code.reset(); code.init(rt.environment()); code.attach(&assm); continue; }
-            void* fn = nullptr;
-            asmjit::Error err = rt.add(&fn, &code);
-            code.reset(); code.init(rt.environment()); code.attach(&assm);
-            if (err != asmjit::kErrorOk || !fn) continue;
-            auto jit = disassemble_blob((void*)fn, sz);
-            if (jit.empty()) continue;
-            instruction_t nop_ins;
-            nop_ins.raw_bytes = {0x90};
-            nop_ins.reload();
-            std::vector<instruction_t> single_nop = {nop_ins};
-            auto insert_iter = instrs.begin() + i;
-            insert_iter = func_iter->instructions.insert(insert_iter, single_nop.begin(), single_nop.end());
-            return true;
+    if (instrs.empty()) return false;
+    if (instrs.size() < 4) return false;
+    if (rand() % 3 != 0) return false;
+    auto dead_list = get_function_dead_registers(func_iter);
+    if (dead_list.empty()) return false;
+    ZydisRegister rd = dead_list[rand() % (int)dead_list.size()];
+    auto rd_it = lookupmap.find(rd);
+    if (rd_it == lookupmap.end()) rd_it = lookupmap.find(ZYDIS_REGISTER_RAX);
+    if (rd_it == lookupmap.end()) return false;
+    auto asmrd = rd_it->second;
+    if (!asmrd.isGpq()) return false;
+    auto label_skip = assm.newLabel();
+    auto label_fake = assm.newLabel();
+    assm.pushfq();
+    assm.push(asmrd);
+    assm.jmp(label_skip);
+    assm.call(label_fake);
+    assm.bind(label_fake);
+    assm.pop(asmrd);
+    assm.push(asmrd);
+    assm.ret();
+    assm.bind(label_skip);
+    assm.pop(asmrd);
+    assm.popfq();
+    uint32_t sz = (uint32_t)code.codeSize();
+    if (sz == 0) {
+        code.reset(); code.init(rt.environment()); code.attach(&assm);
+        return false;
+    }
+    void* fn = nullptr;
+    asmjit::Error err = rt.add(&fn, &code);
+    code.reset(); code.init(rt.environment()); code.attach(&assm);
+    if (err != asmjit::kErrorOk || !fn) return false;
+    auto jit = disassemble_blob((void*)fn, sz);
+    if (jit.empty()) return false;
+    static const uint32_t fake_targets[] = {
+        0x41414141, 0x42424242, 0x43434343, 0x44444444,
+        0x50000000, 0x60000000, 0x70000000, 0x7FFF0000,
+    };
+    for (auto& inst : jit) {
+        if (inst.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_CALL) {
+            inst.has_relative = false;
+            inst.isjmpcall = false;
+            uint32_t fake = fake_targets[rand() % 8];
+            inst.raw_bytes[1] = (uint8_t)(fake & 0xFF);
+            inst.raw_bytes[2] = (uint8_t)((fake >> 8) & 0xFF);
+            inst.raw_bytes[3] = (uint8_t)((fake >> 16) & 0xFF);
+            inst.raw_bytes[4] = (uint8_t)((fake >> 24) & 0xFF);
+        } else {
+            inst.has_relative = false;
+            inst.isjmpcall = false;
         }
     }
-    return false;
+    instrs.insert(instrs.end(), jit.begin(), jit.end());
+    return true;
 }
 bool obfuscator::timing_obfuscation(
     std::vector<obfuscator::function_t>::iterator& func_iter,

@@ -1112,7 +1112,7 @@ int cnt_fns_done    = 0;
                 if (mba_mutate_or(func, ins)) ++cnt_mba_ops;
         }
         if (fa && func->mutateobf) {
-            //if (inject_fake_call_graph(func)) ++cnt_fake_dep;
+            if (inject_fake_call_graph(func)) ++cnt_fake_dep;
             const uint64_t fb = (uint64_t)pe->buffer()->data();
             size_t n_instrs = func->instructions.size();
             for (size_t i = 0; i < n_instrs; ++i) {

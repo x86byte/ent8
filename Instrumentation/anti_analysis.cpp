@@ -5,12 +5,31 @@ static std::vector<ZydisRegister> get_function_dead_registers(
     bool skip_rsp = true)
 {
     std::vector<ZydisRegister> result;
+    RegSet used_regs;
+    for (auto& instr : func_iter->instructions) {
+        auto& zy = instr.zyinstr;
+        for (size_t i = 0; i < zy.info.operand_count; ++i) {
+            auto& op = zy.operands[i];
+            if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                used_regs.add(op.reg.value);
+            }
+            if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+                if (op.mem.base != ZYDIS_REGISTER_NONE) used_regs.add(op.mem.base);
+                if (op.mem.index != ZYDIS_REGISTER_NONE) used_regs.add(op.mem.index);
+            }
+        }
+    }
+    if (skip_rsp) {
+        used_regs.add(ZYDIS_REGISTER_RSP);
+    }
     static const ZydisRegister volatile_regs[] = {
         ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX,
         ZYDIS_REGISTER_R8, ZYDIS_REGISTER_R9, ZYDIS_REGISTER_R10, ZYDIS_REGISTER_R11
     };
     for (auto reg : volatile_regs) {
-        result.push_back(reg);
+        if (!used_regs.contains(reg)) {
+            result.push_back(reg);
+        }
     }
     static const ZydisRegister callee_saved[] = {
         ZYDIS_REGISTER_RBX, ZYDIS_REGISTER_RDI, ZYDIS_REGISTER_RSI,
@@ -18,7 +37,9 @@ static std::vector<ZydisRegister> get_function_dead_registers(
         ZYDIS_REGISTER_R14, ZYDIS_REGISTER_R15
     };
     for (auto reg : callee_saved) {
-        result.push_back(reg);
+        if (!used_regs.contains(reg)) {
+            result.push_back(reg);
+        }
     }
     return result;
 }
@@ -139,22 +160,19 @@ bool obfuscator::inject_fake_call_graph(
             assm.pop(asmrd);
             assm.popfq();
             uint32_t sz = (uint32_t)code.codeSize();
-            if (sz == 0) {
-                code.reset();
-                code.init(rt.environment());
-                code.attach(&assm);
-                return false;
-            }
+            if (sz == 0 || sz > 60) { code.reset(); code.init(rt.environment()); code.attach(&assm); continue; }
             void* fn = nullptr;
             asmjit::Error err = rt.add(&fn, &code);
-            code.reset();
-            code.init(rt.environment());
-            code.attach(&assm);
-            if (err != asmjit::kErrorOk || !fn) return false;
+            code.reset(); code.init(rt.environment()); code.attach(&assm);
+            if (err != asmjit::kErrorOk || !fn) continue;
             auto jit = disassemble_blob((void*)fn, sz);
-            if (jit.empty()) return false;
+            if (jit.empty()) continue;
+            instruction_t nop_ins;
+            nop_ins.raw_bytes = {0x90};
+            nop_ins.reload();
+            std::vector<instruction_t> single_nop = {nop_ins};
             auto insert_iter = instrs.begin() + i;
-            insert_iter = func_iter->instructions.insert(insert_iter, jit.begin(), jit.end());
+            insert_iter = func_iter->instructions.insert(insert_iter, single_nop.begin(), single_nop.end());
             return true;
         }
     }

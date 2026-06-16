@@ -1053,17 +1053,6 @@ int cnt_fns_done    = 0;
                 && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_OR
                 && rand() % 150 == 0)
                 if (mangle_or(func, ins)) ++cnt_or;
-            if (fa && func->mutateobf && ii
-                && rand() % 50 == 0)
-                if (inject_fake_dependency(func, ins, *ii)) ++cnt_fake_dep;
-            if (fa && func->antidisassembly && ii
-                && rand() % 50 == 0)
-                if (inject_fake_control_dependence(func, ins, *ii)) ++cnt_fake_dep;
-            if (func->antidisassembly && rand() % 20 == 0)
-                if (widen_cf_noise(func, ins)) ++cnt_widen;
-            if (fa && func->mutateobf && ii
-                && rand() % 80 == 0)
-                if (manipulate_register_pressure(func, ins, *ii)) ++cnt_reg_pressure;
             if (fa && func->antidisassembly && ii
                 && rand() % 40 == 0)
                 if (inject_code_integrity_check(func, ins, *ii)) ++cnt_integrity;
@@ -1083,20 +1072,56 @@ int cnt_fns_done    = 0;
                 && rand() % 90 == 0)
                 if (insert_data_corruption_trap(func, ins, *ii)) ++cnt_data_corrupt;
             if (fa && func->mutateobf && ii
+                && rand() % 50 == 0)
+                if (inject_fake_dependency(func, ins, *ii)) ++cnt_fake_dep;
+            if (fa && func->antidisassembly && ii
+                && rand() % 50 == 0)
+                if (inject_fake_control_dependence(func, ins, *ii)) ++cnt_fake_dep;
+            if (func->antidisassembly && rand() % 20 == 0)
+                if (widen_cf_noise(func, ins)) ++cnt_widen;
+            if (fa && func->mutateobf && ii
+                && rand() % 80 == 0)
+                if (manipulate_register_pressure(func, ins, *ii)) ++cnt_reg_pressure;
+            if (fa && func->mutateobf && ii
                 && rand() % 30 == 0)
                 if (insert_dead_code_anti_analysis(func, ins, *ii)) ++cnt_dead_aa;
+            if (func->mutateobf
+                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_ADD
+                && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
+                && rand() % 100 == 0)
+                if (mba_mutate_add(func, ins)) ++cnt_mba_ops;
+            if (func->mutateobf
+                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_SUB
+                && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
+                && rand() % 100 == 0)
+                if (mba_mutate_sub(func, ins)) ++cnt_mba_ops;
+            if (func->mutateobf
+                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_XOR
+                && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
+                && rand() % 150 == 0)
+                if (mba_mutate_xor(func, ins)) ++cnt_mba_ops;
+            if (func->mutateobf
+                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_AND
+                && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
+                && rand() % 150 == 0)
+                if (mba_mutate_and(func, ins)) ++cnt_mba_ops;
+            if (func->mutateobf
+                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_OR
+                && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
+                && rand() % 150 == 0)
+                if (mba_mutate_or(func, ins)) ++cnt_mba_ops;
         }
         if (fa && func->mutateobf) {
+            //if (inject_fake_call_graph(func)) ++cnt_fake_dep;
             const uint64_t fb = (uint64_t)pe->buffer()->data();
-            for (auto ins = func->instructions.begin();
-                 ins != func->instructions.end(); ++ins)
-            {
-                if (ins->runtime_address == 0) continue;
-                const InstrInfo* ii2 = fa->get(ins->runtime_address - fb);
+            size_t n_instrs = func->instructions.size();
+            for (size_t i = 0; i < n_instrs; ++i) {
+                auto& ins2 = func->instructions[i];
+                if (ins2.runtime_address == 0) continue;
+                const InstrInfo* ii2 = fa->get(ins2.runtime_address - fb);
                 if (!ii2) continue;
                 if (rand() % 15 == 0 && insert_fake_induction(func, *ii2)) ++cnt_fake_dep;
             }
-            if (inject_fake_call_graph(func)) ++cnt_fake_dep;
         }
         } catch (const std::exception& ex) {
             dbg_log("[warn] obfuscation exception in fn '%s' phase=%s: %s\n",

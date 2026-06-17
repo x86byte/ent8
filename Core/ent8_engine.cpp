@@ -1036,23 +1036,23 @@ int cnt_fns_done    = 0;
                 if (obfuscate_loop_instr(func, ins, *ii)) ++cnt_loop_obf;
             if (func->mutateobf
                 && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_MOV
-                && rand() % 150 == 0)
+                && rand() % 2 == 0)
                 if (mangle_mov(func, ins)) ++cnt_mov;
             if (func->leaobf
                 && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_LEA
-                && rand() % 100 == 0)
+                && rand() % 2 == 0)
                 if (mangle_lea(func, ins)) ++cnt_lea;
             if (func->mutateobf
                 && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_XOR
-                && rand() % 150 == 0)
+                && rand() % 2 == 0)
                 if (mangle_xor(func, ins)) ++cnt_xor;
             if (func->mutateobf
                 && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_AND
-                && rand() % 150 == 0)
+                && rand() % 2 == 0)
                 if (mangle_and(func, ins)) ++cnt_and;
             if (func->mutateobf
                 && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_OR
-                && rand() % 150 == 0)
+                && rand() % 2 == 0)
                 if (mangle_or(func, ins)) ++cnt_or;
             if (fa && func->antidisassembly && ii
                 && rand() % 40 == 0)
@@ -1089,27 +1089,27 @@ int cnt_fns_done    = 0;
             if (func->mutateobf
                 && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_ADD
                 && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
-                && rand() % 100 == 0)
+                && rand() % 2 == 0)
                 if (mba_mutate_add(func, ins)) ++cnt_mba_ops;
             if (func->mutateobf
                 && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_SUB
                 && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
-                && rand() % 100 == 0)
+                && rand() % 2 == 0)
                 if (mba_mutate_sub(func, ins)) ++cnt_mba_ops;
             if (func->mutateobf
                 && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_XOR
                 && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
-                && rand() % 150 == 0)
+                && rand() % 2 == 0)
                 if (mba_mutate_xor(func, ins)) ++cnt_mba_ops;
             if (func->mutateobf
                 && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_AND
                 && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
-                && rand() % 150 == 0)
+                && rand() % 2 == 0)
                 if (mba_mutate_and(func, ins)) ++cnt_mba_ops;
             if (func->mutateobf
                 && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_OR
                 && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
-                && rand() % 150 == 0)
+                && rand() % 2 == 0)
                 if (mba_mutate_or(func, ins)) ++cnt_mba_ops;
         }
         if (fa && func->mutateobf) {

@@ -921,7 +921,15 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
      int cnt_anti_disasm = 0;
      int cnt_push_expand  = 0;
      int cnt_pop_expand   = 0;
-     int cnt_shuffle     = 0;
+     int cnt_shuffle        = 0;
+     int cnt_junk_splice   = 0;
+     int cnt_interleave        = 0;
+     int cnt_anti_decompile   = 0;
+     int cnt_cmov             = 0;
+     int cnt_division_opaque  = 0;
+     int cnt_advanced_opaque  = 0;
+     int cnt_branch_poison    = 0;
+     int cnt_spurious_seh     = 0;
 int cnt_fns_done    = 0;
     dbg_log("[dbg] obfuscation loop: starting (%zu functions)\n", functions.size());
     for (auto func = functions.begin(); func != functions.end(); ++func) {
@@ -1072,6 +1080,7 @@ int cnt_fns_done    = 0;
             if (fa && func->antidisassembly && ii
                 && rand() % 90 == 0)
                 if (insert_data_corruption_trap(func, ins, *ii)) ++cnt_data_corrupt;
+
             if (fa && func->mutateobf && ii
                 && rand() % 50 == 0)
                 if (inject_fake_dependency(func, ins, *ii)) ++cnt_fake_dep;
@@ -1111,6 +1120,20 @@ int cnt_fns_done    = 0;
                 && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
                 && rand() % 2 == 0)
                 if (mba_mutate_or(func, ins)) ++cnt_mba_ops;
+            // NEW transforms (disabled for testing)
+            if (func->antidisassembly && rand() % 8 == 0)
+                if (splice_junk(func, ins)) ++cnt_junk_splice;
+            if (func->antidisassembly && rand() % 20 == 0)
+                if (interleave_instructions(func, ins)) ++cnt_interleave;
+            if (func->mutateobf && rand() % 30 == 0) {
+                if (transform_to_cmov(func, ins)) ++cnt_cmov;
+            }
+            if (fa && func->mutateobf && ii && rand() % 30 == 0)
+                if (insert_division_opaque(func, ins, *ii)) ++cnt_division_opaque;
+            if (fa && func->mutateobf && ii && rand() % 40 == 0)
+                if (insert_advanced_opaque(func, ins, *ii)) ++cnt_advanced_opaque;
+            if (fa && func->antidisassembly && ii && rand() % 50 == 0)
+                if (insert_branch_predictor_poison(func, ins, *ii)) ++cnt_branch_poison;
         }
         if (fa && func->mutateobf) {
             if (inject_fake_call_graph(func)) ++cnt_fake_call_graph;
@@ -1157,6 +1180,17 @@ int cnt_fns_done    = 0;
         if (shuffle_basic_blocks(func, fa)) ++cnt_shuffle;
     }
     dbg_log("[dbg] shuffle_basic_blocks: %d functions shuffled\n", cnt_shuffle);
+
+    // Post-loop per-function transforms
+    for (auto func = functions.begin(); func != functions.end(); ++func) {
+        if (func->has_jumptables) continue;
+        const FuncAnalysis* fa = nullptr;
+        {
+            auto it = func_analyses.find(func->func_id);
+            if (it != func_analyses.end()) fa = &it->second;
+        }
+
+    }
 
     dbg_log("[dbg] patch_vmcode: starting...\n"); fflush(stdout);
     if (!patch_vmcode(sec_code))
@@ -1226,6 +1260,13 @@ int cnt_fns_done    = 0;
     dbg_log("  Anti-disasm tricks:     %d\n", cnt_anti_disasm);
     dbg_log("  PUSH expansions:        %d\n", cnt_push_expand);
     dbg_log("  POP  expansions:        %d\n", cnt_pop_expand);
+    dbg_log("  Junk splices (NEW):     %d\n", cnt_junk_splice);
+    dbg_log("  Interleave (NEW):       %d\n", cnt_interleave);
+    dbg_log("  CMOV transforms:        %d\n", cnt_cmov);
+    dbg_log("  Division opaque:        %d\n", cnt_division_opaque);
+    dbg_log("  Advanced opaque:        %d\n", cnt_advanced_opaque);
+    dbg_log("  Branch poison:          %d\n", cnt_branch_poison);
+    dbg_log("  Anti decompile:         %d\n", cnt_anti_decompile);
 }
 uint32_t obfuscator::get_added_size() { return total_size_used; }
 std::vector<obfuscator::instruction_t>
@@ -1458,357 +1499,6 @@ bool obfuscator::insert_fake_induction(
     insert_pos = func_iter->instructions.insert(insert_pos, jit.begin(), jit.end());
     return true;
 }
-bool obfuscator::scatter_gather_obfuscate(
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
-    if (instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_MOV &&
-        instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_LEA)
-        return false;
-    int mem_op_idx = -1;
-    for (int i = 0; i < ZYDIS_MAX_OPERAND_COUNT; i++) {
-        if (instr_iter->zyinstr.operands[i].type == ZYDIS_OPERAND_TYPE_MEMORY) {
-            mem_op_idx = i;
-            break;
-        }
-    }
-    if (mem_op_idx == -1) return false;
-    const auto& mem_op = instr_iter->zyinstr.operands[mem_op_idx];
-    if (mem_op.mem.base == ZYDIS_REGISTER_NONE) return false;
-    if (mem_op.mem.index == ZYDIS_REGISTER_NONE) return false;
-    auto base_it = lookupmap.find(mem_op.mem.base);
-    auto idx_it = lookupmap.find(mem_op.mem.index);
-    if (base_it == lookupmap.end() || idx_it == lookupmap.end()) 
-        return false;
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&assm);
-    ZydisRegister tmp_reg = ZYDIS_REGISTER_R11;
-    if (tmp_reg == mem_op.mem.base || tmp_reg == mem_op.mem.index)
-        tmp_reg = ZYDIS_REGISTER_R10;
-    auto base_asm = base_it->second;
-    auto idx_asm = idx_it->second;
-    assm.xor_(idx_asm, (uint64_t)0xDEADBEEFCAFEBABEULL);
-    if (mem_op_idx == 0) {
-        auto dest_reg = lookupmap.find(instr_iter->zyinstr.operands[0].reg.value);
-        if (dest_reg != lookupmap.end()) {
-            assm.mov(dest_reg->second, x86::ptr(base_asm, idx_asm, mem_op.mem.scale));
-        }
-    } else {
-        auto src_reg = lookupmap.find(instr_iter->zyinstr.operands[1].reg.value);
-        if (src_reg != lookupmap.end()) {
-            assm.mov(src_reg->second, x86::ptr(base_asm, idx_asm, mem_op.mem.scale));
-        }
-    }
-    assm.xor_(idx_asm, (uint64_t)0xDEADBEEFCAFEBABEULL);
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    if (err != asmjit::kErrorOk || !fn) return false;
-    auto transformed = disassemble_blob((uint8_t*)fn, code.codeSize());
-    if (transformed.empty()) return false;
-    int orig_id = instr_iter->inst_id;
-    transformed[0].inst_id = orig_id;
-    auto func_iter = std::find_if(functions.begin(), functions.end(),
-        [instr_iter](const function_t& f) {
-            return std::find(f.instructions.begin(), f.instructions.end(), *instr_iter)
-                != f.instructions.end();
-        });
-    if (func_iter == functions.end()) return false;
-    instr_iter = func_iter->instructions.erase(instr_iter);
-    instr_iter--;
-    for (auto& t : transformed) {
-        instr_iter = func_iter->instructions.insert(instr_iter + 1, t);
-    }
-    return true;
-}
-bool obfuscator::indirect_branch_obfuscate(
-    std::vector<obfuscator::function_t>::iterator& func_iter,
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
-    if (!instr_iter->isjmpcall) return false;
-    auto mn = instr_iter->zyinstr.info.mnemonic;
-    if (mn != ZYDIS_MNEMONIC_JMP && mn != ZYDIS_MNEMONIC_CALL) return false;
-    if (mn == ZYDIS_MNEMONIC_JMP) {
-        if (instr_iter->relative.target_inst_id == -1) return false;
-    } else {
-        if (instr_iter->relative.target_inst_id == -1) return false;
-    }
-    if (rand() % 5 != 0) return false;
-    uint64_t current_va = instr_iter->runtime_address;
-    if (current_va == 0) return false;
-    uint32_t instr_len = instr_iter->zyinstr.info.length;
-    int64_t target_off = 0;
-    if (instr_iter->relative.offset != 0 && instr_iter->relative.size != 0) {
-        uint32_t off = instr_iter->relative.offset;
-        uint32_t sz  = instr_iter->relative.size / 8;
-        if (off + sz <= instr_iter->raw_bytes.size()) {
-            if (sz == 1)      target_off = (int8_t)instr_iter->raw_bytes[off];
-            else if (sz == 2) target_off = (int16_t)(instr_iter->raw_bytes[off] | (instr_iter->raw_bytes[off+1] << 8));
-            else if (sz == 4) target_off = *(int32_t*)&instr_iter->raw_bytes[off];
-            else              return false;
-        }
-    } else {
-        return false;
-    }
-    uint64_t target_va = current_va + instr_len + target_off;
-    int64_t adjust = (int64_t)(target_va - (current_va + instr_len + 5));
-    ZydisRegister tmp = ZYDIS_REGISTER_R11;
-    auto tmp_it = lookupmap.find(tmp);
-    if (tmp_it == lookupmap.end()) return false;
-    auto asm_tmp = tmp_it->second;
-    assm.call(asmjit::Imm(0));
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    std::vector<uint8_t> preamble;
-    preamble.push_back(0xE8); preamble.push_back(0); preamble.push_back(0);
-    preamble.push_back(0); preamble.push_back(0);
-    preamble.push_back(0x41); preamble.push_back(0x58);
-    if (adjust >= 0) {
-        preamble.push_back(0x49); preamble.push_back(0x81); preamble.push_back(0xC3);
-        preamble.push_back((uint8_t)adjust); preamble.push_back((uint8_t)(adjust>>8));
-        preamble.push_back((uint8_t)(adjust>>16)); preamble.push_back((uint8_t)(adjust>>24));
-    } else {
-        int64_t neg = -adjust;
-        preamble.push_back(0x49); preamble.push_back(0x81); preamble.push_back(0xEB);
-        preamble.push_back((uint8_t)neg); preamble.push_back((uint8_t)(neg>>8));
-        preamble.push_back((uint8_t)(neg>>16)); preamble.push_back((uint8_t)(neg>>24));
-    }
-    if (mn == ZYDIS_MNEMONIC_JMP) {
-        preamble.push_back(0x41); preamble.push_back(0xFF); preamble.push_back(0xE3);
-    } else {
-        preamble.push_back(0x41); preamble.push_back(0xFF); preamble.push_back(0xD3);
-    }
-    std::vector<instruction_t> recs;
-    uint32_t off = 0;
-    ZydisDisassembledInstruction zi{};
-    while (off < (uint32_t)preamble.size() &&
-           ZYAN_SUCCESS(ZydisDisassembleIntel(ZYDIS_MACHINE_MODE_LONG_64,
-               (ZyanU64)(preamble.data() + off),
-               preamble.data() + off,
-               preamble.size() - off, &zi))) {
-        instruction_t ni{};
-        ni.load(func_iter->func_id,
-                std::vector<uint8_t>(preamble.data() + off,
-                                     preamble.data() + off + zi.info.length));
-        ni.has_relative = false;
-        ni.isjmpcall = false;
-        recs.push_back(ni);
-        off += zi.info.length;
-    }
-    if (recs.empty()) return false;
-    recs[0].inst_id = instr_iter->inst_id;
-    instr_iter = func_iter->instructions.erase(instr_iter);
-    if (instr_iter != func_iter->instructions.begin()) instr_iter--;
-    for (auto& r : recs) {
-        instr_iter = func_iter->instructions.insert(instr_iter + 1, r);
-    }
-    return true;
-}
-bool obfuscator::obfuscate_immediate_constants(
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
-    int imm_idx = -1;
-    for (int i = 0; i < (int)instr_iter->zyinstr.info.operand_count; i++) {
-        auto& op = instr_iter->zyinstr.operands[i];
-        if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.size >= 32) {
-            imm_idx = i;
-            break;
-        }
-    }
-    if (imm_idx == -1) return false;
-    uint64_t orig_imm = instr_iter->zyinstr.operands[imm_idx].imm.value.u;
-    if (orig_imm == 0) return false;
-    if (rand() % 3 != 0) return false;
-    uint64_t xor_key = ((uint64_t)rand() << 32) | (uint64_t)rand();
-    uint64_t encrypted = orig_imm ^ xor_key;
-    ZydisRegister tmp = ZYDIS_REGISTER_RAX;
-    auto tmp_it = lookupmap.find(tmp);
-    if (tmp_it == lookupmap.end()) return false;
-    auto asm_tmp = tmp_it->second;
-    assm.pushfq();
-    assm.push(asm_tmp);
-    assm.mov(asm_tmp, (int64_t)encrypted);
-    assm.xor_(asm_tmp, (int64_t)xor_key);
-    assm.not_(asm_tmp);
-    assm.not_(asm_tmp);
-    assm.pop(asm_tmp);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn) return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
-    if (jit.empty()) return false;
-    auto next = instr_iter;
-    ++next;
-    return false;
-}
-bool obfuscator::insert_spurious_seh(
-    std::vector<obfuscator::function_t>::iterator& func_iter)
-{
-    if (func_iter->instructions.size() < 20) return false;
-    int handler_pos = 10 + (rand() % (func_iter->instructions.size() - 20));
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&assm);
-    assm.push(x86::rbp);
-    assm.mov(x86::rbp, x86::rsp);
-    assm.sub(x86::rsp, 8);
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    if (err != asmjit::kErrorOk || !fn) return false;
-    auto setup_instrs = disassemble_blob((uint8_t*)fn, code.codeSize());
-    if (setup_instrs.empty()) return false;
-    for (auto& inst : setup_instrs) {
-        inst.has_relative = false;
-        inst.isjmpcall = false;
-    }
-    auto first = func_iter->instructions.begin();
-    for (auto& setup : setup_instrs) {
-        first = func_iter->instructions.insert(first + 1, setup);
-    }
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&assm);
-    assm.nop();
-    assm.mov(x86::rax, x86::ptr(x86::rsp, 8));
-    assm.add(x86::rax, 1);
-    assm.mov(x86::ptr(x86::rsp, 8), x86::rax);
-    assm.ret();
-    fn = nullptr;
-    err = rt.add(&fn, &code);
-    if (err != asmjit::kErrorOk || !fn) return false;
-    auto handler_instrs = disassemble_blob((uint8_t*)fn, code.codeSize());
-    if (handler_instrs.empty()) return false;
-    for (auto& inst : handler_instrs) {
-        inst.has_relative = false;
-        inst.isjmpcall = false;
-    }
-    auto handler_it = func_iter->instructions.begin() + handler_pos;
-    for (auto& handler : handler_instrs) {
-        handler_it = func_iter->instructions.insert(handler_it + 1, handler);
-    }
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&assm);
-    assm.mov(x86::rsp, x86::rbp);
-    assm.pop(x86::rbp);
-    fn = nullptr;
-    err = rt.add(&fn, &code);
-    if (err != asmjit::kErrorOk || !fn) return false;
-    auto cleanup_instrs = disassemble_blob((uint8_t*)fn, code.codeSize());
-    if (cleanup_instrs.empty()) return false;
-    for (auto& inst : cleanup_instrs) {
-        inst.has_relative = false;
-        inst.isjmpcall = false;
-    }
-    int cleanup_pos = std::max(0, (int)func_iter->instructions.size() - 10);
-    auto cleanup_it = func_iter->instructions.begin() + cleanup_pos;
-    for (auto& cleanup : cleanup_instrs) {
-        cleanup_it = func_iter->instructions.insert(cleanup_it + 1, cleanup);
-    }
-    return true;
-}
-bool obfuscator::compute_jump_target(
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
-    if (instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_JMP &&
-        instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_CALL)
-        return false;
-    if (instr_iter->zyinstr.operands[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
-        return false;
-    if (instr_iter->zyinstr.operands[0].imm.is_relative == false)
-        return false;
-    int64_t original_offset = instr_iter->zyinstr.operands[0].imm.value.s;
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&assm);
-    ZydisRegister tmp = ZYDIS_REGISTER_R11;
-    auto tmp_asm = lookupmap.find(tmp)->second;
-    int64_t base = original_offset & 0xFFFFFF00;
-    int64_t adjust = original_offset - base;
-    assm.mov(tmp_asm, base);
-    assm.add(tmp_asm, adjust);
-    if (instr_iter->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
-        assm.jmp(tmp_asm);
-    } else {
-        assm.call(tmp_asm);
-    }
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    if (err != asmjit::kErrorOk || !fn) return false;
-    auto transformed = disassemble_blob((uint8_t*)fn, code.codeSize());
-    if (transformed.empty()) return false;
-    int orig_id = instr_iter->inst_id;
-    transformed[0].inst_id = orig_id;
-    function_t* found_func = nullptr;
-    std::vector<instruction_t>::iterator found_it;
-    for (auto& func : functions) {
-        for (auto it = func.instructions.begin(); it != func.instructions.end(); ++it) {
-            if (it->inst_id == orig_id) {
-                found_func = &func;
-                found_it = it;
-                break;
-            }
-        }
-        if (found_func) break;
-    }
-    if (!found_func) return false;
-    found_it = found_func->instructions.erase(found_it);
-    if (found_it != found_func->instructions.begin())
-        found_it--;
-    for (auto& t : transformed) {
-        found_it = found_func->instructions.insert(found_it + 1, t);
-    }
-    return true;
-}
-bool obfuscator::overlap_instructions(
-    std::vector<obfuscator::function_t>::iterator& func_iter,
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
-    if (instr_iter->zyinstr.info.length < 3) return false;
-    auto mnemonic = instr_iter->zyinstr.info.mnemonic;
-    if (mnemonic == ZYDIS_MNEMONIC_JMP || 
-        mnemonic == ZYDIS_MNEMONIC_CALL || 
-        mnemonic == ZYDIS_MNEMONIC_RET)
-        return false;
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&assm);
-    assm.nop();
-    assm.nop();
-    assm.nop();
-    assm.nop();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    if (err != asmjit::kErrorOk || !fn) return false;
-    auto overlapped = disassemble_blob((uint8_t*)fn, code.codeSize());
-    if (overlapped.empty()) return false;
-    for (auto& inst : overlapped) {
-        inst.has_relative = false;
-        inst.isjmpcall = false;
-    }
-    int orig_id = instr_iter->inst_id;
-    overlapped[0].inst_id = orig_id;
-    instr_iter = func_iter->instructions.erase(instr_iter);
-    instr_iter--;
-    for (auto& ov : overlapped) {
-        instr_iter = func_iter->instructions.insert(instr_iter + 1, ov);
-    }
-    return true;
-}
-bool obfuscator::indirect_call_transform(
-    std::vector<obfuscator::function_t>::iterator& func_iter,
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
-    if (!instr_iter->isjmpcall) return false;
-    if (instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_CALL) return false;
-    if (instr_iter->relative.target_inst_id == -1) return false;
-    return false;
-}
 bool obfuscator::inject_fake_control_dependence(
     std::vector<obfuscator::function_t>::iterator& func_iter,
     std::vector<obfuscator::instruction_t>::iterator& instr_iter,
@@ -1912,69 +1602,6 @@ bool obfuscator::insert_memory_fence(
     }
     return true;
 }
-bool obfuscator::bit_test_branch_transform(
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
-    auto mnemonic = instr_iter->zyinstr.info.mnemonic;
-    if (mnemonic != ZYDIS_MNEMONIC_JZ && mnemonic != ZYDIS_MNEMONIC_JNZ &&
-        mnemonic != ZYDIS_MNEMONIC_JS && mnemonic != ZYDIS_MNEMONIC_JNS)
-        return false;
-    if (instr_iter->zyinstr.operands[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
-        return false;
-    int64_t jump_offset = instr_iter->zyinstr.operands[0].imm.value.s;
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&assm);
-    int bit_pos = rand() % 64;
-    ZydisRegister test_reg = ZYDIS_REGISTER_RAX;
-    auto test_it = lookupmap.find(test_reg);
-    if (test_it == lookupmap.end()) {
-        test_reg = ZYDIS_REGISTER_RDX;
-        test_it = lookupmap.find(test_reg);
-        if (test_it == lookupmap.end()) return false;
-    }
-    auto test_asm = test_it->second;
-    assm.mov(test_asm, 1ULL << bit_pos);
-    assm.bt(test_asm, bit_pos);
-    if (mnemonic == ZYDIS_MNEMONIC_JZ) {
-        assm.jc(asmjit::Imm(jump_offset));
-    } else if (mnemonic == ZYDIS_MNEMONIC_JNZ) {
-        assm.jnc(asmjit::Imm(jump_offset));
-    } else if (mnemonic == ZYDIS_MNEMONIC_JS) {
-        assm.js(asmjit::Imm(jump_offset));
-    } else if (mnemonic == ZYDIS_MNEMONIC_JNS) {
-        assm.jns(asmjit::Imm(jump_offset));
-    } else {
-        return false;
-    }
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    if (err != asmjit::kErrorOk || !fn) return false;
-    auto transformed = disassemble_blob((uint8_t*)fn, code.codeSize());
-    if (transformed.empty()) return false;
-    int orig_id = instr_iter->inst_id;
-    transformed[0].inst_id = orig_id;
-    function_t* found_func = nullptr;
-    std::vector<instruction_t>::iterator found_it;
-    int target_id = instr_iter->inst_id;
-    for (auto& func : functions) {
-        for (auto it = func.instructions.begin(); it != func.instructions.end(); ++it) {
-            if (it->inst_id == target_id) {
-                found_func = &func;
-                found_it = it;
-                break;
-            }
-        }
-        if (found_func) break;
-    }
-    if (!found_func) return false;
-    found_it = found_func->instructions.erase(found_it);
-    found_it--;
-    for (auto& t : transformed) {
-        found_it = found_func->instructions.insert(found_it + 1, t);
-    }
-    return true;
-}
 bool obfuscator::inject_fake_dependency(
     std::vector<obfuscator::function_t>::iterator& func_iter,
     std::vector<obfuscator::instruction_t>::iterator& instr_iter,
@@ -2015,457 +1642,6 @@ bool obfuscator::inject_fake_dependency(
     if (jit.empty()) return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
-    return true;
-}
-bool obfuscator::complex_arithmetic_transform(
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
-    auto mnemonic = instr_iter->zyinstr.info.mnemonic;
-    if (mnemonic != ZYDIS_MNEMONIC_ADD &&
-        mnemonic != ZYDIS_MNEMONIC_SUB &&
-        mnemonic != ZYDIS_MNEMONIC_XOR)
-        return false;
-    int imm_idx = -1;
-    for (int i = 0; i < ZYDIS_MAX_OPERAND_COUNT; i++) {
-        if (instr_iter->zyinstr.operands[i].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-            imm_idx = i;
-            break;
-        }
-    }
-    if (imm_idx == -1) return false;
-    auto& dest_op = instr_iter->zyinstr.operands[0];
-    if (dest_op.type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
-    ZydisRegister dest_reg = dest_op.reg.value;
-    int64_t imm_value = instr_iter->zyinstr.operands[imm_idx].imm.value.s;
-    auto dest_it = lookupmap.find(dest_reg);
-    if (dest_it == lookupmap.end()) return false;
-    auto dest_asm = dest_it->second;
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&assm);
-    if (mnemonic == ZYDIS_MNEMONIC_ADD) {
-        assm.lea(dest_asm, x86::ptr(dest_asm, imm_value));
-    }
-    else if (mnemonic == ZYDIS_MNEMONIC_XOR) {
-        ZydisRegister tmp_reg = ZYDIS_REGISTER_R11;
-        auto tmp_it = lookupmap.find(tmp_reg);
-        if (tmp_it == lookupmap.end()) {
-            tmp_reg = ZYDIS_REGISTER_R10;
-            tmp_it = lookupmap.find(tmp_reg);
-            if (tmp_it == lookupmap.end()) return false;
-        }
-        auto tmp_asm = tmp_it->second;
-        assm.mov(tmp_asm, imm_value);
-        assm.xor_(dest_asm, tmp_asm);
-    }
-    else if (mnemonic == ZYDIS_MNEMONIC_SUB) {
-        assm.add(dest_asm, -imm_value);
-    } else {
-        return false;
-    }
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    if (err != asmjit::kErrorOk || !fn) return false;
-    auto transformed = disassemble_blob((uint8_t*)fn, code.codeSize());
-    if (transformed.empty()) return false;
-    int orig_id = instr_iter->inst_id;
-    transformed[0].inst_id = orig_id;
-    function_t* found_func = nullptr;
-    std::vector<instruction_t>::iterator found_it;
-    int target_id = instr_iter->inst_id;
-    for (auto& func : functions) {
-        for (auto it = func.instructions.begin(); it != func.instructions.end(); ++it) {
-            if (it->inst_id == target_id) {
-                found_func = &func;
-                found_it = it;
-                break;
-            }
-        }
-        if (found_func) break;
-    }
-    if (!found_func) return false;
-    found_it = found_func->instructions.erase(found_it);
-    found_it--;
-    for (auto& t : transformed) {
-        found_it = found_func->instructions.insert(found_it + 1, t);
-    }
-    return true;
-}
-bool obfuscator::obfuscate_division(
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
-    if (instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_DIV &&
-        instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_IDIV)
-        return false;
-    return false;
-}
-bool obfuscator::obfuscate_multiplication(
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
-    if (instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_MUL &&
-        instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_IMUL)
-        return false;
-    return false;
-}
-bool obfuscator::obfuscate_shift(
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
-    if (instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_SHL &&
-        instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_SHR &&
-        instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_SAR &&
-        instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_ROL &&
-        instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_ROR)
-        return false;
-    return false;
-}
-static int get_register_class(ZydisRegister reg) {
-    if (reg >= ZYDIS_REGISTER_RAX && reg <= ZYDIS_REGISTER_R15) return 1;
-    if (reg >= ZYDIS_REGISTER_XMM0 && reg <= ZYDIS_REGISTER_XMM31) return 2;
-    if (reg >= ZYDIS_REGISTER_YMM0 && reg <= ZYDIS_REGISTER_YMM31) return 3;
-    if (reg >= ZYDIS_REGISTER_ZMM0 && reg <= ZYDIS_REGISTER_ZMM31) return 4;
-    return 0;
-}
-static bool is_volatile_register(ZydisRegister reg) {
-    switch (reg) {
-        case ZYDIS_REGISTER_RAX:
-        case ZYDIS_REGISTER_RCX:
-        case ZYDIS_REGISTER_RDX:
-        case ZYDIS_REGISTER_R8:
-        case ZYDIS_REGISTER_R9:
-        case ZYDIS_REGISTER_R10:
-        case ZYDIS_REGISTER_R11:
-            return true;
-        default:
-            return false;
-    }
-}
-static bool is_callee_saved_register(ZydisRegister reg) {
-    switch (reg) {
-        case ZYDIS_REGISTER_RBX:
-        case ZYDIS_REGISTER_RDI:
-        case ZYDIS_REGISTER_RSI:
-        case ZYDIS_REGISTER_RBP:
-        case ZYDIS_REGISTER_R12:
-        case ZYDIS_REGISTER_R13:
-        case ZYDIS_REGISTER_R14:
-        case ZYDIS_REGISTER_R15:
-            return true;
-        default:
-            return false;
-    }
-}
-static ZydisRegister get_alternate_register(ZydisRegister reg, bool prefer_volatile) {
-    const ZydisRegister volatile_regs[] = {
-        ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX,
-        ZYDIS_REGISTER_R8, ZYDIS_REGISTER_R9, ZYDIS_REGISTER_R10, ZYDIS_REGISTER_R11
-    };
-    const ZydisRegister callee_regs[] = {
-        ZYDIS_REGISTER_RBX, ZYDIS_REGISTER_RDI, ZYDIS_REGISTER_RSI,
-        ZYDIS_REGISTER_R12, ZYDIS_REGISTER_R13, ZYDIS_REGISTER_R14, ZYDIS_REGISTER_R15
-    };
-    const ZydisRegister* candidates = prefer_volatile ? volatile_regs : callee_regs;
-    int count = prefer_volatile ? 7 : 7;
-    for (int i = 0; i < count; i++) {
-        if (candidates[i] != reg) return candidates[i];
-    }
-    return ZYDIS_REGISTER_NONE;
-}
-uint64_t obfuscator::custom_decrypt(uint64_t data, uint64_t key) {
-    uint64_t x = data;
-    for (int round = 0; round < 4; round++) {
-        x = ~x;
-        x ^= (key >> (round * 16)) | (key << (64 - (round * 16)));
-        x = _rotl64(x, (int)((key >> (round * 4)) & 0x1F));
-        x += key ^ (0xDEADBEEFCAFELL >> round);
-        x = _rotr64(x, (int)((key >> (round * 4 + 8)) & 0x1F));
-        x ^= (key * (round + 1)) & 0xFFFF;
-        x = ~x;
-    }
-    return x;
-}
-static bool is_crt_string(const char* str, uint32_t len) {
-    if (len < 4) return true;
-    if (str[0] == '_' && str[1] == '_') return true;
-    if (len > 4 && str[0] == '_' && str[1] == 'M') return true;
-    if (strncmp(str, "std::", 5) == 0) return true;
-    if (strncmp(str, "std:", 4) == 0) return true;
-    if (strncmp(str, "__", 2) == 0) return true;
-    if (strncmp(str, "__imp_", 6) == 0) return true;
-    if (strncmp(str, "__real_", 7) == 0) return true;
-    if (strncmp(str, "_RTL", 4) == 0) return true;
-    if (strncmp(str, "RTTI", 4) == 0) return true;
-    if (strncmp(str, ".?AV", 4) == 0) return true;
-    if (strncmp(str, ".?AU", 4) == 0) return true;
-    if (strncmp(str, "??_", 3) == 0) return true;
-    if (strncmp(str, "??0", 3) == 0) return true;
-    if (strncmp(str, "??1", 3) == 0) return true;
-    if (strncmp(str, "?", 1) == 0) return true;
-    if (strncmp(str, "__pure_virtual", 14) == 0) return true;
-    if (strncmp(str, "__scrt", 6) == 0) return true;
-    if (strncmp(str, "__acrt_", 7) == 0) return true;
-    if (strncmp(str, "__vcrt_", 7) == 0) return true;
-    if (strncmp(str, "__std_", 6) == 0) return true;
-    if (strncmp(str, "__crt_", 6) == 0) return true;
-    if (strncmp(str, "_init_", 6) == 0) return true;
-    if (strncmp(str, "_term_", 6) == 0) return true;
-    if (strncmp(str, "IAT", 3) == 0) return true;
-    if (strncmp(str, "__libc", 6) == 0) return true;
-    if (strncmp(str, "___dyn", 6) == 0) return true;
-    if (strncmp(str, "___imp", 6) == 0) return true;
-    if (strncmp(str, "_GLOBAL_", 8) == 0) return true;
-    if (strncmp(str, "__tmain", 7) == 0) return true;
-    if (strncmp(str, "WinMain", 7) == 0) return true;
-    if (strncmp(str, "wWinMain", 8) == 0) return true;
-    if (strncmp(str, "DllMain", 7) == 0) return true;
-    if (strncmp(str, "mainCRTStartup", 14) == 0) return true;
-    if (strncmp(str, "WinMainCRTStartup", 16) == 0) return true;
-    if (strncmp(str, "DllMainCRTStartup", 17) == 0) return true;
-    if (strncmp(str, "__native_", 9) == 0) return true;
-    if (strncmp(str, "__提", 3) == 0) return true;
-    if (strncmp(str, "__xmm", 5) == 0) return true;
-    if (strncmp(str, "_ftol2", 6) == 0) return true;
-    if (strncmp(str, "_except", 7) == 0) return true;
-    if (strncmp(str, "_EH", 3) == 0) return true;
-    if (strncmp(str, "_CT", 3) == 0) return true;
-    if (strncmp(str, "__security", 10) == 0) return true;
-    if (strncmp(str, "__GSHandler", 11) == 0) return true;
-    if (strncmp(str, "___CxxFrameHandler", 17) == 0) return true;
-    if (strncmp(str, "___frame_dummy", 14) == 0) return true;
-    if (strncmp(str, "__static_initial", 15) == 0) return true;
-    return false;
-}
-static uint8_t custom_encrypt_byte(uint8_t b, uint64_t key, uint32_t pos) {
-    uint8_t x = b;
-    uint8_t k = (uint8_t)(key & 0xFF);
-    x = ~x;
-    x = ((x << 3) | (x >> 5));
-    x = ~x;
-    x ^= k;
-    return x;
-}
-static uint8_t custom_decrypt_byte(uint8_t b, uint64_t key, uint32_t pos) {
-    uint8_t x = b;
-    uint8_t k = (uint8_t)((key + pos) & 0xFF);
-    x ^= k;
-    x = ~x;
-    x = ((x >> 3) | (x << 5));
-    x = ~x;
-    return x;
-}
-bool obfuscator::obfuscate_strings(PIMAGE_SECTION_HEADER sec_stub) {
-    uint8_t* buf = pe->buffer()->data();
-    uint32_t img_size = pe->nt()->OptionalHeader.SizeOfImage;
-    uint32_t ts = pe->nt()->FileHeader.TimeDateStamp;
-    uint64_t key = ((uint64_t)ts << 32) | pe->nt()->OptionalHeader.SizeOfStackCommit;
-    key ^= 0xCAFEBABEDEADC0DEULL;
-    uint32_t idata_rva = 0;
-    auto* idata_sec = pe->section(".idata");
-    if (idata_sec) {
-        idata_rva = idata_sec->VirtualAddress;
-    }
-    const char* sections_to_scan[] = { ".rdata", ".data" };
-    int strings_scanned = 0;
-    int strings_encrypted = 0;
-    struct candidate_t {
-        uint32_t rva;
-        uint32_t length;
-        uint32_t priority;
-    };
-    std::vector<candidate_t> candidates;
-    for (auto& sec_name : sections_to_scan) {
-        auto* sec = pe->section(sec_name);
-        if (!sec || sec->SizeOfRawData == 0) continue;
-        uint32_t va = sec->VirtualAddress;
-        uint32_t size = sec->SizeOfRawData;
-        if (va + size > img_size) size = img_size - va;
-        uint8_t* sec_data = buf + va;
-        uint32_t offset = 0;
-        while (offset + 4 < size) {
-            if (sec_data[offset] >= 0x20 && sec_data[offset] < 0x7F) {
-                uint32_t str_start = offset;
-                uint32_t str_len = 0;
-                while (offset + str_len < size && sec_data[offset + str_len] >= 0x20 && 
-                       sec_data[offset + str_len] < 0x7F && str_len < 256) {
-                    str_len++;
-                }
-                if (str_len >= 8 && str_len <= 128) {
-                    uint32_t str_rva = va + str_start;
-                    if (idata_rva && str_rva >= idata_rva && str_rva < idata_rva + 0x1000) {
-                        offset += str_len;
-                        continue;
-                    }
-                    strings_scanned++;
-                    const char* str = (const char*)(sec_data + str_start);
-                    bool skip = false;
-                    if (str_len >= 4 && str[str_len-4] == '.') {
-                        skip = true;
-                    }
-                    if (str[str_len-1] == 'A' || str[str_len-1] == 'W') {
-                        skip = true;
-                    }
-                    if (!skip) {
-                        uint32_t priority = str_len;
-                        candidates.push_back({str_rva, str_len, priority});
-                    }
-                }
-                offset += str_len;
-            } else {
-                offset++;
-            }
-        }
-    }
-    std::sort(candidates.begin(), candidates.end(), [](const candidate_t& a, const candidate_t& b) {
-        return a.priority > b.priority;
-    });
-    size_t max_strings = (candidates.size() > 20) ? 20 : candidates.size();
-    for (size_t i = 0; i < max_strings; i++) {
-        uint32_t rva = candidates[i].rva;
-        uint32_t len = candidates[i].length;
-        uint8_t* str_data = buf + rva;
-        for (uint32_t j = 0; j < len; j++) {
-            str_data[j] = custom_encrypt_byte(str_data[j], key, j);
-        }
-        string_entries.push_back({rva, len, nullptr});
-        strings_encrypted++;
-    }
-    const char* sections_to_fix[] = { ".rdata", ".data" };
-    for (auto& sec_name : sections_to_fix) {
-        auto* sec = pe->section(sec_name);
-        if (sec) {
-            sec->Characteristics |= IMAGE_SCN_MEM_WRITE;
-        }
-    }
-    dbg_log("[dbg] obfuscate_strings: scanned %d, encrypted %d string blocks\n", strings_scanned, strings_encrypted);
-    return strings_encrypted > 0;
-}
-bool obfuscator::inject_string_decryption_stub_simple(PIMAGE_SECTION_HEADER sec_stub) {
-    if (string_entries.empty()) return true;
-    uint32_t ts = pe->nt()->FileHeader.TimeDateStamp;
-    uint64_t key = ((uint64_t)ts << 32) | pe->nt()->OptionalHeader.SizeOfStackCommit;
-    key ^= 0xCAFEBABEDEADC0DEULL;
-    uint32_t stub_rva = sec_stub->VirtualAddress;
-    uint32_t key32 = (uint32_t)(key & 0xFFFFFFFF);
-    uint64_t image_base = pe->nt()->OptionalHeader.ImageBase;
-    uint32_t original_ep = pe->nt()->OptionalHeader.AddressOfEntryPoint;
-    JitRuntime rt;
-    CodeHolder code;
-    code.init(rt.environment());
-    x86::Assembler a(&code);
-    a.push(x86::rbx);
-    a.push(x86::rcx);
-    a.push(x86::r12);
-    a.push(x86::r13);
-    a.push(x86::r14);
-    a.push(x86::r15);
-    a.mov(x86::rbx, imm(key32));
-    a.mov(x86::r15, imm(image_base));
-    for (auto& se : string_entries) {
-        a.mov(x86::r13, imm(image_base + se.rva));
-        a.mov(x86::r14, imm(se.length));
-        Label loop_start = a.newLabel();
-        Label loop_end = a.newLabel();
-        a.bind(loop_start);
-        a.cmp(x86::r14, imm(0));
-        a.je(loop_end);
-        a.mov(x86::r12b, x86::byte_ptr(x86::r13));
-        a.mov(x86::r15b, x86::bl);
-        a.xor_(x86::r12b, x86::r15b);
-        a.not_(x86::r12b);
-        a.mov(x86::cl, x86::r12b);
-        a.shr(x86::cl, 3);
-        a.shl(x86::r12b, 5);
-        a.or_(x86::r12b, x86::cl);
-        a.not_(x86::r12b);
-        a.mov(x86::byte_ptr(x86::r13), x86::r12b);
-        a.inc(x86::r13);
-        a.dec(x86::r14);
-        a.jmp(loop_start);
-        a.bind(loop_end);
-    }
-    a.pop(x86::r15);
-    a.pop(x86::r14);
-    a.pop(x86::r13);
-    a.pop(x86::r12);
-    a.pop(x86::rcx);
-    a.pop(x86::rbx);
-    a.mov(x86::rax, imm(image_base));
-    a.add(x86::rax, imm(original_ep));
-    a.jmp(x86::rax);
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    if (err != asmjit::kErrorOk || !fn) return false;
-    size_t code_size = code.codeSize();
-    uint8_t* buf = pe->buffer()->data();
-    memcpy(buf + stub_rva, fn, code_size);
-    pe->nt()->OptionalHeader.AddressOfEntryPoint = stub_rva;
-    dbg_log("[dbg] inject_string_decryption_stub_simple: stub size = %zu bytes\n", code_size);
-    return true;
-}
-bool obfuscator::inject_string_decryption_stub(PIMAGE_SECTION_HEADER sec_stub) {
-    if (string_entries.empty()) return true;
-    uint32_t ts = pe->nt()->FileHeader.TimeDateStamp;
-    uint64_t key = ((uint64_t)ts << 32) | pe->nt()->OptionalHeader.SizeOfStackCommit;
-    key ^= 0xCAFEBABEDEADC0DEULL;
-    uint32_t stub_rva = sec_stub->VirtualAddress;
-    uint32_t ndata_rva = pe->section(".ndata")->VirtualAddress;
-    uint32_t sub_imm = stub_rva + 5;
-    uint8_t ror_cnt = (uint8_t)(ts & 0x1F);
-    uint32_t key32 = (uint32_t)(key & 0xFFFFFFFF);
-    JitRuntime rt;
-    CodeHolder code;
-    code.init(rt.environment());
-    x86::Assembler a(&code);
-    a.push(x86::rbx);
-    a.push(x86::r12);
-    a.push(x86::r13);
-    a.push(x86::r14);
-    a.push(x86::r15);
-    a.mov(x86::rbx, imm(key32));
-    for (auto& se : string_entries) {
-        a.mov(x86::r13, imm(se.rva));
-        a.mov(x86::r14, imm(se.length));
-        Label loop_start = a.newLabel();
-        Label loop_end = a.newLabel();
-        a.bind(loop_start);
-        a.cmp(x86::r14, imm(0));
-        a.je(loop_end);
-        a.mov(x86::r12b, x86::byte_ptr(x86::r13));
-        a.not_(x86::r12b);
-        a.mov(x86::r15b, x86::bl);
-        a.shl(x86::r15b, 1);
-        a.shl(x86::r15b, 1);
-        a.shl(x86::r15b, 1);
-        a.not_(x86::r15b);
-        a.xor_(x86::r12b, x86::r15b);
-        a.mov(x86::byte_ptr(x86::r13), x86::r12b);
-        a.inc(x86::r13);
-        a.dec(x86::r14);
-        a.jmp(loop_start);
-        a.bind(loop_end);
-    }
-    a.call(a.newLabel());
-    a.bind(a.newLabel());
-    a.pop(x86::r15);
-    a.sub(x86::r15, imm(sub_imm));
-    a.mov(x86::r12d, x86::dword_ptr(x86::r15, ndata_rva));
-    a.xor_(x86::r12d, imm(key32));
-    a.ror(x86::r12d, imm(ror_cnt));
-    a.mov(x86::eax, x86::r12d);
-    a.add(x86::rax, x86::r15);
-    a.pop(x86::r15);
-    a.pop(x86::r14);
-    a.pop(x86::r13);
-    a.pop(x86::r12);
-    a.pop(x86::rbx);
-    a.jmp(x86::rax);
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    if (err != asmjit::kErrorOk || !fn) return false;
-    size_t code_size = code.codeSize();
-    uint8_t* buf = pe->buffer()->data();
-    memcpy(buf + stub_rva, fn, code_size);
-    pe->nt()->OptionalHeader.AddressOfEntryPoint = stub_rva;
-    dbg_log("[dbg] inject_string_decryption_stub: stub size = %zu bytes\n", code_size);
     return true;
 }
 std::vector<obfuscator::instruction_t> obfuscator::from_jit(uint8_t* code, uint32_t size) {

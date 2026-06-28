@@ -48,13 +48,11 @@ FetchContent_MakeAvailable(asmjit)
 set(SOURCES
     _MAIN/ent8_main.cpp
     Core/ent8_engine.cpp
-    Core/obfuscation_profile.cpp
     PE/pe_parser.cpp
     PE/ent8_pe.cpp
     Utils/pdb_parser.cpp
     Instrumentation/ctrl_flatten.cpp
     Instrumentation/anti_disasm.cpp
-    Instrumentation/anti_decomp.cpp
     Instrumentation/anti_linear.cpp
     Instrumentation/mutate_add.cpp
     Instrumentation/mutate_mov.cpp
@@ -73,10 +71,6 @@ set(SOURCES
      Instrumentation/anti_tamper.cpp
      Instrumentation/anti_analysis.cpp
      Instrumentation/mba_obfuscate.cpp
-    Instrumentation/ent8_anti_disasm.cpp
-    Instrumentation/ent8_flatten.cpp
-    Instrumentation/ent8_mba_opaque.cpp
-    Instrumentation/ent8_mutate.cpp
     Materialization/semantic_bridge.cpp
     Materialization/cfg_builder.cpp
     Materialization/ssa_form.cpp
@@ -88,7 +82,6 @@ set(SOURCES
 )
 
 add_executable(ent8 ${SOURCES})
-add_executable(crash_test crash_test.cpp)
 
 target_include_directories(ent8 PRIVATE
     ${CMAKE_SOURCE_DIR}
@@ -119,6 +112,7 @@ if(MSVC)
         /utf-8
         /Zc:__cplusplus
         /bigobj
+        /EHa
     )
 endif()
 
@@ -127,7 +121,6 @@ target_link_libraries(ent8 PRIVATE
     asmjit::asmjit
     dbghelp.lib
 )
-target_link_libraries(crash_test PRIVATE dbghelp.lib)
 
 set_target_properties(ent8 PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"

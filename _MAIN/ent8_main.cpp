@@ -1,8 +1,6 @@
 #include "../PE/pe_parser.hpp"
 #include "../Utils/pdb_parser.hpp"
 #include "../Core/ent8_engine.hpp"
-#include "../Core/obfuscation_profile.hpp"
-#include "../PE/ent8_pe.hpp"
 #include <fstream>
 #include <vector>
 #include <filesystem>
@@ -61,16 +59,11 @@ int main(int argc, char* argv[]) {
     printf("  ent8  --  semantic-driven PE x64 obfuscator\n");
     printf("=================================================================\n\n");
     unsigned seed_override = 0;
-    bool legacy = false;
     for (int i = 1; i < argc - 1; i++) {
-        if (strcmp(argv[i], "--legacy") == 0) {
-            legacy = true;
-        } else {
-            seed_override = (unsigned)strtoul(argv[i], nullptr, 10);
-        }
+        seed_override = (unsigned)strtoul(argv[i], nullptr, 10);
     }
     if (argc < 2) {
-        printf("Usage: ent8.exe [--legacy] [<seed>] <target.exe|target.dll|target.sys>\n");
+        printf("Usage: ent8.exe [<seed>] <target.exe|target.dll|target.sys>\n");
         printf("       A matching .pdb must exist alongside the target.\n\n");
         return 0;
     }
@@ -82,24 +75,6 @@ int main(int argc, char* argv[]) {
         if (seed_override) srand(seed_override);
         else srand((unsigned)time(nullptr));
         log_open(binary_path.c_str());
-        if (legacy) {
-            printf("[*] Legacy pipeline: Ent8Obfuscator\n\n");
-            auto pe_img = ent8::PeImage::from_file(binary_path);
-            ent8::ObfPeWriter writer(*pe_img);
-            const uint32_t code_size = 64'000'000;
-            auto* sec = writer.add_section(
-                ".textx", code_size,
-                IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE);
-            ent8::Ent8Obfuscator obf(writer, *pe_img);
-            ent8::ObfFuncConfig cfg;
-            obf.load_functions(cfg);
-            obf.run(sec, true);
-            auto ext  = std::filesystem::path(binary_path).extension().string();
-            auto stem = std::filesystem::path(binary_path).replace_extension().string();
-            auto out  = stem + ".obf" + ext;
-            writer.save(out, sec, obf.added_size());
-            printf("[+] Output : %s\n", out.c_str());
-        } else {
         PeFile pe(binary_path);
         printf("[*] Type   : %s  (EP RVA = 0x%08X)\n",
                pe_type_str(pe.type()), pe.entry_rva());
@@ -189,7 +164,6 @@ int main(int argc, char* argv[]) {
             }
         }
         printf("[+] Output : %s\n", out_path.c_str());
-        }
     }
     catch (const std::runtime_error& e) {
         printf("[!] Error  : %s\n", e.what());

@@ -6,19 +6,10 @@ bool obfuscator::insert_polynomial_opaque(
     const InstrInfo& info)
 {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty() || dead_list.size() < 2) return false;
-    auto live_list = info.live_in.all64(true);
-    if (live_list.empty()) return false;
+    if (dead_list.size() < 3) return false;
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = dead_list[1];
-    ZydisRegister rl = live_list[0];
-    if (rd == rs) rs = dead_list.size() > 1 ? dead_list[1] : rd;
-    if (rd == rl || rs == rl) {
-        for (auto r : live_list) {
-            if (r != rd && r != rs) { rl = r; break; }
-        }
-    }
-    if (rd == rl || rs == rl) return false;
+    ZydisRegister rl = dead_list[2];
     auto rd_it = lookupmap.find(rd);
     auto rs_it = lookupmap.find(rs);
     auto rl_it = lookupmap.find(rl);
@@ -26,11 +17,15 @@ bool obfuscator::insert_polynomial_opaque(
         return false;
     if (!rd_it->second.isGpq() || !rs_it->second.isGpq() || !rl_it->second.isGpq())
         return false;
+    code.reset();
+    code.init(rt.environment());
+    code.attach(&this->assm);
     int64_t k1 = (int64_t)(rand() % 0xFFFF + 1);
     int64_t k2 = (int64_t)(rand() % 0xFFFF + 1);
     assm.pushfq();
     assm.push(rd_it->second);
     assm.push(rs_it->second);
+    assm.push(rl_it->second);
     assm.mov(rd_it->second, k1);
     assm.mov(rs_it->second, k2);
     assm.imul(rd_it->second, rd_it->second);
@@ -42,6 +37,7 @@ bool obfuscator::insert_polynomial_opaque(
     assm.imul(rl_it->second, rl_it->second);
     assm.sub(rs_it->second, rl_it->second);
     assm.cmp(rd_it->second, rs_it->second);
+    assm.pop(rl_it->second);
     assm.pop(rs_it->second);
     assm.pop(rd_it->second);
     assm.popfq();

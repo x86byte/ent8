@@ -68,7 +68,7 @@ set(SOURCES
      Instrumentation/reg_randomize.cpp
      Instrumentation/block_shuffle.cpp
      Instrumentation/instr_interleave.cpp
-     Instrumentation/anti_tamper.cpp
+     Instrumentation/junk_fragments.cpp
      Instrumentation/anti_analysis.cpp
      Instrumentation/mba_obfuscate.cpp
     Materialization/semantic_bridge.cpp

@@ -4,13 +4,7 @@
 #include <vector>
 class pdbparser {
 private:
-    struct codeviewInfo_t {
-        ULONG CvSignature;
-        GUID  Signature;
-        ULONG Age;
-        char  PdbFileName[ANYSIZE_ARRAY];
-    };
-    uint8_t* module_base;
+    PeFile* pe_;
 public:
     struct sym_func {
         int id;
@@ -25,6 +19,5 @@ public:
         bool antidisassembly= true;
     };
     pdbparser(PeFile* pe);
-    ~pdbparser();
     std::vector<sym_func> parse_functions();
 };

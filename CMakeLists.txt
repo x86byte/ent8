@@ -44,6 +44,10 @@ FetchContent_Declare(asmjit
 )
 FetchContent_MakeAvailable(asmjit)
 
+# 4. RawPDB (replaces DIA SDK / dbghelp for PDB parsing)
+set(RAWPDB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+add_subdirectory(third_party/raw_pdb/src)
+
 # ---- Sources ----
 set(SOURCES
     _MAIN/ent8_main.cpp
@@ -119,7 +123,7 @@ endif()
 target_link_libraries(ent8 PRIVATE
     Zydis
     asmjit::asmjit
-    dbghelp.lib
+    raw_pdb
 )
 
 set_target_properties(ent8 PROPERTIES

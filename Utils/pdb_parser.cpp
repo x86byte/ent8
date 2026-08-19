@@ -47,9 +47,9 @@ static std::string find_pdb_path(PeFile* pe) {
     throw std::runtime_error("Couldn't find PDB file. Tried: " + ppdb.string());
 }
 
-pdbparser::pdbparser(PeFile* pe) : pe_(pe) {}
+PdbReader::PdbReader(PeFile* pe) : pe_(pe) {}
 
-std::vector<pdbparser::sym_func> pdbparser::parse_functions() {
+std::vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
     std::string pdb_path = find_pdb_path(pe_);
 
     HANDLE hFile = CreateFileA(pdb_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
@@ -76,7 +76,7 @@ std::vector<pdbparser::sym_func> pdbparser::parse_functions() {
         throw std::runtime_error("Failed to map PDB file");
     }
 
-    std::vector<sym_func> functions;
+    std::vector<FuncInfo> functions;
 
     try {
         const PDB::RawFile rawPdbFile(mapped_data);
@@ -88,7 +88,6 @@ std::vector<pdbparser::sym_func> pdbparser::parse_functions() {
         const PDB::CoalescedMSFStream symbolRecordStream =
             dbiStream.CreateSymbolRecordStream(rawPdbFile);
 
-        int id_counter = 0;
         std::unordered_set<uint32_t> seen_rvas;
 
         {
@@ -142,11 +141,10 @@ std::vector<pdbparser::sym_func> pdbparser::parse_functions() {
                             return;
                         seen_rvas.emplace(rva);
 
-                        sym_func fn{};
-                        fn.id     = id_counter++;
-                        fn.offset = rva;
-                        fn.name   = name;
-                        fn.size   = size;
+                        FuncInfo fn{};
+                        fn.rva       = rva;
+                        fn.name      = name;
+                        fn.code_size = size;
                         functions.push_back(fn);
                     });
             }
@@ -176,23 +174,22 @@ std::vector<pdbparser::sym_func> pdbparser::parse_functions() {
                     continue;
                 seen_rvas.emplace(rva);
 
-                sym_func fn{};
-                fn.id     = id_counter++;
-                fn.offset = rva;
-                fn.name   = record->data.S_PUB32.name;
-                fn.size   = 0u;
+                FuncInfo fn{};
+                fn.rva       = rva;
+                fn.name      = record->data.S_PUB32.name;
+                fn.code_size = 0u;
                 functions.push_back(fn);
             }
         }
 
         std::sort(functions.begin(), functions.end(),
-                  [](const sym_func& a, const sym_func& b) {
-                      return a.offset < b.offset;
+                  [](const FuncInfo& a, const FuncInfo& b) {
+                      return a.rva < b.rva;
                   });
 
         for (size_t i = 0; i + 1 < functions.size(); ++i) {
-            if (functions[i].size == 0 && functions[i + 1].offset > functions[i].offset)
-                functions[i].size = functions[i + 1].offset - functions[i].offset;
+            if (functions[i].code_size == 0 && functions[i + 1].rva > functions[i].rva)
+                functions[i].code_size = functions[i + 1].rva - functions[i].rva;
         }
     }
     catch (...) {

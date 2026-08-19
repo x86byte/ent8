@@ -78,8 +78,8 @@ int main(int argc, char* argv[]) {
         PeFile pe(binary_path);
         printf("[*] Type   : %s  (EP RVA = 0x%08X)\n",
                pe_type_str(pe.type()), pe.entry_rva());
-        pdbparser pdb(&pe);
-        auto functions = pdb.parse_functions();
+        PdbReader pdb(&pe);
+        auto functions = pdb.enumerate_functions();
         printf("[*] PDB    : %d function(s) found\n\n",
                (int)functions.size());
         uint32_t n_fns     = (uint32_t)functions.size();

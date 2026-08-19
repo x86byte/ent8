@@ -74,7 +74,7 @@ public:
         int instr_slot;
     };
     explicit obfuscator(PeFile* pe);
-    void register_function_table(std::vector<pdbparser::sym_func> syms);
+    void register_function_table(std::vector<PdbReader::FuncInfo> syms);
     void run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub, bool patch_ep);
     uint32_t get_added_size();
     std::vector<instruction_t> disassemble_blob(void* fn, uint32_t len);

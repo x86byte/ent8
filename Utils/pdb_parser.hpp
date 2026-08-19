@@ -1,23 +1,20 @@
 #pragma once
 #include "../PE/pe_parser.hpp"
+#include <cstdint>
 #include <string>
 #include <vector>
-class pdbparser {
+
+class PdbReader {
+public:
+    struct FuncInfo {
+        uint32_t rva        = 0;
+        uint32_t code_size  = 0;
+        std::string name;
+    };
+
+    explicit PdbReader(PeFile* pe);
+    std::vector<FuncInfo> enumerate_functions();
+
 private:
     PeFile* pe_;
-public:
-    struct sym_func {
-        int id;
-        uint32_t    offset;
-        std::string name;
-        uint32_t    size;
-        bool obfuscate      = true;
-        bool ctfflattening  = true;
-        bool movobf         = true;
-        bool mutateobf      = true;
-        bool leaobf         = true;
-        bool antidisassembly= true;
-    };
-    pdbparser(PeFile* pe);
-    std::vector<sym_func> parse_functions();
 };

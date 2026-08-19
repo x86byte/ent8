@@ -19,29 +19,23 @@ obfuscator::obfuscator(PeFile* pe) : pe(pe) {
     if (!ZYAN_SUCCESS(ZydisFormatterInit(&formatter, ZYDIS_FORMATTER_STYLE_INTEL)))
         throw std::runtime_error("formatter init failed");
 }
-void obfuscator::register_function_table(std::vector<pdbparser::sym_func> syms) {
+void obfuscator::register_function_table(std::vector<PdbReader::FuncInfo> syms) {
     auto* sec = pe->section(".text");
     if (!sec) throw std::runtime_error("no .text section");
     std::set<uint32_t> seen_rvas;
     for (auto& sym : syms) {
-        if (!sym.obfuscate)           continue;
-        if (sym.size < 5)             continue;
-        if (!seen_rvas.insert(sym.offset).second) continue;
+        if (sym.code_size < 5)             continue;
+        if (!seen_rvas.insert(sym.rva).second) continue;
         const uint8_t* fn_base =
-                pe->buffer()->data() + sec->VirtualAddress + sym.offset;
-        function_t fn(function_iterator++, sym.name, sym.offset, sym.size);
-        fn.ctfflattening  = sym.ctfflattening;
-        fn.movobf         = sym.movobf;
-        fn.mutateobf      = sym.mutateobf;
-        fn.leaobf         = sym.leaobf;
-        fn.antidisassembly= sym.antidisassembly;
+                pe->buffer()->data() + sec->VirtualAddress + sym.rva;
+        function_t fn(function_iterator++, sym.name, sym.rva, sym.code_size);
         ZydisDisassembledInstruction z{};
         uint32_t cursor = 0;
         bool first      = true;
         while (ZYAN_SUCCESS(ZydisDisassembleIntel(
                 ZYDIS_MACHINE_MODE_LONG_64,
                 (ZyanU64)(fn_base + cursor),
-                fn_base + cursor, sym.size - cursor, &z)))
+                fn_base + cursor, sym.code_size - cursor, &z)))
         {
             instruction_t ins;
             ins.runtime_address   = (uint64_t)(fn_base + cursor);

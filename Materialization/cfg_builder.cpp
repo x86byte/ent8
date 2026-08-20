@@ -3,6 +3,7 @@
 #include <queue>
 #include <cstdio>
 #include <cstring>
+#include "../Utils/ent8_Macros.hpp"
 namespace ent8 {
 Reg zydis_reg_to_ent8(ZydisRegister zr) {
     ZydisRegister p = ZydisRegisterGetLargestEnclosing(
@@ -310,7 +311,7 @@ std::vector<std::unique_ptr<Function>> CfgBuilder::build_all(bool verbose) const
     size_t done = 0, total = pdata.size();
     for (auto& pd : pdata) {
         if (verbose && done % 100 == 0)
-            std::printf("  [CFG] %zu / %zu  RVA=%08X\r", done, total, pd.begin_rva);
+            std::printf("  " MSG_CFG "%zu / %zu  RVA=%08X\r", done, total, pd.begin_rva);
         std::fprintf(stderr, "  build RVA=%08X  size=%u\n", pd.begin_rva, pd.size());
         try {
             auto fn = build(pd.begin_rva, pd.end_rva);
@@ -318,9 +319,9 @@ std::vector<std::unique_ptr<Function>> CfgBuilder::build_all(bool verbose) const
             covered.insert(pd.begin_rva);
             result.push_back(std::move(fn));
         } catch (const std::exception& ex) {
-            std::fprintf(stderr, "  SKIP (exception): %s\n", ex.what());
+            std::fprintf(stderr, "  " MSG_SKIPPED " (exception): %s\n", ex.what());
         } catch (...) {
-            std::fprintf(stderr, "  SKIP (unknown exception)\n");
+            std::fprintf(stderr, "  " MSG_SKIPPED " (unknown exception)\n");
         }
         ++done;
     }

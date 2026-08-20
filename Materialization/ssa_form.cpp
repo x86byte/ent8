@@ -4,6 +4,7 @@
 #include <queue>
 #include <numeric>
 #include <stack>
+#include "../Utils/ent8_Macros.hpp"
 namespace ent8 {
 static constexpr uint32_t kMaxBlocks = 2000;
 std::unique_ptr<SsaFunction> SsaBuilder::build(const Function& fn) {
@@ -299,7 +300,7 @@ void SsaBuilder::rename_iterative(const Function& fn, SsaFunction& ssa) {
 }
 void SsaFunction::dump() const {
     if (skipped) {
-        std::printf("=== SSA: %s  [SKIPPED — too many blocks] ===\n",
+        std::printf("=== SSA: %s  " MSG_SKIPPED " — too many blocks] ===\n",
                     original ? original->name.c_str() : "<null>");
         return;
     }
@@ -339,7 +340,7 @@ void SsaFunction::dump() const {
     }
     size_t total_phis = 0;
     for (auto& sb : blocks) total_phis += sb.phis.size();
-    std::printf("  [SSA] blocks=%zu  phis=%zu  defs=%zu\n",
+    std::printf("  " MSG_SSA " blocks=%zu  phis=%zu  defs=%zu\n",
                 blocks.size(), total_phis, all_defs.size());
 }
 }

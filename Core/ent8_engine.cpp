@@ -1,4 +1,5 @@
 #include "ent8_engine.hpp"
+#include "../Utils/ent8_Macros.hpp"
 #include "../Materialization/semantic_bridge.hpp"
 #include <iostream>
 #include <bit>
@@ -95,7 +96,7 @@ void obfuscator::register_function_table(std::vector<PdbReader::FuncInfo> syms) 
             if (!fn.instructions.empty()) {
                 fn.size = cursor;
                 functions.push_back(std::move(fn));
-                dbg_log("[EP-FALLBACK] injected synthetic EP function at RVA 0x%08X (%u bytes, %zu instrs)\n",
+                dbg_log(MSG_EP_FALL "injected synthetic EP function at RVA 0x%08X (%u bytes, %zu instrs)\n",
                     ep_rva, cursor, functions.back().instructions.size());
             }
         }

@@ -25,10 +25,10 @@ void obfuscator::register_function_table(std::vector<PdbReader::FuncInfo> syms) 
     std::set<uint32_t> seen_rvas;
     for (auto& sym : syms) {
         if (sym.code_size < 5)             continue;
-        if (!seen_rvas.insert(sym.rva).second) continue;
+        if (!seen_rvas.insert(sym.offset).second) continue;
         const uint8_t* fn_base =
-                pe->buffer()->data() + sec->VirtualAddress + sym.rva;
-        function_t fn(function_iterator++, sym.name, sym.rva, sym.code_size);
+                pe->buffer()->data() + sec->VirtualAddress + sym.offset;
+        function_t fn(function_iterator++, sym.name, sym.offset, sym.code_size);
         ZydisDisassembledInstruction z{};
         uint32_t cursor = 0;
         bool first      = true;

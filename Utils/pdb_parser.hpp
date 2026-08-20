@@ -7,8 +7,8 @@
 class PdbReader {
 public:
     struct FuncInfo {
-        uint32_t rva        = 0;
-        uint32_t code_size  = 0;
+        uint32_t offset      = 0;
+        uint32_t code_size   = 0;
         std::string name;
     };
 

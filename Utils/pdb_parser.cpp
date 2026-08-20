@@ -88,7 +88,7 @@ std::vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
         const PDB::CoalescedMSFStream symbolRecordStream =
             dbiStream.CreateSymbolRecordStream(rawPdbFile);
 
-        std::unordered_set<uint32_t> seen_rvas;
+        std::unordered_set<uint32_t> seen_offsets;
 
         {
             const PDB::ArrayView<PDB::ModuleInfoStream::Module> modules =
@@ -104,45 +104,37 @@ std::vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                 moduleSymbolStream.ForEachSymbol(
                     [&](const PDB::CodeView::DBI::Record* record) {
                         const char* name = nullptr;
-                        uint32_t rva = 0u;
+                        uint32_t offset = 0u;
                         uint32_t size = 0u;
 
                         auto kind = record->header.kind;
                         if (kind == PDB::CodeView::DBI::SymbolRecordKind::S_LPROC32) {
-                            name = record->data.S_LPROC32.name;
-                            rva = imageSectionStream.ConvertSectionOffsetToRVA(
-                                record->data.S_LPROC32.section,
-                                record->data.S_LPROC32.offset);
-                            size = record->data.S_LPROC32.codeSize;
+                            name   = record->data.S_LPROC32.name;
+                            offset = record->data.S_LPROC32.offset;
+                            size   = record->data.S_LPROC32.codeSize;
                         } else if (kind == PDB::CodeView::DBI::SymbolRecordKind::S_GPROC32) {
-                            name = record->data.S_GPROC32.name;
-                            rva = imageSectionStream.ConvertSectionOffsetToRVA(
-                                record->data.S_GPROC32.section,
-                                record->data.S_GPROC32.offset);
-                            size = record->data.S_GPROC32.codeSize;
+                            name   = record->data.S_GPROC32.name;
+                            offset = record->data.S_GPROC32.offset;
+                            size   = record->data.S_GPROC32.codeSize;
                         } else if (kind == PDB::CodeView::DBI::SymbolRecordKind::S_LPROC32_ID) {
-                            name = record->data.S_LPROC32_ID.name;
-                            rva = imageSectionStream.ConvertSectionOffsetToRVA(
-                                record->data.S_LPROC32_ID.section,
-                                record->data.S_LPROC32_ID.offset);
-                            size = record->data.S_LPROC32_ID.codeSize;
+                            name   = record->data.S_LPROC32_ID.name;
+                            offset = record->data.S_LPROC32_ID.offset;
+                            size   = record->data.S_LPROC32_ID.codeSize;
                         } else if (kind == PDB::CodeView::DBI::SymbolRecordKind::S_GPROC32_ID) {
-                            name = record->data.S_GPROC32_ID.name;
-                            rva = imageSectionStream.ConvertSectionOffsetToRVA(
-                                record->data.S_GPROC32_ID.section,
-                                record->data.S_GPROC32_ID.offset);
-                            size = record->data.S_GPROC32_ID.codeSize;
+                            name   = record->data.S_GPROC32_ID.name;
+                            offset = record->data.S_GPROC32_ID.offset;
+                            size   = record->data.S_GPROC32_ID.codeSize;
                         }
 
-                        if (rva == 0u || !name)
+                        if (!name || offset == 0u)
                             return;
 
-                        if (seen_rvas.count(rva))
+                        if (seen_offsets.count(offset))
                             return;
-                        seen_rvas.emplace(rva);
+                        seen_offsets.emplace(offset);
 
                         FuncInfo fn{};
-                        fn.rva       = rva;
+                        fn.offset    = offset;
                         fn.name      = name;
                         fn.code_size = size;
                         functions.push_back(fn);
@@ -166,16 +158,15 @@ std::vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                      PDB_AS_UNDERLYING(PDB::CodeView::DBI::PublicSymbolFlags::Function)) == 0u)
                     continue;
 
-                const uint32_t rva = imageSectionStream.ConvertSectionOffsetToRVA(
-                    record->data.S_PUB32.section, record->data.S_PUB32.offset);
-                if (rva == 0u)
+                uint32_t offset = record->data.S_PUB32.offset;
+                if (offset == 0u)
                     continue;
-                if (seen_rvas.count(rva))
+                if (seen_offsets.count(offset))
                     continue;
-                seen_rvas.emplace(rva);
+                seen_offsets.emplace(offset);
 
                 FuncInfo fn{};
-                fn.rva       = rva;
+                fn.offset    = offset;
                 fn.name      = record->data.S_PUB32.name;
                 fn.code_size = 0u;
                 functions.push_back(fn);
@@ -184,12 +175,12 @@ std::vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
 
         std::sort(functions.begin(), functions.end(),
                   [](const FuncInfo& a, const FuncInfo& b) {
-                      return a.rva < b.rva;
+                      return a.offset < b.offset;
                   });
 
         for (size_t i = 0; i + 1 < functions.size(); ++i) {
-            if (functions[i].code_size == 0 && functions[i + 1].rva > functions[i].rva)
-                functions[i].code_size = functions[i + 1].rva - functions[i].rva;
+            if (functions[i].code_size == 0 && functions[i + 1].offset > functions[i].offset)
+                functions[i].code_size = functions[i + 1].offset - functions[i].offset;
         }
     }
     catch (...) {

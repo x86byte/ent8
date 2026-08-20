@@ -27,3 +27,17 @@ tmp_*.log
 Debug/
 Release/
 x64/
+
+# CMake generated files
+*.vcxproj
+*.vcxproj.filters
+*.sln
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+_deps/
+
+# Test artifacts
+*.obj
+*.ilk
+*.pdb

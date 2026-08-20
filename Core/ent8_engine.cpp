@@ -854,7 +854,6 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
         throw std::runtime_error("couldn't index relative references");
     auto* opt = &pe->nt()->OptionalHeader;
     bool is_kernel = (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE);
-    const bool enable_iat_obfuscation = true;
     const bool kernel_disable_cff_large = true;
     const size_t kernel_cff_instr_limit = 2000;
     const int progress_interval = 100;
@@ -863,7 +862,6 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
     } else {
         dbg_log("[dbg] Userland binary detected\n");
     }
-    dbg_log("[dbg] IAT obfuscation: %s\n", enable_iat_obfuscation ? "enabled" : "disabled");
     if (is_kernel && kernel_disable_cff_large) {
         dbg_log("[dbg] Kernel CFF guard: skip flatten when instrs >= %zu\n", kernel_cff_instr_limit);
     }
@@ -889,8 +887,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
      int cnt_loop_obf    = 0;
       int cnt_data_corrupt = 0;
       int cnt_dead_aa      = 0;
-     int cnt_iat         = 0;
-     int cnt_mov         = 0;
+      int cnt_mov         = 0;
      int cnt_add         = 0;
      int cnt_sub         = 0;
      int cnt_neg         = 0;
@@ -999,8 +996,6 @@ int cnt_fns_done    = 0;
              ins != func->instructions.end(); ++ins)
         {
             if (ins->runtime_address == 0) continue;
-            if (enable_iat_obfuscation && is_kernel && ins->isjmpcall && ins->relative.target_inst_id == -1)
-                if (obfuscate_iat_call(func, ins)) ++cnt_iat;
             bool _mangled = false;
             const auto mnem = ins->zyinstr.info.mnemonic;
             const bool fragile_point =
@@ -1235,7 +1230,6 @@ int cnt_fns_done    = 0;
      dbg_log("  Loop obfuscations:        %d\n",  cnt_loop_obf);
      dbg_log("  Data corruption traps:    %d\n", cnt_data_corrupt);
      dbg_log("  Dead-code anti-analysis:  %d\n", cnt_dead_aa);
-     dbg_log("  IAT calls obfuscated:     %d\n",  cnt_iat);
      dbg_log("  XOR manglings:            %d\n",  cnt_xor);
      dbg_log("  AND manglings:            %d\n",  cnt_and);
      dbg_log("  OR  manglings:            %d\n",  cnt_or);

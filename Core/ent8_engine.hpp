@@ -110,7 +110,6 @@ private:
     void compile(PIMAGE_SECTION_HEADER sec);
     void add_custom_entry(PIMAGE_SECTION_HEADER sec);
     bool flatten_control_flow(std::vector<function_t>::iterator& func_iter);
-    bool obfuscate_iat_call(std::vector<function_t>::iterator& func_iter, std::vector<instruction_t>::iterator& instr_iter);
     bool mangle_lea(std::vector<function_t>::iterator& func_iter, std::vector<instruction_t>::iterator& instr_iter);
     bool mangle_ff(std::vector<function_t>::iterator& func_iter, std::vector<instruction_t>::iterator& instr_iter);
     bool add_junk(std::vector<function_t>::iterator& func_iter, std::vector<instruction_t>::iterator& instr_iter);

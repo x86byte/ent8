@@ -64,8 +64,7 @@ set(SOURCES
     Instrumentation/mutate_sub.cpp
     Instrumentation/mutate_logic.cpp
     Instrumentation/mutate_stack.cpp
-     Instrumentation/iat_obf.cpp
-     Instrumentation/bb_driver.cpp
+      Instrumentation/bb_driver.cpp
      Instrumentation/inject_opaque.cpp
      Instrumentation/inject_dead.cpp
      Instrumentation/inject_loop.cpp

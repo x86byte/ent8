@@ -6,6 +6,7 @@
 #include <string_view>
 #include <span>
 #include <optional>
+using namespace std;
 namespace ent8 {
 struct SectionInfo {
     char     name[9]   = {};
@@ -22,15 +23,15 @@ struct SectionInfo {
     bool is_data()   const { return (chars & IMAGE_SCN_CNT_INITIALIZED_DATA)!= 0; }
 };
 struct ExportEntry {
-    std::string name;
+    string name;
     uint16_t    ordinal = 0;
     RVA         rva     = 0;
     bool        is_forwarded = false;
-    std::string forwarder_string;
+    string forwarder_string;
 };
 struct ImportEntry {
-    std::string module_name;
-    std::string func_name;
+    string module_name;
+    string func_name;
     uint16_t    ordinal = 0;
     RVA         iat_rva = 0;
 };
@@ -53,8 +54,8 @@ struct RelocEntry {
 };
 class PeImage {
 public:
-    static std::unique_ptr<PeImage> from_file(const std::string& path);
-    static std::unique_ptr<PeImage> from_memory(const void* data, size_t size);
+    static unique_ptr<PeImage> from_file(const string& path);
+    static unique_ptr<PeImage> from_memory(const void* data, size_t size);
     ~PeImage();
     PeImage(const PeImage&)            = delete;
     PeImage& operator=(const PeImage&) = delete;
@@ -63,27 +64,28 @@ public:
     VA       image_base()    const { return image_base_;    }
     RVA      entry_point()   const { return entry_point_;   }
     uint32_t size_of_image() const { return size_of_image_; }
-    const std::vector<SectionInfo>& sections() const { return sections_; }
-    const SectionInfo* section_by_name(std::string_view name) const;
+    const vector<SectionInfo>& sections() const { return sections_; }
+    const SectionInfo* section_by_name(string_view name) const;
     const SectionInfo* section_containing_rva(RVA r)          const;
     Off  rva_to_offset(RVA r)  const;
     RVA  offset_to_rva(Off o)  const;
     VA   rva_to_va(RVA r)      const { return image_base_ + r; }
     RVA  va_to_rva(VA v)       const { return static_cast<RVA>(v - image_base_); }
-    std::span<const uint8_t> bytes_at_rva(RVA r,    size_t hint = 0) const;
-    std::span<const uint8_t> bytes_at_offset(Off o, size_t hint = 0) const;
+    span<const uint8_t> bytes_at_rva(RVA r,    size_t hint = 0) const;
+    span<const uint8_t> bytes_at_offset(Off o, size_t hint = 0) const;
     template<typename T>
     const T* read_at_rva(RVA r) const {
         auto sp = bytes_at_rva(r, sizeof(T));
-        if (sp.size() < sizeof(T)) return nullptr;
+        if (sp.size() < sizeof(T))
+            return nullptr;
         return reinterpret_cast<const T*>(sp.data());
     }
-    const std::vector<ExportEntry>&  exports()  const { return exports_;  }
-    const std::vector<ImportEntry>&  imports()  const { return imports_;  }
-    const std::vector<PdataEntry>&   pdata()    const { return pdata_;    }
-    const std::vector<RelocEntry>&   relocs()   const { return relocs_;   }
-    std::vector<RVA> discover_functions(bool include_heuristic = true) const;
-    std::optional<UnwindInfo> parse_unwind_info(const PdataEntry& e) const;
+    const vector<ExportEntry>&  exports()  const { return exports_;  }
+    const vector<ImportEntry>&  imports()  const { return imports_;  }
+    const vector<PdataEntry>&   pdata()    const { return pdata_;    }
+    const vector<RelocEntry>&   relocs()   const { return relocs_;   }
+    vector<RVA> discover_functions(bool include_heuristic = true) const;
+    optional<UnwindInfo> parse_unwind_info(const PdataEntry& e) const;
     void dump_headers()  const;
     void dump_sections() const;
     void dump_exports()  const;
@@ -112,10 +114,10 @@ private:
     RVA      entry_point_   = 0;
     uint32_t size_of_image_ = 0;
     const IMAGE_NT_HEADERS64* nt64_ = nullptr;
-    std::vector<SectionInfo> sections_;
-    std::vector<ExportEntry> exports_;
-    std::vector<ImportEntry> imports_;
-    std::vector<PdataEntry>  pdata_;
-    std::vector<RelocEntry>  relocs_;
+    vector<SectionInfo> sections_;
+    vector<ExportEntry> exports_;
+    vector<ImportEntry> imports_;
+    vector<PdataEntry>  pdata_;
+    vector<RelocEntry>  relocs_;
 };
 }

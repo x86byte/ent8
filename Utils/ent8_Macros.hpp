@@ -21,6 +21,9 @@
 #define MSG_CRYPTO     "  [CRYPTO]"
 #define MSG_SKIPPED    "[SKIPPED] "
 
+// ── println (printf + newline) ─────────────────────────────────────
+#define println(fmt, ...)        printf(fmt "\n", ##__VA_ARGS__)
+
 // ── Combined status macros (prefix + common one-liners) ─────────────
 #define LOG_INFO(fmt, ...)       printf(MSG_INFO fmt, ##__VA_ARGS__)
 #define LOG_SUCCESS(fmt, ...)    printf(MSG_SUCCESS fmt, ##__VA_ARGS__)

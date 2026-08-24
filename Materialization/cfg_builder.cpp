@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstring>
 #include "../Utils/ent8_Macros.hpp"
+using namespace std;
 namespace ent8 {
 Reg zydis_reg_to_ent8(ZydisRegister zr) {
     ZydisRegister p = ZydisRegisterGetLargestEnclosing(
@@ -29,12 +30,13 @@ Reg zydis_reg_to_ent8(ZydisRegister zr) {
         default:                    return Reg::INVALID;
     }
 }
-std::string Instruction::to_string(const ZydisDecoder& dec,
+string Instruction::to_string(const ZydisDecoder& dec,
                                    const ZydisFormatter& fmt) const {
-    if (!length) return "<empty>";
-    auto ins = std::make_unique<ZydisDecodedInstruction>();
-    auto ops = std::make_unique<ZydisDecodedOperand[]>(ZYDIS_MAX_OPERAND_COUNT);
-    std::memset(ins.get(), 0, sizeof(*ins));
+    if (!length)
+        return "<empty>";
+    auto ins = make_unique<ZydisDecodedInstruction>();
+    auto ops = make_unique<ZydisDecodedOperand[]>(ZYDIS_MAX_OPERAND_COUNT);
+    memset(ins.get(), 0, sizeof(*ins));
     if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(
             &dec, bytes, length, ins.get(), ops.get())))
         return "<decode error>";
@@ -55,7 +57,7 @@ CfgBuilder::CfgBuilder(const PeImage& pe) : pe_(pe) {
         if (!ex.name.empty() && !ex.is_forwarded && ex.rva)
             export_names_[ex.rva] = ex.name;
 }
-std::optional<VA> CfgBuilder::resolve_branch_target(
+optional<VA> CfgBuilder::resolve_branch_target(
         VA insn_va, size_t insn_len,
         const ZydisDecodedOperand* ops, uint8_t op_count) const {
     for (uint8_t i = 0; i < op_count; ++i) {
@@ -66,7 +68,7 @@ std::optional<VA> CfgBuilder::resolve_branch_target(
             return target;
         }
     }
-    return std::nullopt;
+    return nullopt;
 }
 void CfgBuilder::compute_def_use(Instruction& ins,
                                   const ZydisDecodedInstruction& raw,
@@ -75,24 +77,30 @@ void CfgBuilder::compute_def_use(Instruction& ins,
     bool uses_arr[static_cast<size_t>(Reg::COUNT)] = {};
     auto mark_def = [&](ZydisRegister zr) {
         Reg r = zydis_reg_to_ent8(zr);
-        if (r != Reg::INVALID) defs_arr[static_cast<size_t>(r)] = true;
+        if (r != Reg::INVALID)
+            defs_arr[static_cast<size_t>(r)] = true;
     };
     auto mark_use = [&](ZydisRegister zr) {
         Reg r = zydis_reg_to_ent8(zr);
-        if (r != Reg::INVALID) uses_arr[static_cast<size_t>(r)] = true;
+        if (r != Reg::INVALID)
+            uses_arr[static_cast<size_t>(r)] = true;
     };
-    uint8_t nops = std::min<uint8_t>(raw.operand_count_visible,
+    uint8_t nops = min<uint8_t>(raw.operand_count_visible,
                                      ZYDIS_MAX_OPERAND_COUNT_VISIBLE);
     for (uint8_t i = 0; i < nops; ++i) {
         const auto& op = ops[i];
         switch (op.type) {
         case ZYDIS_OPERAND_TYPE_REGISTER:
-            if (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ)  mark_use(op.reg.value);
-            if (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) mark_def(op.reg.value);
+            if (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ)
+                mark_use(op.reg.value);
+            if (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)
+                mark_def(op.reg.value);
             break;
         case ZYDIS_OPERAND_TYPE_MEMORY:
-            if (op.mem.base  != ZYDIS_REGISTER_NONE) mark_use(op.mem.base);
-            if (op.mem.index != ZYDIS_REGISTER_NONE) mark_use(op.mem.index);
+            if (op.mem.base  != ZYDIS_REGISTER_NONE)
+                mark_use(op.mem.base);
+            if (op.mem.index != ZYDIS_REGISTER_NONE)
+                mark_use(op.mem.index);
             if (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ)
                 uses_arr[static_cast<size_t>(Reg::MEM)] = true;
             if (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)
@@ -107,14 +115,18 @@ void CfgBuilder::compute_def_use(Instruction& ins,
             raw.cpu_flags->set_0     |
             raw.cpu_flags->set_1     |
             raw.cpu_flags->undefined;
-        if (any_write)             defs_arr[static_cast<size_t>(Reg::RFLAGS)] = true;
-        if (raw.cpu_flags->tested) uses_arr[static_cast<size_t>(Reg::RFLAGS)] = true;
+        if (any_write)
+            defs_arr[static_cast<size_t>(Reg::RFLAGS)] = true;
+        if (raw.cpu_flags->tested)
+            uses_arr[static_cast<size_t>(Reg::RFLAGS)] = true;
     }
     ins.defs.clear();
     ins.uses.clear();
     for (size_t ri = 0; ri < static_cast<size_t>(Reg::COUNT); ++ri) {
-        if (defs_arr[ri]) ins.defs.push_back(static_cast<Reg>(ri));
-        if (uses_arr[ri]) ins.uses.push_back(static_cast<Reg>(ri));
+        if (defs_arr[ri])
+            ins.defs.push_back(static_cast<Reg>(ri));
+        if (uses_arr[ri])
+            ins.uses.push_back(static_cast<Reg>(ri));
     }
 }
 bool CfgBuilder::decode_one(const uint8_t* data, size_t total,
@@ -122,19 +134,22 @@ bool CfgBuilder::decode_one(const uint8_t* data, size_t total,
                              ZydisDecodedInstruction& ins_out,
                              ZydisDecodedOperand*     ops_out,
                              Instruction&             result) const {
-    if (offset >= total) return false;
-    std::memset(&ins_out, 0, sizeof(ins_out));
+    if (offset >= total)
+        return false;
+    memset(&ins_out, 0, sizeof(ins_out));
     ZyanStatus st = ZydisDecoderDecodeFull(
         &dec_, data + offset, total - offset, &ins_out, ops_out);
-    if (!ZYAN_SUCCESS(st)) return false;
+    if (!ZYAN_SUCCESS(st))
+        return false;
     uint8_t len = static_cast<uint8_t>(ins_out.length);
-    if (len == 0 || len > 15) return false;
+    if (len == 0 || len > 15)
+        return false;
     result.va     = base_va + offset;
     result.length = len;
-    std::memcpy(result.bytes, data + offset, len);
+    memcpy(result.bytes, data + offset, len);
     result.mnemonic              = ins_out.mnemonic;
     result.category              = ins_out.meta.category;
-    result.operand_count_visible = std::min<uint8_t>(
+    result.operand_count_visible = min<uint8_t>(
         ins_out.operand_count_visible, ZYDIS_MAX_OPERAND_COUNT_VISIBLE);
     compute_def_use(result, ins_out, ops_out);
     result.targets.clear();
@@ -145,7 +160,8 @@ bool CfgBuilder::decode_one(const uint8_t* data, size_t total,
     if (is_branch) {
         auto tgt = resolve_branch_target(
             result.va, len, ops_out, result.operand_count_visible);
-        if (tgt) result.targets.push_back(*tgt);
+        if (tgt)
+            result.targets.push_back(*tgt);
         if (ins_out.meta.category == ZYDIS_CATEGORY_COND_BR)
             result.targets.push_back(result.va + len);
     }
@@ -153,15 +169,16 @@ bool CfgBuilder::decode_one(const uint8_t* data, size_t total,
     return true;
 }
 void CfgBuilder::build_cfg(Function& fn,
-                            std::vector<Instruction>& insns) const {
-    if (insns.empty()) return;
+                            vector<Instruction>& insns) const {
+    if (insns.empty())
+        return;
     VA func_va = insns.front().va;
     (void)func_va;
-    std::unordered_map<VA, size_t> va_to_idx;
+    unordered_map<VA, size_t> va_to_idx;
     va_to_idx.reserve(insns.size());
     for (size_t i = 0; i < insns.size(); ++i)
         va_to_idx[insns[i].va] = i;
-    std::unordered_set<VA> leaders;
+    unordered_set<VA> leaders;
     leaders.reserve(insns.size() * 2);
     leaders.insert(insns.front().va);
     for (auto& ins : insns) {
@@ -181,16 +198,19 @@ void CfgBuilder::build_cfg(Function& fn,
         size_t start = idx;
         for (; idx < insns.size(); ++idx) {
             VA cur = insns[idx].va;
-            if (idx != start && leaders.count(cur)) break;
-            bb.instrs.push_back(std::move(insns[idx]));
+            if (idx != start && leaders.count(cur))
+                break;
+            bb.instrs.push_back(move(insns[idx]));
             bool term = bb.instrs.back().is_terminator()
                      || bb.instrs.back().is_jcc();
             if (term) { ++idx; break; }
         }
-        if (bb.instrs.empty()) continue;
+        if (bb.instrs.empty())
+            continue;
         bb.va_end = bb.instrs.back().va + bb.instrs.back().length;
         const auto& last = bb.instrs.back();
-        if      (last.is_ret())  bb.kind = BlockKind::Ret;
+        if (last.is_ret())
+            bb.kind = BlockKind::Ret;
         else if (last.is_jcc())  bb.kind = BlockKind::ConditionalBranch;
         else if (last.is_jmp()) {
             bool indirect = last.targets.empty();
@@ -200,18 +220,20 @@ void CfgBuilder::build_cfg(Function& fn,
         else if (last.is_call()) bb.kind = BlockKind::Call;
         else                     bb.kind = BlockKind::Normal;
         fn.va_to_block[bb.va_start] = bb.id;
-        fn.blocks.push_back(std::move(bb));
+        fn.blocks.push_back(move(bb));
     }
     for (auto& bb : fn.blocks) {
-        if (bb.instrs.empty()) continue;
+        if (bb.instrs.empty())
+            continue;
         const auto& last = bb.instrs.back();
         auto add_edge = [&](VA tva) {
             uint32_t tid = fn.find_block(tva);
-            if (tid == UINT32_MAX) return;
-            if (std::find(bb.succs.begin(), bb.succs.end(), tid) == bb.succs.end())
+            if (tid == UINT32_MAX)
+                return;
+            if (find(bb.succs.begin(), bb.succs.end(), tid) == bb.succs.end())
                 bb.succs.push_back(tid);
             auto& tbb = fn.blocks[tid];
-            if (std::find(tbb.preds.begin(), tbb.preds.end(), bb.id) == tbb.preds.end())
+            if (find(tbb.preds.begin(), tbb.preds.end(), bb.id) == tbb.preds.end())
                 tbb.preds.push_back(bb.id);
         };
         switch (bb.kind) {
@@ -219,7 +241,8 @@ void CfgBuilder::build_cfg(Function& fn,
         case BlockKind::IndirectBranch:
             break;
         case BlockKind::UnconditionalBranch:
-            if (!last.targets.empty()) add_edge(last.targets[0]);
+            if (!last.targets.empty())
+                add_edge(last.targets[0]);
             break;
         case BlockKind::ConditionalBranch:
             for (VA t : last.targets) add_edge(t);
@@ -232,9 +255,9 @@ void CfgBuilder::build_cfg(Function& fn,
         }
     }
 }
-std::unique_ptr<Function> CfgBuilder::build(RVA func_rva, RVA end_rva,
+unique_ptr<Function> CfgBuilder::build(RVA func_rva, RVA end_rva,
                                              size_t max_bytes) const {
-    auto fn       = std::make_unique<Function>();
+    auto fn       = make_unique<Function>();
     fn->rva_start = func_rva;
     fn->va_start  = pe_.rva_to_va(func_rva);
     if (auto it = export_names_.find(func_rva); it != export_names_.end())
@@ -249,49 +272,55 @@ std::unique_ptr<Function> CfgBuilder::build(RVA func_rva, RVA end_rva,
         fn->too_large = true;
         return fn;
     }
-    size_t scan = std::min(max_bytes, kMaxFuncBytes);
+    size_t scan = min(max_bytes, kMaxFuncBytes);
     if (end_rva && end_rva > func_rva)
-        scan = std::min(scan, static_cast<size_t>(end_rva - func_rva));
-    std::span<const uint8_t> raw;
+        scan = min(scan, static_cast<size_t>(end_rva - func_rva));
+    span<const uint8_t> raw;
     try { raw = pe_.bytes_at_rva(func_rva, scan); }
     catch (...) { return fn; }
     VA func_va = fn->va_start;
-    auto zins = std::make_unique<ZydisDecodedInstruction>();
-    auto zops = std::make_unique<ZydisDecodedOperand[]>(ZYDIS_MAX_OPERAND_COUNT);
-    std::unordered_map<VA, Instruction> decoded_map;
-    decoded_map.reserve(std::min(scan / 4, size_t(40000)));
-    std::queue<VA>         wl;
-    std::unordered_set<VA> visited;
-    visited.reserve(std::min(scan / 4, size_t(40000)));
+    auto zins = make_unique<ZydisDecodedInstruction>();
+    auto zops = make_unique<ZydisDecodedOperand[]>(ZYDIS_MAX_OPERAND_COUNT);
+    unordered_map<VA, Instruction> decoded_map;
+    decoded_map.reserve(min(scan / 4, size_t(40000)));
+    queue<VA>         wl;
+    unordered_set<VA> visited;
+    visited.reserve(min(scan / 4, size_t(40000)));
     wl.push(func_va);
     while (!wl.empty() && decoded_map.size() < kMaxInstructions) {
         VA cur = wl.front(); wl.pop();
-        if (visited.count(cur)) continue;
-        if (cur < func_va || cur >= func_va + raw.size()) continue;
+        if (visited.count(cur))
+            continue;
+        if (cur < func_va || cur >= func_va + raw.size())
+            continue;
         size_t offset = static_cast<size_t>(cur - func_va);
         while (offset < raw.size() && decoded_map.size() < kMaxInstructions) {
             VA here = func_va + offset;
-            if (visited.count(here)) break;
+            if (visited.count(here))
+                break;
             visited.insert(here);
             Instruction ins;
             if (!decode_one(raw.data(), raw.size(), offset,
                             func_va, *zins, zops.get(), ins)) {
-                if (offset < raw.size()) ++offset;
+                if (offset < raw.size())
+                    ++offset;
                 break;
             }
             for (VA t : ins.targets)
-                if (!visited.count(t)) wl.push(t);
+                if (!visited.count(t))
+                    wl.push(t);
             bool term = ins.is_terminator();
-            decoded_map.emplace(here, std::move(ins));
-            if (term) break;
+            decoded_map.emplace(here, move(ins));
+            if (term)
+                break;
         }
     }
-    std::vector<Instruction> all_insns;
+    vector<Instruction> all_insns;
     all_insns.reserve(decoded_map.size());
     for (auto& [va_, ins_] : decoded_map)
-        all_insns.push_back(std::move(ins_));
+        all_insns.push_back(move(ins_));
     decoded_map.clear();
-    std::sort(all_insns.begin(), all_insns.end(),
+    sort(all_insns.begin(), all_insns.end(),
               [](const Instruction& a, const Instruction& b){
                   return a.va < b.va;
               });
@@ -303,29 +332,30 @@ std::unique_ptr<Function> CfgBuilder::build(RVA func_rva, RVA end_rva,
     build_cfg(*fn, all_insns);
     return fn;
 }
-std::vector<std::unique_ptr<Function>> CfgBuilder::build_all(bool verbose) const {
-    std::vector<std::unique_ptr<Function>> result;
+vector<unique_ptr<Function>> CfgBuilder::build_all(bool verbose) const {
+    vector<unique_ptr<Function>> result;
     auto& pdata = pe_.pdata();
     result.reserve(pdata.size());
-    std::unordered_set<RVA> covered;
+    unordered_set<RVA> covered;
     size_t done = 0, total = pdata.size();
     for (auto& pd : pdata) {
         if (verbose && done % 100 == 0)
-            std::printf("  " MSG_CFG "%zu / %zu  RVA=%08X\r", done, total, pd.begin_rva);
-        std::fprintf(stderr, "  build RVA=%08X  size=%u\n", pd.begin_rva, pd.size());
+            printf("  " MSG_CFG "%zu / %zu  RVA=%08X\r", done, total, pd.begin_rva);
+        fprintf(stderr, "  build RVA=%08X  size=%u\n", pd.begin_rva, pd.size());
         try {
             auto fn = build(pd.begin_rva, pd.end_rva);
             fn->pdata_entry = &pd;
             covered.insert(pd.begin_rva);
-            result.push_back(std::move(fn));
-        } catch (const std::exception& ex) {
-            std::fprintf(stderr, "  " MSG_SKIPPED " (exception): %s\n", ex.what());
+            result.push_back(move(fn));
+        } catch (const exception& ex) {
+            fprintf(stderr, "  " MSG_SKIPPED " (exception): %s\n", ex.what());
         } catch (...) {
-            std::fprintf(stderr, "  " MSG_SKIPPED " (unknown exception)\n");
+            fprintf(stderr, "  " MSG_SKIPPED " (unknown exception)\n");
         }
         ++done;
     }
-    if (verbose) std::printf("\n");
+    if (verbose)
+        println("");
     RVA ep = pe_.entry_point();
     if (ep && !covered.count(ep))
         result.push_back(build(ep));
@@ -337,38 +367,40 @@ void Function::dump(const ZydisDecoder& dec,
     static const char* kKind[] = {
         "NORMAL","JCC","JMP","CALL","JMP_IND","RET","INVALID"
     };
-    std::printf("Function: %-40s  RVA=[%08X..%08X)  blocks=%zu  instrs=%zu\n",
+    println("Function: %-40s  RVA=[%08X..%08X)  blocks=%zu  instrs=%zu",
         name.c_str(), rva_start, rva_end, blocks.size(), total_instructions());
-    if (!with_instrs) return;
+    if (!with_instrs)
+        return;
     for (auto& bb : blocks) {
         int ki = static_cast<int>(bb.kind);
-        if (ki > 6) ki = 6;
-        std::printf("  BB#%u [%016llX..%016llX) %-8s preds={",
+        if (ki > 6)
+            ki = 6;
+        printf("  BB#%u [%016llX..%016llX) %-8s preds={",
             bb.id, (unsigned long long)bb.va_start,
             (unsigned long long)bb.va_end, kKind[ki]);
         for (size_t i = 0; i < bb.preds.size(); ++i)
-            std::printf("%s%u", i?",":"", bb.preds[i]);
-        std::printf("} succs={");
+            printf("%s%u", i?",":"", bb.preds[i]);
+        printf("} succs={");
         for (size_t i = 0; i < bb.succs.size(); ++i)
-            std::printf("%s%u", i?",":"", bb.succs[i]);
-        std::printf("}\n");
+            printf("%s%u", i?",":"", bb.succs[i]);
+        println("}");
         for (auto& ins : bb.instrs) {
-            std::string dis = ins.to_string(dec, fmt);
-            std::printf("    %016llX  %-40s",
+            string dis = ins.to_string(dec, fmt);
+            printf("    %016llX  %-40s",
                 (unsigned long long)ins.va, dis.c_str());
             if (!ins.defs.empty()) {
-                std::printf("  def:{");
+                printf("  def:{");
                 for (size_t i = 0; i < ins.defs.size(); ++i)
-                    std::printf("%s%s", i?",":"", RegName(ins.defs[i]));
-                std::printf("}");
+                    printf("%s%s", i?",":"", RegName(ins.defs[i]));
+                printf("}");
             }
             if (!ins.uses.empty()) {
-                std::printf("  use:{");
+                printf("  use:{");
                 for (size_t i = 0; i < ins.uses.size(); ++i)
-                    std::printf("%s%s", i?",":"", RegName(ins.uses[i]));
-                std::printf("}");
+                    printf("%s%s", i?",":"", RegName(ins.uses[i]));
+                printf("}");
             }
-            std::printf("\n");
+        println("");
         }
     }
 }

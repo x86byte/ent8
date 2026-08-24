@@ -1,12 +1,14 @@
 #include "../Core/ent8_engine.hpp"
 #include "../Materialization/semantic_bridge.hpp"
+using namespace std;
 bool obfuscator::insert_polynomial_opaque(
-    std::vector<obfuscator::function_t>::iterator& func,
-    std::vector<obfuscator::instruction_t>::iterator& instruction,
+    vector<obfuscator::function_t>::iterator& func,
+    vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.size() < 3) return false;
+    if (dead_list.size() < 3)
+        return false;
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = dead_list[1];
     ZydisRegister rl = dead_list[2];
@@ -47,20 +49,23 @@ bool obfuscator::insert_polynomial_opaque(
     code.reset();
     code.init(this->rt.environment());
     code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn) return false;
+    if (err != asmjit::kErrorOk || !fn)
+        return false;
     auto jit = this->disassemble_blob((uint8_t*)fn, sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;
 }
 bool obfuscator::insert_xor_chain_opaque(
-    std::vector<obfuscator::function_t>::iterator& func,
-    std::vector<obfuscator::instruction_t>::iterator& instruction,
+    vector<obfuscator::function_t>::iterator& func,
+    vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty() || dead_list.size() < 3) return false;
+    if (dead_list.empty() || dead_list.size() < 3)
+        return false;
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = dead_list[1];
     ZydisRegister rt = dead_list[2];
@@ -96,20 +101,23 @@ bool obfuscator::insert_xor_chain_opaque(
     code.reset();
     code.init(this->rt.environment());
     code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn) return false;
+    if (err != asmjit::kErrorOk || !fn)
+        return false;
     auto jit = this->disassemble_blob((uint8_t*)fn, sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;
 }
 bool obfuscator::insert_division_opaque(
-    std::vector<obfuscator::function_t>::iterator& func,
-    std::vector<obfuscator::instruction_t>::iterator& instruction,
+    vector<obfuscator::function_t>::iterator& func,
+    vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty() || dead_list.size() < 2) return false;
+    if (dead_list.empty() || dead_list.size() < 2)
+        return false;
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = dead_list[1];
     auto rd_it = lookupmap.find(rd);
@@ -138,20 +146,23 @@ bool obfuscator::insert_division_opaque(
     code.reset();
     code.init(this->rt.environment());
     code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn) return false;
+    if (err != asmjit::kErrorOk || !fn)
+        return false;
     auto jit = this->disassemble_blob((uint8_t*)fn, sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;
 }
 bool obfuscator::insert_rotate_opaque(
-    std::vector<obfuscator::function_t>::iterator& func,
-    std::vector<obfuscator::instruction_t>::iterator& instruction,
+    vector<obfuscator::function_t>::iterator& func,
+    vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty() || dead_list.size() < 2) return false;
+    if (dead_list.empty() || dead_list.size() < 2)
+        return false;
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = dead_list[1];
     auto rd_it = lookupmap.find(rd);
@@ -182,16 +193,18 @@ bool obfuscator::insert_rotate_opaque(
     code.reset();
     code.init(this->rt.environment());
     code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn) return false;
+    if (err != asmjit::kErrorOk || !fn)
+        return false;
     auto jit = this->disassemble_blob((uint8_t*)fn, sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;
 }
 bool obfuscator::insert_advanced_opaque(
-    std::vector<obfuscator::function_t>::iterator& func,
-    std::vector<obfuscator::instruction_t>::iterator& instruction,
+    vector<obfuscator::function_t>::iterator& func,
+    vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
     int choice = rand() % 3;
@@ -203,29 +216,36 @@ bool obfuscator::insert_advanced_opaque(
     return false;
 }
 bool obfuscator::insert_opaque_predicate(
-    std::vector<obfuscator::function_t>::iterator& func,
-    std::vector<obfuscator::instruction_t>::iterator& instruction,
+    vector<obfuscator::function_t>::iterator& func,
+    vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty()) return false;
+    if (dead_list.empty())
+        return false;
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = info.live_in.first64(true);
-    if (rs == ZYDIS_REGISTER_NONE) rs = dead_list.size() > 1 ? dead_list[1] : dead_list[0];
-    if (rs == ZYDIS_REGISTER_NONE) return false;
+    if (rs == ZYDIS_REGISTER_NONE) rs = dead_list.size()
+        > 1 ? dead_list[1] : dead_list[0];
+    if (rs == ZYDIS_REGISTER_NONE)
+        return false;
     if (rd == rs) {
         for (auto r : info.live_in.all64(true)) {
             if (r != rd) { rs = r; break; }
         }
-        if (rs == rd) return false;
+        if (rs == rd)
+            return false;
     }
-    if (rd == rs) return false;
+    if (rd == rs)
+        return false;
     auto rd_it = lookupmap.find(rd);
     auto rs_it = lookupmap.find(rs);
-    if (rd_it == lookupmap.end() || rs_it == lookupmap.end()) return false;
+    if (rd_it == lookupmap.end() || rs_it == lookupmap.end())
+        return false;
     auto asmrd = rd_it->second;
     auto asms = rs_it->second;
-    if (!asmrd.isGpq() || !asms.isGpq()) return false;
+    if (!asmrd.isGpq() || !asms.isGpq())
+        return false;
     int32_t magic1 = (int32_t)(rand() % 0x3FFFFF + 1);
     int32_t magic2 = (int32_t)(rand() % 0x3FFFFF + 1);
     assm.pushfq();
@@ -245,9 +265,11 @@ bool obfuscator::insert_opaque_predicate(
     code.reset();
     code.init(this->rt.environment());
     code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn) return false;
+    if (err != asmjit::kErrorOk || !fn)
+        return false;
     auto jit = this->disassemble_blob((uint8_t*)fn, sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;

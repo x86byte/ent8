@@ -1,6 +1,7 @@
 #include "../Core/ent8_engine.hpp"
 #include <random>
-bool obfuscator::mangle_mov(std::vector<obfuscator::function_t>::iterator& function, std::vector<obfuscator::instruction_t>::iterator& instruction) {
+using namespace std;
+bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function, vector<obfuscator::instruction_t>::iterator& instruction) {
 	if (instruction->zyinstr.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && instruction->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
 		auto x86_register_map = lookupmap.find(instruction->zyinstr.operands[0].reg.value);
 		if (x86_register_map != lookupmap.end()) {
@@ -14,8 +15,8 @@ bool obfuscator::mangle_mov(std::vector<obfuscator::function_t>::iterator& funct
 				return false;
 			if (bit_of_value == 64 && !usingregister.isGpq())
 				return false;
-			std::random_device rd;
-			std::default_random_engine generator(rd());
+			random_device rd;
+			default_random_engine generator(rd());
 			uint32_t xor_val, add_val, rot_val;
 			switch (bit_of_value) {
 			case 8: {
@@ -26,7 +27,7 @@ bool obfuscator::mangle_mov(std::vector<obfuscator::function_t>::iterator& funct
 				break;
 			}
 			case 16: {
-				std::uniform_int_distribution<uint16_t>distribution(INT16_MAX / 2, INT16_MAX);
+				uniform_int_distribution<uint16_t>distribution(INT16_MAX / 2, INT16_MAX);
 				xor_val = distribution(generator);
 				add_val = distribution(generator);
 				rot_val = distribution(generator);
@@ -34,7 +35,7 @@ bool obfuscator::mangle_mov(std::vector<obfuscator::function_t>::iterator& funct
 				break;
 			}
 			case 32: {
-				std::uniform_int_distribution<uint32_t>distribution(UINT32_MAX / 2, UINT32_MAX);
+				uniform_int_distribution<uint32_t>distribution(UINT32_MAX / 2, UINT32_MAX);
 				xor_val = distribution(generator);
 				add_val = distribution(generator);
 				rot_val = distribution(generator);
@@ -42,7 +43,7 @@ bool obfuscator::mangle_mov(std::vector<obfuscator::function_t>::iterator& funct
 				break;
 			}
 			case 64: {
-				std::uniform_int_distribution<uint32_t>distribution(INT32_MAX / 2, INT32_MAX);
+				uniform_int_distribution<uint32_t>distribution(INT32_MAX / 2, INT32_MAX);
 				xor_val = distribution(generator);
 				add_val = distribution(generator);
 				rot_val = distribution(generator);

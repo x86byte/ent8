@@ -4,6 +4,7 @@
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
+using namespace std;
 namespace ent8 {
 using VA   = uint64_t;
 using RVA  = uint32_t;

@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <Zydis/Zydis.h>
+using namespace std;
 struct RegSet {
     uint32_t bits = 0;
     static int           reg_to_idx(ZydisRegister r);
@@ -18,7 +19,7 @@ struct RegSet {
     bool operator==(const RegSet& o) const { return bits == o.bits; }
     bool operator!=(const RegSet& o) const { return bits != o.bits; }
     ZydisRegister first64(bool skip_rsp = true) const;
-    std::vector<ZydisRegister> all64(bool skip_rsp = true) const;
+    vector<ZydisRegister> all64(bool skip_rsp = true) const;
 };
 struct InstrInfo {
     uint64_t rva         = 0;
@@ -38,8 +39,8 @@ struct BBInfo {
     int              id         = -1;
     uint64_t         start_rva  = 0;
     uint64_t         end_rva    = 0;
-    std::vector<int> succs;
-    std::vector<int> preds;
+    vector<int> succs;
+    vector<int> preds;
     bool             is_loop_header = false;
     bool             is_loop_body   = false;
     int              loop_depth     = 0;
@@ -47,7 +48,7 @@ struct BBInfo {
     RegSet           def_set;
     RegSet           live_in;
     RegSet           live_out;
-    std::vector<uint64_t> instr_rvas;
+    vector<uint64_t> instr_rvas;
 };
 struct ObfProfile {
     int   intensity             = 5;
@@ -65,11 +66,11 @@ struct ObfProfile {
 };
 struct FuncAnalysis {
     bool        valid     = false;
-    std::string error;
+    string error;
     uint64_t    base_rva  = 0;
     size_t      func_size = 0;
-    std::vector<BBInfo>                     blocks;
-    std::unordered_map<uint64_t, InstrInfo> instr_map;
+    vector<BBInfo>                     blocks;
+    unordered_map<uint64_t, InstrInfo> instr_map;
     ObfProfile  profile;
     int crypto_count = 0;
     int loop_count   = 0;

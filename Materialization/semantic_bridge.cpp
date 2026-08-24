@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <functional>
 #include <cassert>
+using namespace std;
 int RegSet::reg_to_idx(ZydisRegister r) {
     ZydisRegister r64 = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r);
     switch (r64) {
@@ -35,22 +36,26 @@ ZydisRegister RegSet::idx_to_reg64(int idx) {
 }
 ZydisRegister RegSet::first64(bool skip_rsp) const {
     for (int i = 0; i < 16; i++) {
-        if (!(bits >> i & 1)) continue;
-        if (skip_rsp && i == 4) continue;
+        if (!(bits >> i & 1))
+            continue;
+        if (skip_rsp && i == 4)
+            continue;
         return idx_to_reg64(i);
     }
     return ZYDIS_REGISTER_NONE;
 }
-std::vector<ZydisRegister> RegSet::all64(bool skip_rsp) const {
-    std::vector<ZydisRegister> out;
+vector<ZydisRegister> RegSet::all64(bool skip_rsp) const {
+    vector<ZydisRegister> out;
     for (int i = 0; i < 16; i++) {
-        if (!(bits >> i & 1)) continue;
-        if (skip_rsp && i == 4) continue;
+        if (!(bits >> i & 1))
+            continue;
+        if (skip_rsp && i == 4)
+            continue;
         out.push_back(idx_to_reg64(i));
     }
     return out;
 }
-static const std::unordered_set<uint64_t> CRYPTO_CONSTS = {
+static const unordered_set<uint64_t> CRYPTO_CONSTS = {
     0x6a09e667ULL, 0xbb67ae85ULL, 0x3c6ef372ULL, 0xa54ff53aULL,
     0x510e527fULL, 0x9b05688cULL, 0x1f83d9abULL, 0x5be0cd19ULL,
     0x67452301ULL, 0xefcdab89ULL, 0x98badcfeULL, 0x10325476ULL, 0xc3d2e1f0ULL,
@@ -114,9 +119,11 @@ static void compute_use_def(const ZydisDecodedInstruction& instr,
         else if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
             ZydisRegister base = op.mem.base, idx = op.mem.index;
             if (base != ZYDIS_REGISTER_NONE && base != ZYDIS_REGISTER_RIP)
-                if (!def_out.contains(base)) use_out.add(base);
+                if (!def_out.contains(base))
+                    use_out.add(base);
             if (idx != ZYDIS_REGISTER_NONE)
-                if (!def_out.contains(idx)) use_out.add(idx);
+                if (!def_out.contains(idx))
+                    use_out.add(idx);
         }
     }
 }
@@ -141,8 +148,8 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
         ZydisDecodedOperand     ops[ZYDIS_MAX_OPERAND_COUNT];
         size_t  length;
     };
-    std::vector<RawInstr> raw;
-    std::unordered_map<uint64_t, int> rva_to_raw_idx;
+    vector<RawInstr> raw;
+    unordered_map<uint64_t, int> rva_to_raw_idx;
     {
         size_t offset = 0;
         while (offset < size) {
@@ -162,10 +169,11 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
     }
     if (raw.empty()) { result.error = "no instructions decoded"; return result; }
     result.total_instrs = (int)raw.size();
-    std::unordered_set<uint64_t> leaders;
+    unordered_set<uint64_t> leaders;
     leaders.insert(base_rva);
     for (auto& ri : raw) {
-        if (!is_branch(ri.info.mnemonic) && !is_ret(ri.info.mnemonic)) continue;
+        if (!is_branch(ri.info.mnemonic) && !is_ret(ri.info.mnemonic))
+            continue;
         if (ri.info.operand_count > 0 &&
             ri.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
             ri.ops[0].imm.is_relative)
@@ -184,14 +192,15 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
                 leaders.insert(fall);
         }
     }
-    std::unordered_map<uint64_t, int> leader_to_block_id;
+    unordered_map<uint64_t, int> leader_to_block_id;
     {
-        std::vector<uint64_t> sorted_leaders(leaders.begin(), leaders.end());
-        std::sort(sorted_leaders.begin(), sorted_leaders.end());
+        vector<uint64_t> sorted_leaders(leaders.begin(), leaders.end());
+        sort(sorted_leaders.begin(), sorted_leaders.end());
         for (size_t li = 0; li < sorted_leaders.size(); li++) {
             uint64_t ldr = sorted_leaders[li];
             auto it = rva_to_raw_idx.find(ldr);
-            if (it == rva_to_raw_idx.end()) continue;
+            if (it == rva_to_raw_idx.end())
+                continue;
             BBInfo bb;
             bb.id = (int)result.blocks.size();
             bb.start_rva = ldr;
@@ -201,7 +210,8 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
                                  : (base_rva + size);
             for (int ri = it->second; ri < (int)raw.size(); ri++) {
                 auto& r = raw[ri];
-                if (r.rva >= next_leader) break;
+                if (r.rva >= next_leader)
+                    break;
                 bb.instr_rvas.push_back(r.rva);
                 bb.end_rva = r.rva + r.length;
             }
@@ -211,10 +221,12 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
     }
     if (result.blocks.empty()) { result.error = "no blocks"; return result; }
     for (auto& bb : result.blocks) {
-        if (bb.instr_rvas.empty()) continue;
+        if (bb.instr_rvas.empty())
+            continue;
         uint64_t last_rva = bb.instr_rvas.back();
         auto it = rva_to_raw_idx.find(last_rva);
-        if (it == rva_to_raw_idx.end()) continue;
+        if (it == rva_to_raw_idx.end())
+            continue;
         const RawInstr& last = raw[it->second];
         if (is_ret(last.info.mnemonic)) {
         } else if (is_branch(last.info.mnemonic)) {
@@ -248,7 +260,8 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
     for (auto& bb : result.blocks) {
         for (uint64_t rva : bb.instr_rvas) {
             auto idx = rva_to_raw_idx.find(rva);
-            if (idx == rva_to_raw_idx.end()) continue;
+            if (idx == rva_to_raw_idx.end())
+                continue;
             const auto& ri = raw[idx->second];
             RegSet u, d;
             compute_use_def(ri.info, ri.ops, u, d);
@@ -278,13 +291,15 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
         }
     }
     if (!result.blocks.empty()) {
-        std::vector<int> color(result.blocks.size(), 0);
-        std::vector<std::pair<int,int>> back_edges;
-        std::function<void(int)> dfs = [&](int id) {
+        vector<int> color(result.blocks.size(), 0);
+        vector<pair<int,int>> back_edges;
+        function<void(int)> dfs = [&](int id) {
             color[id] = 1;
             for (int s : result.blocks[id].succs) {
-                if (s < 0 || s >= (int)result.blocks.size()) continue;
-                if (color[s] == 0) dfs(s);
+                if (s < 0 || s >= (int)result.blocks.size())
+                    continue;
+                if (color[s] == 0)
+                    dfs(s);
                 else if (color[s] == 1) back_edges.push_back({id, s});
             }
             color[id] = 2;
@@ -293,9 +308,10 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
         for (auto [tail, header] : back_edges) {
             result.blocks[header].is_loop_header = true;
             result.loop_count++;
-            std::unordered_set<int> body;
-            std::function<void(int)> find_body = [&](int id) {
-                if (body.count(id) || id == header) return;
+            unordered_set<int> body;
+            function<void(int)> find_body = [&](int id) {
+                if (body.count(id) || id == header)
+                    return;
                 body.insert(id);
                 for (int p : result.blocks[id].preds) find_body(p);
             };
@@ -310,7 +326,7 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
     for (auto& bb : result.blocks) {
         bool first_of_block = true;
         RegSet live = bb.live_out;
-        std::vector<std::pair<uint64_t, InstrInfo*>> instr_ptrs;
+        vector<pair<uint64_t, InstrInfo*>> instr_ptrs;
         for (uint64_t rva : bb.instr_rvas) {
             auto& info = result.instr_map[rva];
             info.rva      = rva;
@@ -329,7 +345,8 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
             uint64_t rva = instr_ptrs[i].first;
             InstrInfo* info = instr_ptrs[i].second;
             auto ri_it = rva_to_raw_idx.find(rva);
-            if (ri_it == rva_to_raw_idx.end()) continue;
+            if (ri_it == rva_to_raw_idx.end())
+                continue;
             const RawInstr& ri = raw[ri_it->second];
             RegSet u, d;
             compute_use_def(ri.info, ri.ops, u, d);
@@ -361,16 +378,19 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
     p.has_merge_points  = (result.merge_count > 0);
     p.complexity        = ((float)result.total_instrs + 5.f * result.loop_count) / 10.f;
     p.intensity = 5;
-    if (p.is_crypto_func)  p.intensity += 2;
-    if (p.has_loops)       p.intensity += 1;
-    if (result.total_instrs > 200) p.intensity -= 1;
-    p.intensity = std::max(1, std::min(10, p.intensity));
+    if (p.is_crypto_func)
+        p.intensity += 2;
+    if (p.has_loops)
+        p.intensity += 1;
+    if (result.total_instrs > 200)
+        p.intensity -= 1;
+    p.intensity = max(1, min(10, p.intensity));
     p.do_opaque_pred      = (p.has_merge_points && p.intensity >= 4);
     p.do_dead_inject      = true;
     p.do_loop_bogus       = (p.has_loops && p.intensity >= 6);
     p.do_mov_extra_rounds = p.is_crypto_func;
-    p.dead_inject_prob = std::max(3, 12 - p.intensity);
-    p.loop_bogus_prob  = std::max(4, 16 - p.intensity);
+    p.dead_inject_prob = max(3, 12 - p.intensity);
+    p.loop_bogus_prob  = max(4, 16 - p.intensity);
     result.valid = true;
     return result;
 }

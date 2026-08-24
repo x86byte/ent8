@@ -4,48 +4,53 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cstring>
+using namespace std;
  uint32_t PeFile::align_up(uint32_t val, uint32_t alignment) {
-    if (alignment == 0) return val;
+    if (alignment == 0)
+        return val;
     uint32_t rem = val % alignment;
     return rem ? val + (alignment - rem) : val;
 }
-PeFile::PeFile(const std::string& path) : path_(path) {
-    if (!std::filesystem::exists(path))
-        throw std::runtime_error("PeFile: path does not exist: " + path);
-    std::ifstream fs(path, std::ios::binary);
+PeFile::PeFile(const string& path) : path_(path) {
+    if (!filesystem::exists(path))
+        throw runtime_error("PeFile: path does not exist: " + path);
+    ifstream fs(path, ios::binary);
     if (!fs)
-        throw std::runtime_error("PeFile: cannot open: " + path);
-    raw_.assign(std::istreambuf_iterator<char>(fs), {});
+        throw runtime_error("PeFile: cannot open: " + path);
+    raw_.assign(istreambuf_iterator<char>(fs), {});
     fs.close();
     if (raw_.size() < sizeof(IMAGE_DOS_HEADER))
-        throw std::runtime_error("PeFile: file too small for DOS header");
+        throw runtime_error("PeFile: file too small for DOS header");
     auto* dos_raw = reinterpret_cast<PIMAGE_DOS_HEADER>(raw_.data());
     if (dos_raw->e_magic != IMAGE_DOS_SIGNATURE)
-        throw std::runtime_error("PeFile: not a valid PE (bad MZ magic)");
+        throw runtime_error("PeFile: not a valid PE (bad MZ magic)");
     if (dos_raw->e_lfanew <= 0 ||
         (size_t)dos_raw->e_lfanew + sizeof(IMAGE_NT_HEADERS64) > raw_.size())
-        throw std::runtime_error("PeFile: bad e_lfanew offset");
+        throw runtime_error("PeFile: bad e_lfanew offset");
     auto* nt_raw = reinterpret_cast<PIMAGE_NT_HEADERS64>(
                        raw_.data() + dos_raw->e_lfanew);
     if (nt_raw->Signature != IMAGE_NT_SIGNATURE)
-        throw std::runtime_error("PeFile: not a valid PE (bad NT signature)");
+        throw runtime_error("PeFile: not a valid PE (bad NT signature)");
     if (nt_raw->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64)
-        throw std::runtime_error("PeFile: only AMD64 (x64) binaries are supported");
+        throw runtime_error("PeFile: only AMD64 (x64) binaries are supported");
     uint32_t image_size = nt_raw->OptionalHeader.SizeOfImage;
     if (image_size == 0)
-        throw std::runtime_error("PeFile: SizeOfImage is zero");
+        throw runtime_error("PeFile: SizeOfImage is zero");
     buf_.assign(image_size, 0);
-    uint32_t hdr_bytes = std::min<uint32_t>(
+    uint32_t hdr_bytes = min<uint32_t>(
             nt_raw->OptionalHeader.SizeOfHeaders,
-            std::min<uint32_t>(0x1000u, (uint32_t)raw_.size()));
-    std::memcpy(buf_.data(), raw_.data(), hdr_bytes);
+            min<uint32_t>(0x1000u, (uint32_t)raw_.size()));
+    memcpy(buf_.data(), raw_.data(), hdr_bytes);
     auto* first_sec = IMAGE_FIRST_SECTION(nt_raw);
     for (int i = 0; i < nt_raw->FileHeader.NumberOfSections; ++i) {
         auto& s = first_sec[i];
-        if (s.SizeOfRawData == 0) continue;
-        if (s.PointerToRawData + s.SizeOfRawData > (uint32_t)raw_.size()) continue;
-        if (s.VirtualAddress + s.SizeOfRawData > image_size) continue;
-        std::memcpy(buf_.data() + s.VirtualAddress,
+        if (s.SizeOfRawData == 0)
+            continue;
+        if (s.PointerToRawData + s.SizeOfRawData > (uint32_t)raw_.size())
+            continue;
+        if (s.VirtualAddress + s.SizeOfRawData > image_size)
+            continue;
+        memcpy(buf_.data() + s.VirtualAddress,
                     raw_.data() + s.PointerToRawData,
                     s.SizeOfRawData);
     }
@@ -72,9 +77,9 @@ void PeFile::detect_type() {
         type_ = PeType::UNKNOWN;
     }
 }
-std::vector<uint8_t>* PeFile::buffer()     { return &buf_; }
-std::vector<uint8_t>* PeFile::raw_buffer() { return &raw_; }
-std::string           PeFile::path() const { return path_; }
+vector<uint8_t>* PeFile::buffer()     { return &buf_; }
+vector<uint8_t>* PeFile::raw_buffer() { return &raw_; }
+string           PeFile::path() const { return path_; }
 PeType                PeFile::type() const { return type_; }
 PeArch                PeFile::arch() const { return arch_; }
 PIMAGE_DOS_HEADER PeFile::dos() {
@@ -89,7 +94,7 @@ PIMAGE_FILE_HEADER PeFile::file_hdr() {
 PIMAGE_OPTIONAL_HEADER64 PeFile::opt_hdr() {
     return &nt()->OptionalHeader;
 }
-PIMAGE_SECTION_HEADER PeFile::section(const std::string& name) {
+PIMAGE_SECTION_HEADER PeFile::section(const string& name) {
     auto* first = IMAGE_FIRST_SECTION(nt());
     int   n     = nt()->FileHeader.NumberOfSections;
     for (int i = 0; i < n; ++i) {
@@ -105,16 +110,18 @@ PIMAGE_SECTION_HEADER PeFile::section_at_rva(uint32_t rva) {
     for (int i = 0; i < n; ++i) {
         uint32_t va  = first[i].VirtualAddress;
         uint32_t end = va + first[i].Misc.VirtualSize;
-        if (rva >= va && rva < end) return &first[i];
+        if (rva >= va && rva < end)
+            return &first[i];
     }
     return nullptr;
 }
 int PeFile::section_count() {
     return static_cast<int>(nt()->FileHeader.NumberOfSections);
 }
-uint32_t PeFile::find_export(const std::string& name) {
+uint32_t PeFile::find_export(const string& name) {
     auto& exp_dir = opt_hdr()->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (exp_dir.VirtualAddress == 0 || exp_dir.Size == 0) return 0;
+    if (exp_dir.VirtualAddress == 0 || exp_dir.Size == 0)
+        return 0;
     auto* dir = reinterpret_cast<PIMAGE_EXPORT_DIRECTORY>(
                     buf_.data() + exp_dir.VirtualAddress);
     auto* names    = reinterpret_cast<uint32_t*>(buf_.data() + dir->AddressOfNames);
@@ -130,10 +137,11 @@ uint32_t PeFile::find_export(const std::string& name) {
     }
     return 0;
 }
-std::vector<std::pair<std::string, uint32_t>> PeFile::exports() {
-    std::vector<std::pair<std::string, uint32_t>> out;
+vector<pair<string, uint32_t>> PeFile::exports() {
+    vector<pair<string, uint32_t>> out;
     auto& exp_dir = opt_hdr()->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (exp_dir.VirtualAddress == 0) return out;
+    if (exp_dir.VirtualAddress == 0)
+        return out;
     auto* dir = reinterpret_cast<PIMAGE_EXPORT_DIRECTORY>(
                     buf_.data() + exp_dir.VirtualAddress);
     auto* names    = reinterpret_cast<uint32_t*>(buf_.data() + dir->AddressOfNames);
@@ -141,7 +149,7 @@ std::vector<std::pair<std::string, uint32_t>> PeFile::exports() {
     auto* funcs    = reinterpret_cast<uint32_t*>(buf_.data() + dir->AddressOfFunctions);
     for (uint32_t i = 0; i < dir->NumberOfNames; ++i) {
         const char* n = reinterpret_cast<const char*>(buf_.data() + names[i]);
-        out.push_back({ std::string(n), funcs[ordinals[i]] });
+        out.push_back({ string(n), funcs[ordinals[i]] });
     }
     return out;
 }
@@ -152,23 +160,24 @@ void PeFile::set_entry_rva(uint32_t rva) {
     opt_hdr()->AddressOfEntryPoint = rva;
 }
 void PeFile::grow_buffer(uint32_t new_size) {
-    if (new_size <= (uint32_t)buf_.size()) return;
+    if (new_size <= (uint32_t)buf_.size())
+        return;
     buf_.resize(new_size, 0);
     opt_hdr()->SizeOfImage = new_size;
 }
 PIMAGE_SECTION_HEADER PeFile::push_section_header(
-        const std::string& name,
+        const string& name,
         uint32_t virt_addr, uint32_t virt_size,
         uint32_t raw_ptr,   uint32_t raw_size,
         uint32_t chars)
 {
     if (name.size() > IMAGE_SIZEOF_SHORT_NAME)
-        throw std::runtime_error("PeFile: section name exceeds 8 characters");
+        throw runtime_error("PeFile: section name exceeds 8 characters");
     auto*  first = IMAGE_FIRST_SECTION(nt());
     int    n     = nt()->FileHeader.NumberOfSections;
     auto* hdr = &first[n];
-    std::memset(hdr, 0, sizeof(IMAGE_SECTION_HEADER));
-    std::memcpy(hdr->Name, name.c_str(), name.size());
+    memset(hdr, 0, sizeof(IMAGE_SECTION_HEADER));
+    memcpy(hdr->Name, name.c_str(), name.size());
     hdr->Misc.VirtualSize  = virt_size;
     hdr->VirtualAddress    = virt_addr;
     hdr->SizeOfRawData     = raw_size;
@@ -181,7 +190,7 @@ PIMAGE_SECTION_HEADER PeFile::push_section_header(
     return section(name);
 }
 PIMAGE_SECTION_HEADER PeFile::append_section(
-        const std::string& name, uint32_t size, uint32_t chars)
+        const string& name, uint32_t size, uint32_t chars)
 {
     uint32_t sec_align  = opt_hdr()->SectionAlignment;
     uint32_t file_align = opt_hdr()->FileAlignment;
@@ -198,7 +207,7 @@ PIMAGE_SECTION_HEADER PeFile::append_section(
                                 chars);
 }
 PIMAGE_SECTION_HEADER PeFile::compact_section(
-        const std::string& name, uint32_t size, uint32_t chars)
+        const string& name, uint32_t size, uint32_t chars)
 {
     const uint32_t MIN_RAW   = 512u;
     uint32_t sec_align  = opt_hdr()->SectionAlignment;
@@ -206,7 +215,7 @@ PIMAGE_SECTION_HEADER PeFile::compact_section(
     int      n          = nt()->FileHeader.NumberOfSections;
     auto*    last       = &IMAGE_FIRST_SECTION(nt())[n - 1];
     uint32_t virt_addr  = align_up(last->VirtualAddress + last->Misc.VirtualSize, sec_align);
-    uint32_t raw_granule = std::max(MIN_RAW, file_align);
+    uint32_t raw_granule = max(MIN_RAW, file_align);
     uint32_t raw_ptr     = align_up(last->PointerToRawData + last->SizeOfRawData, raw_granule);
     uint32_t raw_size    = align_up(size, MIN_RAW);
     uint32_t virt_size  = size;
@@ -218,11 +227,11 @@ PIMAGE_SECTION_HEADER PeFile::compact_section(
                                 chars);
 }
 PIMAGE_SECTION_HEADER PeFile::adjacent_section(
-        const std::string& name, uint32_t size, uint32_t chars,
+        const string& name, uint32_t size, uint32_t chars,
         PIMAGE_SECTION_HEADER sibling)
 {
     if (!sibling)
-        throw std::runtime_error("PeFile::adjacent_section: null sibling");
+        throw runtime_error("PeFile::adjacent_section: null sibling");
     uint32_t sec_align  = opt_hdr()->SectionAlignment;
     uint32_t file_align = opt_hdr()->FileAlignment;
     int      n          = nt()->FileHeader.NumberOfSections;
@@ -237,7 +246,7 @@ PIMAGE_SECTION_HEADER PeFile::adjacent_section(
                                 raw_ptr,   alloc_size,
                                 chars);
 }
-void PeFile::save(const std::string& out_path,
+void PeFile::save(const string& out_path,
                   PIMAGE_SECTION_HEADER new_section,
                   uint32_t actual_used)
 {
@@ -248,10 +257,10 @@ void PeFile::save(const std::string& out_path,
     new_section->Misc.VirtualSize = trimmed;
     if (original > trimmed)
         opt_hdr()->SizeOfImage -= (original - trimmed);
-    std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
+    ofstream ofs(out_path, ios::binary | ios::trunc);
     if (!ofs)
-        throw std::runtime_error("PeFile::save: cannot open output: " + out_path);
+        throw runtime_error("PeFile::save: cannot open output: " + out_path);
     if (!ofs.write(reinterpret_cast<char*>(buf_.data()), opt_hdr()->SizeOfImage))
-        throw std::runtime_error("PeFile::save: write failed");
+        throw runtime_error("PeFile::save: write failed");
     ofs.close();
 }

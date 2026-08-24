@@ -2,6 +2,7 @@
 #include "bb_driver.hpp"
 #include <random>
 #include <algorithm>
+using namespace std;
 static bool is_jmp_conditional(ZydisDecodedInstruction instr) {
     switch (instr.mnemonic) {
         case ZYDIS_MNEMONIC_JNBE: case ZYDIS_MNEMONIC_JB:    case ZYDIS_MNEMONIC_JBE:
@@ -15,48 +16,50 @@ static bool is_jmp_conditional(ZydisDecodedInstruction instr) {
         default: return false;
     }
 }
-static std::vector<uint8_t> enc_push(int i) {
+static vector<uint8_t> enc_push(int i) {
     if (i < 8) return { (uint8_t)(0x50 + i) };
     return { 0x41, (uint8_t)(0x50 + i - 8) };
 }
-static std::vector<uint8_t> enc_pop(int i) {
+static vector<uint8_t> enc_pop(int i) {
     if (i < 8) return { (uint8_t)(0x58 + i) };
     return { 0x41, (uint8_t)(0x58 + i - 8) };
 }
-static std::vector<uint8_t> enc_mov32(int i, uint32_t v) {
-    std::vector<uint8_t> o;
-    if (i >= 8) o.push_back(0x41);
+static vector<uint8_t> enc_mov32(int i, uint32_t v) {
+    vector<uint8_t> o;
+    if (i >= 8)
+        o.push_back(0x41);
     o.push_back((uint8_t)(0xB8 + (i & 7)));
     o.push_back(v); o.push_back(v>>8); o.push_back(v>>16); o.push_back(v>>24);
     return o;
 }
-static std::vector<uint8_t> enc_cmp32(int i, uint32_t v) {
-    std::vector<uint8_t> o;
-    if (i >= 8) o.push_back(0x41);
+static vector<uint8_t> enc_cmp32(int i, uint32_t v) {
+    vector<uint8_t> o;
+    if (i >= 8)
+        o.push_back(0x41);
     o.push_back(0x81);
     o.push_back((uint8_t)(0xF8 + (i & 7)));
     o.push_back(v); o.push_back(v>>8); o.push_back(v>>16); o.push_back(v>>24);
     return o;
 }
 bool obfuscator::flatten_control_flow(
-        std::vector<obfuscator::function_t>::iterator& func)
+        vector<obfuscator::function_t>::iterator& func)
 {
     struct block_t {
         int block_id;
-        std::vector<obfuscator::instruction_t> instructions;
+        vector<obfuscator::instruction_t> instructions;
         int next_block;
         int dst_block = -1;
     };
-    std::vector<block_t> blocks;
+    vector<block_t> blocks;
     int block_iterator = 0;
     FuncBlockView view = build_block_view(func->func_id);
     if (view.valid && view.blocks.size() >= 2) {
-        std::vector<const ObfBlock*> ordered;
+        vector<const ObfBlock*> ordered;
         ordered.reserve(view.blocks.size());
         for (const auto& ob : view.blocks)
             if (ob.first_slot >= 0 && ob.first_slot < (int)func->instructions.size())
                 ordered.push_back(&ob);
-        std::sort(ordered.begin(), ordered.end(),
+        sort(ordered.begin(), ordered.end(),
                   [](const ObfBlock* a, const ObfBlock* b){
                       return a->first_slot < b->first_slot; });
         for (const auto* ob : ordered) {
@@ -66,13 +69,13 @@ bool obfuscator::flatten_control_flow(
                  s <= ob->last_slot && s < (int)func->instructions.size(); ++s)
                 blk.instructions.push_back(func->instructions[s]);
             if (!blk.instructions.empty())
-                blocks.push_back(std::move(blk));
+                blocks.push_back(move(blk));
         }
     }
     if (blocks.size() < 2) {
         blocks.clear();
         block_iterator = 0;
-        std::vector<int> block_starts;
+        vector<int> block_starts;
         for (auto ins = func->instructions.begin();
              ins != func->instructions.end(); ins++)
         {
@@ -91,7 +94,7 @@ bool obfuscator::flatten_control_flow(
             block.instructions.push_back(*ins);
             auto next = ins + 1;
             if (next != func->instructions.end()) {
-                if (std::find(block_starts.begin(), block_starts.end(),
+                if (find(block_starts.begin(), block_starts.end(),
                               next->inst_id) != block_starts.end())
                 {
                     block.block_id = block_iterator++;
@@ -115,7 +118,8 @@ bool obfuscator::flatten_control_flow(
             }
         }
     }
-    if (blocks.size() < 2) return false;
+    if (blocks.size() < 2)
+        return false;
     for (auto cur = blocks.begin(); cur != blocks.end(); cur++) {
         auto& last = cur->instructions.back();
         cur->next_block = cur->block_id + 1;
@@ -135,11 +139,12 @@ bool obfuscator::flatten_control_flow(
         ZydisRegister dr = view.most_dead_reg(true);
         if (dr != ZYDIS_REGISTER_NONE) {
             int idx = RegSet::reg_to_idx(dr);
-            if (idx > 0 && idx != 4) disp_idx = idx;
+            if (idx > 0 && idx != 4)
+                disp_idx = idx;
         }
     }
-    auto rng = std::default_random_engine{};
-    std::shuffle(blocks.begin(), blocks.end(), rng);
+    auto rng = default_random_engine{};
+    shuffle(blocks.begin(), blocks.end(), rng);
     int first_inst_id = func->instructions.begin()->inst_id;
     int new_id        = this->instruction_id++;
     func->instructions.begin()->inst_id              = new_id;
@@ -183,17 +188,18 @@ bool obfuscator::flatten_control_flow(
         }
     }
     for (auto cur = blocks.begin(); cur != blocks.end() - 1; cur++) {
-        auto last_instruction = std::find_if(
+        auto last_instruction = find_if(
                 func->instructions.begin(), func->instructions.end(),
                 [&](obfuscator::instruction_t x){
                     return x.inst_id == (cur->instructions.end()-1)->inst_id; });
-        auto next_block = std::find_if(blocks.begin(), blocks.end(),
+        auto next_block = find_if(blocks.begin(), blocks.end(),
                                        [&](const block_t b){ return b.block_id == cur->next_block; });
-        if (next_block == blocks.end()) continue;
+        if (next_block == blocks.end())
+            continue;
         if (is_jmp_conditional(last_instruction->zyinstr.info) &&
             cur->dst_block != -1)
         {
-            auto dst_block = std::find_if(blocks.begin(), blocks.end(),
+            auto dst_block = find_if(blocks.begin(), blocks.end(),
                                           [&](const block_t b){ return b.block_id == cur->dst_block; });
             {
                 instruction_t pr{}; pr.load(func->func_id, enc_push(disp_idx));

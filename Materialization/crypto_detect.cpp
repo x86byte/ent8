@@ -1,6 +1,8 @@
 #include "crypto_detect.hpp"
+#include "../Utils/ent8_Macros.hpp"
 #include <cstdio>
 #include <cstring>
+using namespace std;
 namespace ent8 {
 static const uint64_t kCryptoConstants[] = {
     0x01000000,0x02000000,0x04000000,0x08000000,
@@ -17,7 +19,8 @@ static const uint64_t kCryptoConstants[] = {
 bool ConstantFinder::is_crypto_constant(uint64_t val) {
     uint64_t v32 = val & 0xFFFFFFFF;
     for (auto c : kCryptoConstants)
-        if (val == c || v32 == c) return true;
+        if (val == c || v32 == c)
+            return true;
     return false;
 }
 ConstClass ConstantFinder::classify(uint64_t val, ZydisMnemonic mnemonic,
@@ -28,8 +31,10 @@ ConstClass ConstantFinder::classify(uint64_t val, ZydisMnemonic mnemonic,
         if (val >= 0x140000000ULL && (val <= 0x7FFFFFFFFFFFULL) && (val & 0xFFF) == 0)
             return ConstClass::ADDRESS;
     }
-    if (val <= 0xFF) return ConstClass::SMALL;
-    if (is_crypto_constant(val)) return ConstClass::CRYPTO;
+    if (val <= 0xFF)
+        return ConstClass::SMALL;
+    if (is_crypto_constant(val))
+        return ConstClass::CRYPTO;
     switch (mnemonic) {
     case ZYDIS_MNEMONIC_XOR:
     case ZYDIS_MNEMONIC_AND:
@@ -39,7 +44,8 @@ ConstClass ConstantFinder::classify(uint64_t val, ZydisMnemonic mnemonic,
     case ZYDIS_MNEMONIC_SHL:
     case ZYDIS_MNEMONIC_SHR:
     case ZYDIS_MNEMONIC_SAR:
-        if (val > 0xFF) return ConstClass::CRYPTO;
+        if (val > 0xFF)
+            return ConstClass::CRYPTO;
         return ConstClass::SMALL;
     case ZYDIS_MNEMONIC_IMUL:
     case ZYDIS_MNEMONIC_MUL:
@@ -49,7 +55,8 @@ ConstClass ConstantFinder::classify(uint64_t val, ZydisMnemonic mnemonic,
     default:
         break;
     }
-    if (val > 0xFFFF) return ConstClass::ARITHMETIC;
+    if (val > 0xFFFF)
+        return ConstClass::ARITHMETIC;
     return ConstClass::UNKNOWN;
 }
 int ConstantFinder::score(ConstClass cls, uint64_t val) {
@@ -61,18 +68,20 @@ int ConstantFinder::score(ConstClass cls, uint64_t val) {
     default:                      return  20;
     }
 }
-std::vector<ConstantCandidate>
+vector<ConstantCandidate>
 ConstantFinder::find(const Function& fn, const SsaFunction& ssa,
                      VA image_base, uint32_t image_size) {
-    std::vector<ConstantCandidate> result;
-    if (ssa.skipped) return result;
+    vector<ConstantCandidate> result;
+    if (ssa.skipped)
+        return result;
     for (uint32_t bid = 0; bid < (uint32_t)ssa.blocks.size(); ++bid) {
         auto& sb  = ssa.blocks[bid];
         auto& bb  = fn.blocks[bid];
         for (size_t ii = 0; ii < sb.insns.size() && ii < bb.instrs.size(); ++ii) {
             auto& si  = sb.insns[ii];
             auto& ins = bb.instrs[ii];
-            if (!si.original) continue;
+            if (!si.original)
+                continue;
             static thread_local ZydisDecoder tl_dec = [](){
                 ZydisDecoder d;
                 ZydisDecoderInit(&d, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
@@ -83,58 +92,64 @@ ConstantFinder::find(const Function& fn, const SsaFunction& ssa,
             if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(
                     &tl_dec, ins.bytes, ins.length, &tl_ins, tl_ops)))
                 continue;
-            uint8_t nops = std::min(tl_ins.operand_count_visible,
+            uint8_t nops = min(tl_ins.operand_count_visible,
                                     (uint8_t)ZYDIS_MAX_OPERAND_COUNT_VISIBLE);
             for (uint8_t oi = 0; oi < nops; ++oi) {
                 auto& op = tl_ops[oi];
-                if (op.type != ZYDIS_OPERAND_TYPE_IMMEDIATE) continue;
-                if (op.imm.is_relative) continue;
+                if (op.type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                    continue;
+                if (op.imm.is_relative)
+                    continue;
                 uint64_t val = op.imm.is_signed
                     ? static_cast<uint64_t>(op.imm.value.s)
                     : op.imm.value.u;
                 ConstClass cls = classify(val, tl_ins.mnemonic, image_base, image_size);
                 int pri = score(cls, val);
-                if (pri <= 0) continue;
+                if (pri <= 0)
+                    continue;
                 ConstantCandidate cc;
                 cc.def_va    = ins.va;
                 cc.value     = val;
                 cc.cls       = cls;
                 cc.priority  = pri;
                 cc.bit_width = op.size;
-                if (!si.ssa_defs.empty()) cc.ssa_def = si.ssa_defs[0];
+                if (!si.ssa_defs.empty())
+                    cc.ssa_def = si.ssa_defs[0];
                 result.push_back(cc);
             }
         }
     }
-    std::sort(result.begin(), result.end(),
+    sort(result.begin(), result.end(),
               [](const ConstantCandidate& a, const ConstantCandidate& b){
                   return a.priority > b.priority;
               });
     return result;
 }
-std::unordered_map<RVA, std::vector<ConstantCandidate>>
-ConstantFinder::find_all(const std::vector<std::unique_ptr<Function>>& funcs,
-                          const std::vector<std::unique_ptr<SsaFunction>>& ssas,
+unordered_map<RVA, vector<ConstantCandidate>>
+ConstantFinder::find_all(const vector<unique_ptr<Function>>& funcs,
+                          const vector<unique_ptr<SsaFunction>>& ssas,
                           VA image_base, uint32_t image_size) {
-    std::unordered_map<RVA, std::vector<ConstantCandidate>> result;
-    size_t n = std::min(funcs.size(), ssas.size());
+    unordered_map<RVA, vector<ConstantCandidate>> result;
+    size_t n = min(funcs.size(), ssas.size());
     for (size_t i = 0; i < n; ++i) {
-        if (!funcs[i] || !ssas[i]) continue;
+        if (!funcs[i] || !ssas[i])
+            continue;
         auto cands = find(*funcs[i], *ssas[i], image_base, image_size);
         if (!cands.empty())
-            result[funcs[i]->rva_start] = std::move(cands);
+            result[funcs[i]->rva_start] = move(cands);
     }
     return result;
 }
-void ConstantFinder::dump(const std::vector<ConstantCandidate>& cands,
-                           const std::string& func_name) {
-    if (cands.empty()) return;
-    std::printf("  Constants in %s (%zu candidates):\n",
+void ConstantFinder::dump(const vector<ConstantCandidate>& cands,
+                           const string& func_name) {
+    if (cands.empty())
+        return;
+    println("  Constants in %s (%zu candidates):",
                 func_name.c_str(), cands.size());
-    size_t show = std::min(cands.size(), size_t(8));
+    size_t show = min(cands.size(), size_t(8));
     for (size_t i = 0; i < show; ++i) {
         auto& c = cands[i];
-        std::printf("    [%2d] VA=%016llX  val=0x%016llX  %u-bit  %-12s  pri=%d\n",
+        println("    [%2d] VA=%016llX  val=0x%016llX  %u-bit  %-12s  pri=%d",
                     (int)i, (unsigned long long)c.def_va,
                     (unsigned long long)c.value,
                     c.bit_width,

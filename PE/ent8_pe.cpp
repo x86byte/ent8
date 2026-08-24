@@ -1,9 +1,11 @@
 #include "ent8_pe.hpp"
+#include "../Utils/ent8_Macros.hpp"
 #include <algorithm>
 #include <set>
+using namespace std;
 namespace ent8 {
-std::unique_ptr<PeImage> PeImage::from_file(const std::string& path) {
-    auto img = std::unique_ptr<PeImage>(new PeImage());
+unique_ptr<PeImage> PeImage::from_file(const string& path) {
+    auto img = unique_ptr<PeImage>(new PeImage());
     img->file_handle_ = CreateFileA(
         path.c_str(),
         GENERIC_READ,
@@ -14,14 +16,14 @@ std::unique_ptr<PeImage> PeImage::from_file(const std::string& path) {
         nullptr);
     if (img->file_handle_ == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
-        throw Ent8Error("PeImage: cannot open '" + path + "' (WinError " + std::to_string(err) + ")");
+        throw Ent8Error("PeImage: cannot open '" + path + "' (WinError " + to_string(err) + ")");
     }
     LARGE_INTEGER file_size{};
     if (!GetFileSizeEx(img->file_handle_, &file_size)) {
         DWORD err = GetLastError();
         CloseHandle(img->file_handle_);
         img->file_handle_ = INVALID_HANDLE_VALUE;
-        throw Ent8Error("PeImage: GetFileSizeEx failed (WinError " + std::to_string(err) + ")");
+        throw Ent8Error("PeImage: GetFileSizeEx failed (WinError " + to_string(err) + ")");
     }
     img->map_size_ = static_cast<size_t>(file_size.QuadPart);
     if (img->map_size_ < sizeof(IMAGE_DOS_HEADER))
@@ -36,7 +38,7 @@ std::unique_ptr<PeImage> PeImage::from_file(const std::string& path) {
         DWORD err = GetLastError();
         CloseHandle(img->file_handle_);
         img->file_handle_ = INVALID_HANDLE_VALUE;
-        throw Ent8Error("PeImage: CreateFileMapping failed (WinError " + std::to_string(err) + ")");
+        throw Ent8Error("PeImage: CreateFileMapping failed (WinError " + to_string(err) + ")");
     }
     img->map_view_ = MapViewOfFile(
         img->map_handle_,
@@ -48,7 +50,7 @@ std::unique_ptr<PeImage> PeImage::from_file(const std::string& path) {
         img->map_handle_ = nullptr;
         CloseHandle(img->file_handle_);
         img->file_handle_ = INVALID_HANDLE_VALUE;
-        throw Ent8Error("PeImage: MapViewOfFile failed (WinError " + std::to_string(err) + ")");
+        throw Ent8Error("PeImage: MapViewOfFile failed (WinError " + to_string(err) + ")");
     }
     img->raw_data_  = static_cast<const uint8_t*>(img->map_view_);
     img->raw_size_  = img->map_size_;
@@ -56,8 +58,8 @@ std::unique_ptr<PeImage> PeImage::from_file(const std::string& path) {
     img->parse();
     return img;
 }
-std::unique_ptr<PeImage> PeImage::from_memory(const void* data, size_t size) {
-    auto img = std::unique_ptr<PeImage>(new PeImage());
+unique_ptr<PeImage> PeImage::from_memory(const void* data, size_t size) {
+    auto img = unique_ptr<PeImage>(new PeImage());
     img->raw_data_ = static_cast<const uint8_t*>(data);
     img->raw_size_ = size;
     img->owns_view_ = false;
@@ -114,7 +116,7 @@ void PeImage::parse_sections() {
         if (reinterpret_cast<const uint8_t*>(&s) + sizeof(IMAGE_SECTION_HEADER)
             > raw_data_ + raw_size_) break;
         SectionInfo si;
-        std::memcpy(si.name, s.Name, 8);
+        memcpy(si.name, s.Name, 8);
         si.name[8]   = '\0';
         si.rva       = s.VirtualAddress;
         si.virt_size = s.Misc.VirtualSize;
@@ -126,10 +128,11 @@ void PeImage::parse_sections() {
 }
 Off PeImage::rva_to_offset(RVA r) const {
     for (auto& s : sections_) {
-        uint32_t vend = s.rva + std::max(s.virt_size, s.raw_size);
+        uint32_t vend = s.rva + max(s.virt_size, s.raw_size);
         if (r >= s.rva && r < vend) {
             Off off = s.raw_off + (r - s.rva);
-            if (off < static_cast<Off>(raw_size_)) return off;
+            if (off < static_cast<Off>(raw_size_))
+                return off;
         }
     }
     throw Ent8Error(fmt("PeImage: RVA 0x%08X not mapped to any section", r));
@@ -140,38 +143,42 @@ RVA PeImage::offset_to_rva(Off o) const {
             return s.rva + (o - s.raw_off);
     throw Ent8Error(fmt("PeImage: file offset 0x%08X not in any section", o));
 }
-std::span<const uint8_t> PeImage::bytes_at_rva(RVA r, size_t hint) const {
+span<const uint8_t> PeImage::bytes_at_rva(RVA r, size_t hint) const {
     Off off = rva_to_offset(r);
     return bytes_at_offset(off, hint);
 }
-std::span<const uint8_t> PeImage::bytes_at_offset(Off o, size_t hint) const {
+span<const uint8_t> PeImage::bytes_at_offset(Off o, size_t hint) const {
     if (static_cast<size_t>(o) >= raw_size_) return {};
     size_t avail = raw_size_ - o;
     size_t count = (hint == 0 || hint > avail) ? avail : hint;
     return { raw_data_ + o, count };
 }
-const SectionInfo* PeImage::section_by_name(std::string_view name) const {
+const SectionInfo* PeImage::section_by_name(string_view name) const {
     for (auto& s : sections_)
-        if (name == s.name) return &s;
+        if (name == s.name)
+            return &s;
     return nullptr;
 }
 const SectionInfo* PeImage::section_containing_rva(RVA r) const {
     for (auto& s : sections_)
-        if (s.contains_rva(r)) return &s;
+        if (s.contains_rva(r))
+            return &s;
     return nullptr;
 }
 void PeImage::parse_exports() {
     auto& dir = nt64_->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (!dir.VirtualAddress || !dir.Size) return;
+    if (!dir.VirtualAddress || !dir.Size)
+        return;
     auto* exp = read_at_rva<IMAGE_EXPORT_DIRECTORY>(dir.VirtualAddress);
-    if (!exp) return;
+    if (!exp)
+        return;
     uint32_t nfuncs    = exp->NumberOfFunctions;
     uint32_t nnames    = exp->NumberOfNames;
     DWORD    rva_funcs = exp->AddressOfFunctions;
     DWORD    rva_names = exp->AddressOfNames;
     DWORD    rva_ords  = exp->AddressOfNameOrdinals;
     uint16_t base_ord  = static_cast<uint16_t>(exp->Base);
-    std::unordered_map<uint16_t, std::string> ord_to_name;
+    unordered_map<uint16_t, string> ord_to_name;
     if (rva_names && rva_ords && nnames) {
         try {
             auto nptrs = bytes_at_rva(rva_names, nnames * 4);
@@ -182,7 +189,7 @@ void PeImage::parse_exports() {
                 try {
                     auto nb  = bytes_at_rva(np[i], 256);
                     auto* cs = reinterpret_cast<const char*>(nb.data());
-                    ord_to_name[op[i]] = std::string(cs, ::strnlen(cs, nb.size()));
+                    ord_to_name[op[i]] = string(cs, ::strnlen(cs, nb.size()));
                 } catch (...) {}
             }
         } catch (...) {}
@@ -193,7 +200,8 @@ void PeImage::parse_exports() {
         exports_.reserve(nfuncs);
         for (uint32_t i = 0; i < nfuncs; ++i) {
             DWORD func_rva = fp[i];
-            if (!func_rva) continue;
+            if (!func_rva)
+                continue;
             ExportEntry e;
             e.ordinal = static_cast<uint16_t>(base_ord + i);
             if (auto it = ord_to_name.find(static_cast<uint16_t>(i)); it != ord_to_name.end())
@@ -203,35 +211,38 @@ void PeImage::parse_exports() {
                 try {
                     auto fb  = bytes_at_rva(func_rva, 256);
                     auto* cs = reinterpret_cast<const char*>(fb.data());
-                    e.forwarder_string = std::string(cs, ::strnlen(cs, fb.size()));
+                    e.forwarder_string = string(cs, ::strnlen(cs, fb.size()));
                 } catch (...) {}
             } else {
                 e.rva = func_rva;
             }
-            exports_.push_back(std::move(e));
+            exports_.push_back(move(e));
         }
     } catch (...) {}
 }
 void PeImage::parse_imports() {
     auto& dir = nt64_->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress || !dir.Size) return;
+    if (!dir.VirtualAddress || !dir.Size)
+        return;
     RVA idt = dir.VirtualAddress;
     for (;;) {
         const IMAGE_IMPORT_DESCRIPTOR* desc = nullptr;
         try { desc = read_at_rva<IMAGE_IMPORT_DESCRIPTOR>(idt); } catch (...) { break; }
-        if (!desc || (!desc->Name && !desc->FirstThunk)) break;
-        std::string mod;
+        if (!desc || (!desc->Name && !desc->FirstThunk))
+            break;
+        string mod;
         try {
             auto nb  = bytes_at_rva(desc->Name, 256);
             auto* cs = reinterpret_cast<const char*>(nb.data());
-            mod = std::string(cs, ::strnlen(cs, nb.size()));
+            mod = string(cs, ::strnlen(cs, nb.size()));
         } catch (...) { mod = "<unknown>"; }
         RVA ilt_rva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
         RVA iat_rva = desc->FirstThunk;
         for (size_t slot = 0; ; ++slot) {
             const uint64_t* entry = nullptr;
             try { entry = read_at_rva<uint64_t>(ilt_rva + static_cast<RVA>(slot * 8)); } catch (...) { break; }
-            if (!entry || !*entry) break;
+            if (!entry || !*entry)
+                break;
             ImportEntry ie;
             ie.module_name = mod;
             ie.iat_rva     = iat_rva + static_cast<RVA>(slot * 8);
@@ -243,17 +254,18 @@ void PeImage::parse_imports() {
                 try {
                     auto nb  = bytes_at_rva(name_rva + 2, 256);
                     auto* cs = reinterpret_cast<const char*>(nb.data());
-                    ie.func_name = std::string(cs, ::strnlen(cs, nb.size()));
+                    ie.func_name = string(cs, ::strnlen(cs, nb.size()));
                 } catch (...) { ie.func_name = "<bad>"; }
             }
-            imports_.push_back(std::move(ie));
+            imports_.push_back(move(ie));
         }
         idt += sizeof(IMAGE_IMPORT_DESCRIPTOR);
     }
 }
 void PeImage::parse_pdata() {
     auto& dir = nt64_->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
-    if (!dir.VirtualAddress || !dir.Size) return;
+    if (!dir.VirtualAddress || !dir.Size)
+        return;
     uint32_t count = dir.Size / sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY);
     try {
         auto sp = bytes_at_rva(dir.VirtualAddress, dir.Size);
@@ -261,22 +273,25 @@ void PeImage::parse_pdata() {
         pdata_.reserve(count);
         for (uint32_t i = 0; i < count; ++i) {
             const auto& e = entries[i];
-            if (!e.BeginAddress || !e.EndAddress) continue;
+            if (!e.BeginAddress || !e.EndAddress)
+                continue;
             pdata_.push_back({ e.BeginAddress, e.EndAddress, e.UnwindData & ~1u });
         }
     } catch (...) {}
-    std::sort(pdata_.begin(), pdata_.end(),
+    sort(pdata_.begin(), pdata_.end(),
         [](const PdataEntry& a, const PdataEntry& b){ return a.begin_rva < b.begin_rva; });
 }
 void PeImage::parse_relocs() {
     auto& dir = nt64_->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
-    if (!dir.VirtualAddress || !dir.Size) return;
+    if (!dir.VirtualAddress || !dir.Size)
+        return;
     RVA cur = dir.VirtualAddress;
     RVA end = cur + dir.Size;
     while (cur < end) {
         const IMAGE_BASE_RELOCATION* blk = nullptr;
         try { blk = read_at_rva<IMAGE_BASE_RELOCATION>(cur); } catch (...) { break; }
-        if (!blk || blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION)) break;
+        if (!blk || blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION))
+            break;
         uint32_t nentries = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / 2;
         auto* words = reinterpret_cast<const uint16_t*>(blk + 1);
         for (uint32_t i = 0; i < nentries; ++i) {
@@ -289,11 +304,13 @@ void PeImage::parse_relocs() {
         cur += blk->SizeOfBlock;
     }
 }
-std::optional<UnwindInfo> PeImage::parse_unwind_info(const PdataEntry& e) const {
-    if (!e.unwind_rva) return std::nullopt;
+optional<UnwindInfo> PeImage::parse_unwind_info(const PdataEntry& e) const {
+    if (!e.unwind_rva)
+        return nullopt;
     try {
         auto sp = bytes_at_rva(e.unwind_rva, 4);
-        if (sp.size() < 4) return std::nullopt;
+        if (sp.size() < 4)
+            return nullopt;
         UnwindInfo ui;
         ui.version_flags    = sp[0];
         ui.prolog_size      = sp[1];
@@ -301,17 +318,20 @@ std::optional<UnwindInfo> PeImage::parse_unwind_info(const PdataEntry& e) const 
         ui.frame_reg        = sp[3];
         ui.has_chained_info = ((sp[0] >> 3) & UNW_FLAG_CHAININFO) != 0;
         return ui;
-    } catch (...) { return std::nullopt; }
+    } catch (...) { return nullopt; }
 }
-std::vector<RVA> PeImage::discover_functions(bool include_heuristic) const {
-    std::set<RVA> funcs;
+vector<RVA> PeImage::discover_functions(bool include_heuristic) const {
+    set<RVA> funcs;
     for (auto& pd : pdata_) funcs.insert(pd.begin_rva);
     for (auto& ex : exports_)
-        if (!ex.is_forwarded && ex.rva) funcs.insert(ex.rva);
-    if (entry_point_) funcs.insert(entry_point_);
+        if (!ex.is_forwarded && ex.rva)
+            funcs.insert(ex.rva);
+    if (entry_point_)
+        funcs.insert(entry_point_);
     if (include_heuristic) {
         for (auto& sec : sections_) {
-            if (!sec.is_exec() || !sec.raw_size) continue;
+            if (!sec.is_exec() || !sec.raw_size)
+                continue;
             try {
                 auto sp  = bytes_at_offset(sec.raw_off, sec.raw_size);
                 auto* d  = sp.data();
@@ -330,29 +350,30 @@ std::vector<RVA> PeImage::discover_functions(bool include_heuristic) const {
                         match = true;
                     else if (d[i]==0x48 && i+3<sz && d[i+1]==0x89 && d[i+2]==0x5C && d[i+3]==0x24)
                         match = true;
-                    if (match) funcs.insert(sec.rva + static_cast<RVA>(i));
+                    if (match)
+                        funcs.insert(sec.rva + static_cast<RVA>(i));
                 }
             } catch (...) {}
         }
     }
-    return std::vector<RVA>(funcs.begin(), funcs.end());
+    return vector<RVA>(funcs.begin(), funcs.end());
 }
 void PeImage::dump_headers() const {
-    std::printf("=== PE HEADERS ===\n");
-    std::printf("  Machine:      0x%04X  (%s)\n",
+    println("=== PE HEADERS ===");
+    println("  Machine:      0x%04X  (%s)",
         nt64_->FileHeader.Machine,
         nt64_->FileHeader.Machine == IMAGE_FILE_MACHINE_AMD64 ? "AMD64" : "?");
-    std::printf("  ImageBase:    0x%016llX\n",  (unsigned long long)image_base_);
-    std::printf("  EntryPoint:   0x%08X  (RVA)\n", entry_point_);
-    std::printf("  SizeOfImage:  0x%08X\n",        size_of_image_);
-    std::printf("  Sections:     %u\n",             (unsigned)sections_.size());
-    std::printf("  Subsystem:    %u\n",             nt64_->OptionalHeader.Subsystem);
-    std::printf("  IsDLL:        %s\n",              is_dll_ ? "yes" : "no");
+    println("  ImageBase:    0x%016llX",  (unsigned long long)image_base_);
+    println("  EntryPoint:   0x%08X  (RVA)", entry_point_);
+    println("  SizeOfImage:  0x%08X",        size_of_image_);
+    println("  Sections:     %u",             (unsigned)sections_.size());
+    println("  Subsystem:    %u",             nt64_->OptionalHeader.Subsystem);
+    println("  IsDLL:        %s",              is_dll_ ? "yes" : "no");
 }
 void PeImage::dump_sections() const {
-    std::printf("=== SECTIONS (%zu) ===\n", sections_.size());
+    println("=== SECTIONS (%zu) ===", sections_.size());
     for (auto& s : sections_) {
-        std::printf("  %-8s  RVA=%08X  VSize=%08X  RawOff=%08X  RawSz=%08X  [%c%c%c]\n",
+        println("  %-8s  RVA=%08X  VSize=%08X  RawOff=%08X  RawSz=%08X  [%c%c%c]",
             s.name, s.rva, s.virt_size, s.raw_off, s.raw_size,
             s.is_exec()  ? 'X' : '-',
             s.is_read()  ? 'R' : '-',
@@ -360,38 +381,38 @@ void PeImage::dump_sections() const {
     }
 }
 void PeImage::dump_exports() const {
-    std::printf("=== EXPORTS (%zu) ===\n", exports_.size());
+    println("=== EXPORTS (%zu) ===", exports_.size());
     for (auto& e : exports_) {
         if (e.is_forwarded)
-            std::printf("  [%5u] %-40s -> %s\n",  e.ordinal, e.name.c_str(), e.forwarder_string.c_str());
+            println("  [%5u] %-40s -> %s",  e.ordinal, e.name.c_str(), e.forwarder_string.c_str());
         else
-            std::printf("  [%5u] %-40s  RVA=%08X\n", e.ordinal, e.name.c_str(), e.rva);
+            println("  [%5u] %-40s  RVA=%08X", e.ordinal, e.name.c_str(), e.rva);
     }
 }
 void PeImage::dump_imports() const {
-    std::printf("=== IMPORTS (%zu) ===\n", imports_.size());
-    std::string last;
+    println("=== IMPORTS (%zu) ===", imports_.size());
+    string last;
     for (auto& ie : imports_) {
         if (ie.module_name != last) {
-            std::printf("  [%s]\n", ie.module_name.c_str());
+            println("  [%s]", ie.module_name.c_str());
             last = ie.module_name;
         }
         if (!ie.func_name.empty())
-            std::printf("    %-40s  IAT_RVA=%08X\n", ie.func_name.c_str(), ie.iat_rva);
+            println("    %-40s  IAT_RVA=%08X", ie.func_name.c_str(), ie.iat_rva);
         else
-            std::printf("    #%-5u                                    IAT_RVA=%08X\n",
+            println("    #%-5u                                    IAT_RVA=%08X",
                         ie.ordinal, ie.iat_rva);
     }
 }
 void PeImage::dump_pdata() const {
-    std::printf("=== .pdata / RUNTIME_FUNCTION (%zu entries) ===\n", pdata_.size());
-    size_t show = std::min(pdata_.size(), size_t(64));
+    println("=== .pdata / RUNTIME_FUNCTION (%zu entries) ===", pdata_.size());
+    size_t show = min(pdata_.size(), size_t(64));
     for (size_t i = 0; i < show; ++i) {
         auto& p = pdata_[i];
-        std::printf("  [%4zu]  Begin=%08X  End=%08X  Size=%5u  UnwindRVA=%08X\n",
+        println("  [%4zu]  Begin=%08X  End=%08X  Size=%5u  UnwindRVA=%08X",
             i, p.begin_rva, p.end_rva, p.size(), p.unwind_rva);
     }
     if (pdata_.size() > show)
-        std::printf("  ... and %zu more entries\n", pdata_.size() - show);
+        println("  ... and %zu more entries", pdata_.size() - show);
 }
 }

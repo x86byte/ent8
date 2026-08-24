@@ -1,34 +1,39 @@
 #include "callgraph.hpp"
+#include "../Utils/ent8_Macros.hpp"
 #include <algorithm>
 #include <queue>
 #include <cstdio>
 #include <cassert>
+using namespace std;
 namespace ent8 {
-CallGraph CallGraph::build(const std::vector<std::unique_ptr<Function>>& funcs,
+CallGraph CallGraph::build(const vector<unique_ptr<Function>>& funcs,
                            VA image_base) {
     CallGraph cg;
     for (auto& fn : funcs) {
-        if (!fn) continue;
+        if (!fn)
+            continue;
         CallNode nd;
         nd.rva  = fn->rva_start;
         nd.name = fn->name;
-        cg.nodes_.emplace(fn->rva_start, std::move(nd));
+        cg.nodes_.emplace(fn->rva_start, move(nd));
     }
     cg.build_edges(funcs, image_base);
     cg.compute_sccs();
     cg.compute_topo();
-    std::sort(cg.all_sites_.begin(), cg.all_sites_.end(),
+    sort(cg.all_sites_.begin(), cg.all_sites_.end(),
               [](const CallSite& a, const CallSite& b){ return a.call_va < b.call_va; });
     return cg;
 }
-void CallGraph::build_edges(const std::vector<std::unique_ptr<Function>>& funcs,
+void CallGraph::build_edges(const vector<unique_ptr<Function>>& funcs,
                              VA image_base) {
     for (auto& fn : funcs) {
-        if (!fn || fn->too_large) continue;
+        if (!fn || fn->too_large)
+            continue;
         RVA caller_rva = fn->rva_start;
         for (auto& bb : fn->blocks) {
             for (auto& ins : bb.instrs) {
-                if (!ins.is_call()) continue;
+                if (!ins.is_call())
+                    continue;
                 CallSite cs;
                 cs.call_va    = ins.va;
                 cs.caller_rva = caller_rva;
@@ -41,12 +46,12 @@ void CallGraph::build_edges(const std::vector<std::unique_ptr<Function>>& funcs,
                 }
                 if (cs.callee_rva && nodes_.count(cs.callee_rva)) {
                     auto& caller_node = nodes_.at(caller_rva);
-                    if (std::find(caller_node.callees.begin(),
+                    if (find(caller_node.callees.begin(),
                                   caller_node.callees.end(),
                                   cs.callee_rva) == caller_node.callees.end())
                         caller_node.callees.push_back(cs.callee_rva);
                     auto& callee_node = nodes_.at(cs.callee_rva);
-                    if (std::find(callee_node.callers.begin(),
+                    if (find(callee_node.callers.begin(),
                                   callee_node.callers.end(),
                                   caller_rva) == callee_node.callers.end())
                         callee_node.callers.push_back(caller_rva);
@@ -62,10 +67,10 @@ bool CallGraph::cg_has(RVA rva) const {
 }
 void CallGraph::compute_sccs() {
     int32_t index_counter = 0;
-    std::unordered_map<RVA,int32_t> index_map, lowlink_map;
-    std::unordered_map<RVA,bool>    on_stack_map;
-    std::vector<RVA>                stk;
-    std::vector<RVA> all_rvas;
+    unordered_map<RVA,int32_t> index_map, lowlink_map;
+    unordered_map<RVA,bool>    on_stack_map;
+    vector<RVA>                stk;
+    vector<RVA> all_rvas;
     all_rvas.reserve(nodes_.size());
     for (auto& [rva, _] : nodes_) all_rvas.push_back(rva);
     for (RVA r : all_rvas) {
@@ -74,15 +79,15 @@ void CallGraph::compute_sccs() {
     }
 }
 void CallGraph::tarjan_dfs(RVA start, int32_t& cnt,
-                            std::unordered_map<RVA,int32_t>& index,
-                            std::unordered_map<RVA,int32_t>& lowlink,
-                            std::unordered_map<RVA,bool>&    on_stack,
-                            std::vector<RVA>&                stk) {
+                            unordered_map<RVA,int32_t>& index,
+                            unordered_map<RVA,int32_t>& lowlink,
+                            unordered_map<RVA,bool>&    on_stack,
+                            vector<RVA>&                stk) {
     struct Frame {
         RVA    v;
         size_t ci;
     };
-    std::vector<Frame> work;
+    vector<Frame> work;
     work.push_back({start, 0});
     index[start]    = cnt;
     lowlink[start]  = cnt++;
@@ -93,7 +98,8 @@ void CallGraph::tarjan_dfs(RVA start, int32_t& cnt,
         auto& nd = nodes_.at(v);
         if (ci < nd.callees.size()) {
             RVA w = nd.callees[ci++];
-            if (!nodes_.count(w)) continue;
+            if (!nodes_.count(w))
+                continue;
             if (!index.count(w)) {
                 index[w]    = cnt;
                 lowlink[w]  = cnt++;
@@ -101,13 +107,13 @@ void CallGraph::tarjan_dfs(RVA start, int32_t& cnt,
                 stk.push_back(w);
                 work.push_back({w, 0});
             } else if (on_stack.count(w) && on_stack[w]) {
-                lowlink[v] = std::min(lowlink[v], index[w]);
+                lowlink[v] = min(lowlink[v], index[w]);
             }
         } else {
             work.pop_back();
             if (!work.empty()) {
                 RVA parent = work.back().v;
-                lowlink[parent] = std::min(lowlink[parent], lowlink[v]);
+                lowlink[parent] = min(lowlink[parent], lowlink[v]);
             }
             if (lowlink[v] == index[v]) {
                 SccGroup sg;
@@ -118,7 +124,8 @@ void CallGraph::tarjan_dfs(RVA start, int32_t& cnt,
                     nodes_.at(w).scc_id = sg.id;
                     nodes_.at(w).in_scc = true;
                     sg.members.push_back(w);
-                    if (w == v) break;
+                    if (w == v)
+                        break;
                 }
                 bool self_loop = false;
                 if (sg.members.size() == 1) {
@@ -127,19 +134,20 @@ void CallGraph::tarjan_dfs(RVA start, int32_t& cnt,
                 }
                 for (RVA m : sg.members)
                     nodes_.at(m).in_scc = (sg.members.size() > 1 || self_loop);
-                sccs_.push_back(std::move(sg));
+                sccs_.push_back(move(sg));
             }
         }
     }
 }
 void CallGraph::compute_topo() {
     size_t nscc = sccs_.size();
-    std::vector<int>                   in_deg(nscc, 0);
-    std::vector<std::unordered_set<int32_t>> scc_edges(nscc);
+    vector<int>                   in_deg(nscc, 0);
+    vector<unordered_set<int32_t>> scc_edges(nscc);
     for (auto& [rva, nd] : nodes_) {
         for (RVA callee_rva : nd.callees) {
             auto it = nodes_.find(callee_rva);
-            if (it == nodes_.end()) continue;
+            if (it == nodes_.end())
+                continue;
             int32_t from = nd.scc_id;
             int32_t to   = it->second.scc_id;
             if (from != to && !scc_edges[from].count(to)) {
@@ -148,19 +156,21 @@ void CallGraph::compute_topo() {
             }
         }
     }
-    std::queue<int32_t> q;
+    queue<int32_t> q;
     for (int32_t i = 0; i < (int32_t)nscc; ++i)
-        if (in_deg[i] == 0) q.push(i);
-    std::vector<int32_t> scc_order;
+        if (in_deg[i] == 0)
+            q.push(i);
+    vector<int32_t> scc_order;
     scc_order.reserve(nscc);
     while (!q.empty()) {
         int32_t cur = q.front(); q.pop();
         scc_order.push_back(cur);
         for (int32_t nxt : scc_edges[cur])
-            if (--in_deg[nxt] == 0) q.push(nxt);
+            if (--in_deg[nxt] == 0)
+                q.push(nxt);
     }
     for (int32_t i = 0; i < (int32_t)nscc; ++i)
-        if (std::find(scc_order.begin(), scc_order.end(), i) == scc_order.end())
+        if (find(scc_order.begin(), scc_order.end(), i) == scc_order.end())
             scc_order.push_back(i);
     topo_.reserve(nodes_.size());
     for (int32_t sid : scc_order)
@@ -176,27 +186,29 @@ CallNode* CallGraph::node(RVA rva) {
     return it != nodes_.end() ? &it->second : nullptr;
 }
 void CallGraph::dump() const {
-    std::printf("=== CALL GRAPH (%zu functions, %zu SCCs, %zu call sites) ===\n",
+    println("=== CALL GRAPH (%zu functions, %zu SCCs, %zu call sites) ===",
                 nodes_.size(), sccs_.size(), all_sites_.size());
     for (auto& sg : sccs_) {
-        if (!sg.is_recursive()) continue;
-        std::printf("  SCC#%d (recursive, %zu members):", sg.id, sg.members.size());
+        if (!sg.is_recursive())
+            continue;
+        printf("  SCC#%d (recursive, %zu members):", sg.id, sg.members.size());
         for (RVA r : sg.members) {
             auto it = nodes_.find(r);
-            std::printf(" %s", it != nodes_.end() ? it->second.name.c_str() : "?");
+            printf(" %s", it != nodes_.end() ? it->second.name.c_str() : "?");
         }
-        std::printf("\n");
+        println("");
     }
-    std::printf("\n  Topological order (root → leaf):\n");
-    size_t show = std::min(topo_.size(), size_t(20));
+    println("\n  Topological order (root → leaf):");
+    size_t show = min(topo_.size(), size_t(20));
     for (size_t i = 0; i < show; ++i) {
         auto it = nodes_.find(topo_[i]);
-        if (it == nodes_.end()) continue;
-        std::printf("    [%3zu] %s  (%zu callees, %zu callers)\n",
+        if (it == nodes_.end())
+            continue;
+        println("    [%3zu] %s  (%zu callees, %zu callers)",
                     i, it->second.name.c_str(),
                     it->second.callees.size(), it->second.callers.size());
     }
     if (topo_.size() > show)
-        std::printf("    ... and %zu more\n", topo_.size() - show);
+        println("    ... and %zu more", topo_.size() - show);
 }
 }

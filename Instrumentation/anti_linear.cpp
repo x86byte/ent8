@@ -1,5 +1,6 @@
 #include "../Core/ent8_engine.hpp"
-bool obfuscator::obfuscate_ff(std::vector<obfuscator::function_t>::iterator& function, std::vector<obfuscator::instruction_t>::iterator& instruction) {
+using namespace std;
+bool obfuscator::obfuscate_ff(vector<obfuscator::function_t>::iterator& function, vector<obfuscator::instruction_t>::iterator& instruction) {
 	instruction_t conditional_jmp{}; conditional_jmp.load(function->func_id, { 0xEB });
 	conditional_jmp.isjmpcall = false;
 	conditional_jmp.has_relative = false;
@@ -7,6 +8,6 @@ bool obfuscator::obfuscate_ff(std::vector<obfuscator::function_t>::iterator& fun
 	instruction++;
 	return true;
 }
-bool obfuscator::add_junk(std::vector<obfuscator::function_t>::iterator& function, std::vector<obfuscator::instruction_t>::iterator& instruction) {
+bool obfuscator::add_junk(vector<obfuscator::function_t>::iterator& function, vector<obfuscator::instruction_t>::iterator& instruction) {
 	return true;
 }

@@ -1,17 +1,19 @@
 #include "loop_detect.hpp"
+#include "../Utils/ent8_Macros.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <numeric>
 #include <queue>
+using namespace std;
 namespace ent8 {
-std::vector<uint32_t> LoopAnalyzer::compute_idom(const Function& fn) {
+vector<uint32_t> LoopAnalyzer::compute_idom(const Function& fn) {
     uint32_t n     = static_cast<uint32_t>(fn.blocks.size());
     uint32_t entry = fn.entry_block;
-    std::vector<uint32_t> rpo;
+    vector<uint32_t> rpo;
     rpo.reserve(n);
     {
-        std::vector<bool> vis(n, false);
-        std::vector<std::pair<uint32_t,size_t>> stk;
+        vector<bool> vis(n, false);
+        vector<pair<uint32_t,size_t>> stk;
         stk.push_back({entry, 0});
         vis[entry] = true;
         while (!stk.empty()) {
@@ -24,11 +26,11 @@ std::vector<uint32_t> LoopAnalyzer::compute_idom(const Function& fn) {
             }
         }
         for (uint32_t i = 0; i < n; ++i) if (!vis[i]) rpo.push_back(i);
-        std::reverse(rpo.begin(), rpo.end());
+        reverse(rpo.begin(), rpo.end());
     }
-    std::vector<uint32_t> rpo_num(n, n);
+    vector<uint32_t> rpo_num(n, n);
     for (uint32_t i = 0; i < (uint32_t)rpo.size(); ++i) rpo_num[rpo[i]] = i;
-    std::vector<uint32_t> idom_rpo(n, UINT32_MAX);
+    vector<uint32_t> idom_rpo(n, UINT32_MAX);
     idom_rpo[rpo_num[entry]] = rpo_num[entry];
     auto intersect = [&](uint32_t b1, uint32_t b2) -> uint32_t {
         while (b1 != b2) {
@@ -42,18 +44,21 @@ std::vector<uint32_t> LoopAnalyzer::compute_idom(const Function& fn) {
         changed = false;
         for (uint32_t i = 0; i < (uint32_t)rpo.size(); ++i) {
             uint32_t b = rpo[i];
-            if (b == entry) continue;
+            if (b == entry)
+                continue;
             uint32_t new_idom = UINT32_MAX;
             for (uint32_t pred : fn.blocks[b].preds) {
                 uint32_t p = rpo_num[pred];
-                if (idom_rpo[p] == UINT32_MAX) continue;
+                if (idom_rpo[p] == UINT32_MAX)
+                    continue;
                 new_idom = (new_idom == UINT32_MAX) ? p : intersect(new_idom, p);
             }
-            if (new_idom == UINT32_MAX) new_idom = rpo_num[entry];
+            if (new_idom == UINT32_MAX)
+                new_idom = rpo_num[entry];
             if (idom_rpo[i] != new_idom) { idom_rpo[i] = new_idom; changed = true; }
         }
     }
-    std::vector<uint32_t> idom(n, UINT32_MAX);
+    vector<uint32_t> idom(n, UINT32_MAX);
     for (uint32_t i = 0; i < (uint32_t)rpo.size(); ++i) {
         uint32_t b  = rpo[i];
         uint32_t id = idom_rpo[i];
@@ -63,39 +68,43 @@ std::vector<uint32_t> LoopAnalyzer::compute_idom(const Function& fn) {
     return idom;
 }
 static bool dominates(uint32_t dominator, uint32_t node,
-                      const std::vector<uint32_t>& idom) {
-    if (dominator == node) return true;
+                      const vector<uint32_t>& idom) {
+    if (dominator == node)
+        return true;
     uint32_t cur = node;
     while (cur != UINT32_MAX) {
         cur = idom[cur];
-        if (cur == dominator) return true;
+        if (cur == dominator)
+            return true;
     }
     return false;
 }
-std::vector<uint32_t> LoopAnalyzer::collect_body(const Function& fn,
+vector<uint32_t> LoopAnalyzer::collect_body(const Function& fn,
                                                    uint32_t header,
                                                    uint32_t tail) {
-    std::vector<uint32_t> body = {header};
-    std::unordered_set<uint32_t> in_body = {header};
-    std::queue<uint32_t> wl;
+    vector<uint32_t> body = {header};
+    unordered_set<uint32_t> in_body = {header};
+    queue<uint32_t> wl;
     if (tail != header) { wl.push(tail); in_body.insert(tail); body.push_back(tail); }
     while (!wl.empty()) {
         uint32_t cur = wl.front(); wl.pop();
-        if (cur >= fn.blocks.size()) continue;
+        if (cur >= fn.blocks.size())
+            continue;
         for (uint32_t pred : fn.blocks[cur].preds) {
             if (!in_body.count(pred)) {
                 in_body.insert(pred);
                 body.push_back(pred);
-                if (pred != header) wl.push(pred);
+                if (pred != header)
+                    wl.push(pred);
             }
         }
     }
     return body;
 }
-std::vector<NaturalLoop> LoopAnalyzer::find_loops(const Function& fn) {
+vector<NaturalLoop> LoopAnalyzer::find_loops(const Function& fn) {
     if (fn.blocks.empty()) return {};
     auto idom = compute_idom(fn);
-    std::vector<NaturalLoop> loops;
+    vector<NaturalLoop> loops;
     for (uint32_t bid = 0; bid < (uint32_t)fn.blocks.size(); ++bid) {
         for (uint32_t succ : fn.blocks[bid].succs) {
             if (dominates(succ, bid, idom)) {
@@ -107,53 +116,61 @@ std::vector<NaturalLoop> LoopAnalyzer::find_loops(const Function& fn) {
                     existing->back_edges.push_back(be);
                     auto extra = collect_body(fn, succ, bid);
                     for (uint32_t b : extra)
-                        if (!existing->contains(b)) existing->body.push_back(b);
+                        if (!existing->contains(b))
+                            existing->body.push_back(b);
                 } else {
                     NaturalLoop lp;
                     lp.header = succ;
                     lp.back_edges.push_back(be);
                     lp.body = collect_body(fn, succ, bid);
-                    loops.push_back(std::move(lp));
+                    loops.push_back(move(lp));
                 }
             }
         }
     }
     for (auto& a : loops) {
         for (auto& b : loops) {
-            if (&a == &b) continue;
+            if (&a == &b)
+                continue;
             if (b.contains(a.header) && a.header != b.header)
-                a.depth = std::max(a.depth, b.depth + 1);
+                a.depth = max(a.depth, b.depth + 1);
         }
     }
-    std::sort(loops.begin(), loops.end(),
+    sort(loops.begin(), loops.end(),
               [](const NaturalLoop& a, const NaturalLoop& b){ return a.depth < b.depth; });
     return loops;
 }
-std::vector<InductionVar> LoopAnalyzer::find_induction_vars(
+vector<InductionVar> LoopAnalyzer::find_induction_vars(
         const NaturalLoop& loop, const Function& fn, const SsaFunction& ssa) {
-    std::vector<InductionVar> result;
-    if (loop.header >= ssa.blocks.size()) return result;
+    vector<InductionVar> result;
+    if (loop.header >= ssa.blocks.size())
+        return result;
     auto& header_sb = ssa.blocks[loop.header];
     for (auto& phi : header_sb.phis) {
-        if (phi.pred_blocks.size() != 2) continue;
+        if (phi.pred_blocks.size() != 2)
+            continue;
         int back_slot = -1;
         for (size_t s = 0; s < phi.pred_blocks.size(); ++s) {
             if (loop.contains(phi.pred_blocks[s]) &&
                 phi.pred_blocks[s] != loop.header)
                 back_slot = (int)s;
         }
-        if (back_slot < 0) continue;
+        if (back_slot < 0)
+            continue;
         SsaVal loop_val = phi.operands[back_slot];
         bool found_step = false;
         int64_t step = 0;
         for (uint32_t bid : loop.body) {
-            if (bid >= ssa.blocks.size()) continue;
+            if (bid >= ssa.blocks.size())
+                continue;
             for (auto& si : ssa.blocks[bid].insns) {
                 bool defs_it = false;
                 for (auto& def : si.ssa_defs)
                     if (def == loop_val) { defs_it = true; break; }
-                if (!defs_it) continue;
-                if (!si.original) continue;
+                if (!defs_it)
+                    continue;
+                if (!si.original)
+                    continue;
                 static thread_local ZydisDecoder tl_dec = [](){
                     ZydisDecoder d;
                     ZydisDecoderInit(&d, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
@@ -167,7 +184,7 @@ std::vector<InductionVar> LoopAnalyzer::find_induction_vars(
                     continue;
                 if (tl_ins.mnemonic == ZYDIS_MNEMONIC_ADD ||
                     tl_ins.mnemonic == ZYDIS_MNEMONIC_SUB) {
-                    uint8_t nops = std::min(tl_ins.operand_count_visible,
+                    uint8_t nops = min(tl_ins.operand_count_visible,
                                            (uint8_t)ZYDIS_MAX_OPERAND_COUNT_VISIBLE);
                     for (uint8_t oi = 0; oi < nops; ++oi) {
                         if (tl_ops[oi].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
@@ -175,15 +192,18 @@ std::vector<InductionVar> LoopAnalyzer::find_induction_vars(
                             step = tl_ops[oi].imm.is_signed
                                  ? tl_ops[oi].imm.value.s
                                  : (int64_t)tl_ops[oi].imm.value.u;
-                            if (tl_ins.mnemonic == ZYDIS_MNEMONIC_SUB) step = -step;
+                            if (tl_ins.mnemonic == ZYDIS_MNEMONIC_SUB)
+                                step = -step;
                             found_step = true;
                             break;
                         }
                     }
                 }
-                if (found_step) break;
+                if (found_step)
+                    break;
             }
-            if (found_step) break;
+            if (found_step)
+                break;
         }
         InductionVar iv;
         iv.reg        = phi.variable;
@@ -195,7 +215,7 @@ std::vector<InductionVar> LoopAnalyzer::find_induction_vars(
     }
     return result;
 }
-std::vector<NaturalLoop>
+vector<NaturalLoop>
 LoopAnalyzer::analyze(const Function& fn, const SsaFunction& ssa) {
     auto loops = find_loops(fn);
     if (!ssa.skipped) {
@@ -204,24 +224,25 @@ LoopAnalyzer::analyze(const Function& fn, const SsaFunction& ssa) {
     }
     return loops;
 }
-void LoopAnalyzer::dump(const std::vector<NaturalLoop>& loops,
-                         const std::string& func_name) {
-    if (loops.empty()) return;
-    std::printf("  Loops in %s (%zu):\n", func_name.c_str(), loops.size());
+void LoopAnalyzer::dump(const vector<NaturalLoop>& loops,
+                         const string& func_name) {
+    if (loops.empty())
+        return;
+    println("  Loops in %s (%zu):", func_name.c_str(), loops.size());
     for (auto& lp : loops) {
-        std::printf("    header=BB#%u  depth=%d  body=%zu blocks  back_edges=%zu",
+        printf("    header=BB#%u  depth=%d  body=%zu blocks  back_edges=%zu",
                     lp.header, lp.depth, lp.body.size(), lp.back_edges.size());
         if (!lp.induction_vars.empty()) {
-            std::printf("  induction_vars=%zu [", lp.induction_vars.size());
+            printf("  induction_vars=%zu [", lp.induction_vars.size());
             for (auto& iv : lp.induction_vars) {
                 if (iv.is_simple)
-                    std::printf("%s+%lld ", RegName(iv.reg), (long long)iv.step);
+                    printf("%s+%lld ", RegName(iv.reg), (long long)iv.step);
                 else
-                    std::printf("%s(unknown) ", RegName(iv.reg));
+                    printf("%s(unknown) ", RegName(iv.reg));
             }
-            std::printf("]");
+            printf("]");
         }
-        std::printf("\n");
+        println("");
     }
 }
 }

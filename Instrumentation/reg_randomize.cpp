@@ -1,10 +1,12 @@
 #include "../Core/ent8_engine.hpp"
 #include "../Materialization/semantic_bridge.hpp"
+using namespace std;
 bool obfuscator::randomize_register_usage(
-    std::vector<obfuscator::function_t>::iterator& func_iter,
+    vector<obfuscator::function_t>::iterator& func_iter,
     const FuncAnalysis* fa)
 {
-    if (!fa || fa->blocks.empty()) return false;
+    if (!fa || fa->blocks.empty())
+        return false;
     const ZydisRegister nonvolatile[] = {
         ZYDIS_REGISTER_RBX,
         ZYDIS_REGISTER_RDI,
@@ -24,14 +26,16 @@ bool obfuscator::randomize_register_usage(
         ZYDIS_REGISTER_R14,
         ZYDIS_REGISTER_R15
     };
-    std::map<ZydisRegister, ZydisRegister> reg_map;
+    map<ZydisRegister, ZydisRegister> reg_map;
     for (size_t i = 0; i < sizeof(nonvolatile)/sizeof(nonvolatile[0]); i++) {
         const ZydisRegister from = nonvolatile[i];
         const ZydisRegister to = alternates[rand() % (sizeof(alternates)/sizeof(alternates[0]))];
-        if (from != to) reg_map[from] = to;
+        if (from != to)
+            reg_map[from] = to;
     }
-    if (reg_map.empty()) return false;
-    std::map<ZydisRegister, x86::Gp> asm_map;
+    if (reg_map.empty())
+        return false;
+    map<ZydisRegister, x86::Gp> asm_map;
     for (auto& pair : reg_map) {
         auto from_it = lookupmap.find(pair.first);
         auto to_it = lookupmap.find(pair.second);
@@ -41,7 +45,8 @@ bool obfuscator::randomize_register_usage(
             }
         }
     }
-    if (asm_map.empty()) return false;
+    if (asm_map.empty())
+        return false;
     int replacements = 0;
     for (auto& ins : func_iter->instructions) {
         for (auto& op : ins.zyinstr.operands) {

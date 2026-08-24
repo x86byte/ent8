@@ -10,12 +10,13 @@
 #include <chrono>
 #include <stdexcept>
 #include "../Utils/ent8_Macros.hpp"
-namespace fs = std::filesystem;
+using namespace std;
+namespace fs = filesystem;
 FILE* g_logfile = nullptr;
 static void log_open(const char* target_path) {
     fs::create_directory("LOGS");
-    auto now = std::chrono::system_clock::now();
-    auto time_t = std::chrono::system_clock::to_time_t(now);
+    auto now = chrono::system_clock::now();
+    auto time_t = chrono::system_clock::to_time_t(now);
     struct tm tm_buf;
     localtime_s(&tm_buf, &time_t);
     char filename[256];
@@ -26,7 +27,7 @@ static void log_open(const char* target_path) {
              tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
     g_logfile = fopen(filename, "w");
     if (g_logfile) {
-        printf(MSG_INFO "Log file: %s\n", filename);
+        println(MSG_INFO "Log file: %s", filename);
     }
 }
 static void log_close() {
@@ -56,39 +57,45 @@ static const char* pe_type_str(PeType t) {
     }
 }
 int main(int argc, char* argv[]) {
-    printf("=================================================================\n");
-    printf("  ent8  --  semantic-driven PE x64 obfuscator\n");
-    printf("=================================================================\n\n");
+    println("=================================================================");
+    println("  ent8 - Bin2Bin Windows Software Protection v1.0.0");
+    println("");
+    println("  Copyright (c) 2026 x86byte");
+    println("  License: MIT Open Source");
+    println("=================================================================\n");
     unsigned seed_override = 0;
     for (int i = 1; i < argc - 1; i++) {
         seed_override = (unsigned)strtoul(argv[i], nullptr, 10);
     }
     if (argc < 2) {
-        printf("Usage: ent8.exe [<seed>] <target.exe|target.dll|target.sys>\n");
-        printf("       A matching .pdb must exist alongside the target.\n\n");
+        println("Usage: ent8.exe [<seed>] <target.exe|target.dll|target.sys>");
+        println("       A matching .pdb must exist alongside the target.\n");
         return 0;
     }
-    std::string binary_path = argv[argc - 1];
-    printf(MSG_INFO "Target : %s\n", binary_path.c_str());
-    if (seed_override) printf(MSG_INFO "Seed   : %u (override)\n", seed_override);
-    const auto t0 = std::chrono::high_resolution_clock::now();
+    string binary_path = argv[argc - 1];
+    println(MSG_INFO "Target : %s", binary_path.c_str());
+    if (seed_override)
+        println(MSG_INFO "Seed   : %u (override)", seed_override);
+    const auto t0 = chrono::high_resolution_clock::now();
     try {
-        if (seed_override) srand(seed_override);
-        else srand((unsigned)time(nullptr));
+        if (seed_override)
+            srand(seed_override);
+        else
+            srand((unsigned)time(nullptr));
         log_open(binary_path.c_str());
         PeFile pe(binary_path);
-        printf(MSG_INFO "Type   : %s  (EP RVA = 0x%08X)\n",
+        println(MSG_INFO "Type   : %s  (EP RVA = 0x%08X)",
                pe_type_str(pe.type()), pe.entry_rva());
         PdbReader pdb(&pe);
         auto functions = pdb.enumerate_functions();
-        printf(MSG_INFO "PDB    : %d function(s) found\n\n",
+        println(MSG_INFO "PDB    : %d function(s) found\n",
                (int)functions.size());
         uint32_t n_fns     = (uint32_t)functions.size();
         uint32_t rsdata_sz = PE_RSDATA_OVERHEAD + n_fns * PE_RSDATA_ENTRY_SIZE;
         uint32_t rs = PE_RSDATA_INIT;
         while (rs < rsdata_sz) rs <<= 1;
         rsdata_sz = rs;
-        printf(MSG_INFO ".rsdata size: %u KB  (%u functions × 12 bytes for .pdata)\n\n",
+        println(MSG_INFO ".rsdata size: %u KB  (%u functions × 12 bytes for .pdata)\n",
                rsdata_sz / 1024, n_fns);
         pe.compact_section(
                 ".ndata", PE_NDATA_SIZE,
@@ -103,31 +110,31 @@ int main(int argc, char* argv[]) {
         auto* sec_keys = pe.section(".ndata");
         auto* sec_stub = pe.section(".rsdata");
         auto* sec_code = pe.section(".textx");
-        printf(MSG_INFO "Sections created:\n");
-        printf("    .ndata  RVA=0x%08X  size=4KB       (compact, key store)\n",
-               sec_keys->VirtualAddress);
-        printf("    .rsdata RVA=0x%08X  size=%uKB  (stub + .pdata for %u fns)\n",
-               sec_stub->VirtualAddress, rsdata_sz / 1024, n_fns);
-        printf("    .textx  RVA=0x%08X  size=64MB      (append, code body)\n\n",
-               sec_code->VirtualAddress);
+        println(MSG_INFO "Sections created:");
+        println("    .ndata  RVA=0x%08X  size=4KB       (compact, key store)",
+                sec_keys->VirtualAddress);
+        println("    .rsdata RVA=0x%08X  size=%uKB  (stub + .pdata for %u fns)",
+                sec_stub->VirtualAddress, rsdata_sz / 1024, n_fns);
+        println("    .textx  RVA=0x%08X  size=64MB      (append, code body)\n",
+                sec_code->VirtualAddress);
         obfuscator obf(&pe);
         obf.register_function_table(functions);
         obf.run(sec_code, sec_keys, sec_stub, true);
-        auto ext      = std::filesystem::path(binary_path).extension().string();
-        auto stem     = std::filesystem::path(binary_path).replace_extension().string();
+        auto ext      = filesystem::path(binary_path).extension().string();
+        auto stem     = filesystem::path(binary_path).replace_extension().string();
         auto out_path = stem + ".obf" + ext;
         dbg_log(MSG_DBG "saving output PE to '%s' (obfuscated_size=%u bytes)...\n",
-               out_path.c_str(), obf.get_added_size());
+                out_path.c_str(), obf.get_added_size());
         fflush(stdout);
         pe.save(out_path, sec_code, obf.get_added_size());
         dbg_log(MSG_DBG "pe.save() complete.\n"); fflush(stdout);
         {
-            std::ifstream fin(out_path, std::ios::binary | std::ios::ate);
+            ifstream fin(out_path, ios::binary | ios::ate);
             if (fin.is_open()) {
                 auto fsz = (size_t)fin.tellg();
                 fin.seekg(0);
-                std::vector<uint8_t> fbuf(fsz);
-                fin.read((char*)fbuf.data(), (std::streamsize)fsz);
+                vector<uint8_t> fbuf(fsz);
+                fin.read((char*)fbuf.data(), (streamsize)fsz);
                 fin.close();
                 auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(fbuf.data());
                 if (dos->e_magic == IMAGE_DOS_SIGNATURE && fsz > (size_t)dos->e_lfanew + 4) {
@@ -139,11 +146,13 @@ int main(int argc, char* argv[]) {
                         auto*    words = reinterpret_cast<uint16_t*>(fbuf.data());
                         for (size_t i = 0; i < nw; ++i) {
                             acc += words[i];
-                            if (acc >> 32) acc = (acc & 0xFFFFFFFF) + 1;
+                            if (acc >> 32)
+                                acc = (acc & 0xFFFFFFFF) + 1;
                         }
                         if (fsz & 1) {
                             acc += fbuf[fsz - 1];
-                            if (acc >> 32) acc = (acc & 0xFFFFFFFF) + 1;
+                            if (acc >> 32)
+                                acc = (acc & 0xFFFFFFFF) + 1;
                         }
                         uint32_t lo  = (uint32_t)(acc & 0xFFFF);
                         uint32_t hi  = (uint32_t)(acc >> 16);
@@ -154,24 +163,24 @@ int main(int argc, char* argv[]) {
                         size_t ck_off = (size_t)dos->e_lfanew
                                       + offsetof(IMAGE_NT_HEADERS64, OptionalHeader)
                                       + offsetof(IMAGE_OPTIONAL_HEADER64, CheckSum);
-                        std::ofstream fout(out_path, std::ios::binary | std::ios::in);
-                        fout.seekp((std::streamoff)ck_off);
+                        ofstream fout(out_path, ios::binary | ios::in);
+                        fout.seekp((streamoff)ck_off);
                         fout.write((char*)&ck, sizeof(ck));
                         fout.close();
                         dbg_log(MSG_DBG "CheckSum patched in file: 0x%08X  (file_size=%zu)\n",
-                               ck, fsz);
+                                ck, fsz);
                     }
                 }
             }
         }
-        printf(MSG_SUCCESS "Output : %s\n", out_path.c_str());
+        println(MSG_SUCCESS "Output : %s", out_path.c_str());
     }
-    catch (const std::runtime_error& e) {
-        printf(MSG_ERROR "Error  : %s\n", e.what());
+    catch (const runtime_error& e) {
+        println(MSG_ERROR "Error  : %s", e.what());
     }
-    const auto t1  = std::chrono::high_resolution_clock::now();
-    const double s = std::chrono::duration<double>(t1 - t0).count();
-    printf("\nFinished in %.3f seconds\n", s);
+    const auto t1  = chrono::high_resolution_clock::now();
+    const double s = chrono::duration<double>(t1 - t0).count();
+    println("\nFinished in %.3f seconds", s);
     log_close();
     return 0;
 }

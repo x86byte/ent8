@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <cstdio>
 #include <cstring>
+using namespace std;
 namespace ent8 {
 using VA  = uint64_t;
 using RVA = uint32_t;
@@ -31,27 +32,28 @@ inline const char* RegName(Reg r) {
         "rflags","mem","<invalid>"
     };
     auto i = static_cast<size_t>(r);
-    return (i < std::size(kNames)) ? kNames[i] : "?";
+    return (i < size(kNames)) ? kNames[i] : "?";
 }
 struct SsaVal {
     Reg      reg     = Reg::INVALID;
     uint32_t version = 0;
     bool operator==(const SsaVal& o) const = default;
     bool operator<(const SsaVal& o)  const {
-        if (reg != o.reg) return reg < o.reg;
+        if (reg != o.reg)
+            return reg < o.reg;
         return version < o.version;
     }
-    std::string str() const {
-        return std::string(RegName(reg)) + "_v" + std::to_string(version);
+    string str() const {
+        return string(RegName(reg)) + "_v" + to_string(version);
     }
 };
 template<typename... Args>
-std::string fmt(const char* format, Args&&... args) {
+string fmt(const char* format, Args&&... args) {
     char buf[512];
-    std::snprintf(buf, sizeof(buf), format, std::forward<Args>(args)...);
+    snprintf(buf, sizeof(buf), format, forward<Args>(args)...);
     return buf;
 }
-struct Ent8Error : std::runtime_error {
-    explicit Ent8Error(const std::string& msg) : std::runtime_error(msg) {}
+struct Ent8Error : runtime_error {
+    explicit Ent8Error(const string& msg) : runtime_error(msg) {}
 };
 }

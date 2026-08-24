@@ -1,5 +1,6 @@
 #include "../Core/ent8_engine.hpp"
-bool obfuscator::mangle_add(std::vector<obfuscator::function_t>::iterator& function, std::vector<obfuscator::instruction_t>::iterator& instruction) {
+using namespace std;
+bool obfuscator::mangle_add(vector<obfuscator::function_t>::iterator& function, vector<obfuscator::instruction_t>::iterator& instruction) {
 	if (instruction->zyinstr.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && instruction->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
 		if (instruction->zyinstr.operands[0].size < 32)
 			return true;
@@ -20,7 +21,8 @@ bool obfuscator::mangle_add(std::vector<obfuscator::function_t>::iterator& funct
 		assm.pop(second);
 		void* fn = nullptr;
 		auto err = rt.add(&fn, &code);
-		if (err != asmjit::kErrorOk || !fn) return false;
+		if (err != asmjit::kErrorOk || !fn)
+		    return false;
 		auto jitinstructions = this->disassemble_blob(fn, code.codeSize());
 		int orig_id = instruction->inst_id;
 		instruction = function->instructions.erase(instruction);

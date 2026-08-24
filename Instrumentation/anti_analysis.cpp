@@ -1,10 +1,11 @@
 #include "../Core/ent8_engine.hpp"
 #include "../Materialization/semantic_bridge.hpp"
-static std::vector<ZydisRegister> get_function_dead_registers(
-    std::vector<obfuscator::function_t>::iterator& func_iter,
+using namespace std;
+static vector<ZydisRegister> get_function_dead_registers(
+    vector<obfuscator::function_t>::iterator& func_iter,
     bool skip_rsp = true)
 {
-    std::vector<ZydisRegister> result;
+    vector<ZydisRegister> result;
     RegSet used_regs;
     for (auto& instr : func_iter->instructions) {
         auto& zy = instr.zyinstr;
@@ -14,8 +15,10 @@ static std::vector<ZydisRegister> get_function_dead_registers(
                 used_regs.add(op.reg.value);
             }
             if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
-                if (op.mem.base != ZYDIS_REGISTER_NONE) used_regs.add(op.mem.base);
-                if (op.mem.index != ZYDIS_REGISTER_NONE) used_regs.add(op.mem.index);
+                if (op.mem.base != ZYDIS_REGISTER_NONE)
+                    used_regs.add(op.mem.base);
+                if (op.mem.index != ZYDIS_REGISTER_NONE)
+                    used_regs.add(op.mem.index);
             }
         }
     }
@@ -44,8 +47,8 @@ static std::vector<ZydisRegister> get_function_dead_registers(
     return result;
 }
 bool obfuscator::polymorphic_instruction(
-    std::vector<obfuscator::function_t>::iterator& func_iter,
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter)
+    vector<obfuscator::function_t>::iterator& func_iter,
+    vector<obfuscator::instruction_t>::iterator& instr_iter)
 {
     static const ZydisRegister regs[] = {
         ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX,
@@ -55,9 +58,11 @@ bool obfuscator::polymorphic_instruction(
     for (int n = 0; n < count; n++) {
         ZydisRegister rd = regs[rand() % 7];
         auto rd_it = lookupmap.find(rd);
-        if (rd_it == lookupmap.end()) continue;
+        if (rd_it == lookupmap.end())
+            continue;
         auto asmrd = rd_it->second;
-        if (!asmrd.isGpq()) continue;
+        if (!asmrd.isGpq())
+            continue;
         uint64_t magic = ((uint64_t)rand() << 32) | rand();
         assm.pushfq();
         assm.push(asmrd);
@@ -82,21 +87,25 @@ bool obfuscator::polymorphic_instruction(
         code.reset();
         code.init(rt.environment());
         code.attach(&assm);
-        if (err != asmjit::kErrorOk || !fn) continue;
+        if (err != asmjit::kErrorOk || !fn)
+            continue;
         auto jit = disassemble_blob((void*)fn, sz);
-        if (jit.empty()) continue;
+        if (jit.empty())
+            continue;
         instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
         instr_iter += (int)jit.size();
     }
     return true;
 }
 bool obfuscator::inject_garbage_junk(
-    std::vector<obfuscator::function_t>::iterator& func_iter,
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter,
+    vector<obfuscator::function_t>::iterator& func_iter,
+    vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
-    if (instr_iter->isjmpcall) return false;
-    if (instr_iter->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_RET) return false;
+    if (instr_iter->isjmpcall)
+        return false;
+    if (instr_iter->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_RET)
+        return false;
     static const ZydisRegister safe_regs[] = {
         ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_R10, ZYDIS_REGISTER_R11
     };
@@ -104,9 +113,11 @@ bool obfuscator::inject_garbage_junk(
     for (int n = 0; n < count; n++) {
         ZydisRegister rd = safe_regs[rand() % 4];
         auto rd_it = lookupmap.find(rd);
-        if (rd_it == lookupmap.end()) continue;
+        if (rd_it == lookupmap.end())
+            continue;
         auto asmrd = rd_it->second;
-        if (!asmrd.isGpq()) continue;
+        if (!asmrd.isGpq())
+            continue;
         uint64_t val1 = ((uint64_t)rand() << 32) | rand();
         assm.pushfq();
         assm.push(asmrd);
@@ -128,29 +139,38 @@ bool obfuscator::inject_garbage_junk(
         code.reset();
         code.init(rt.environment());
         code.attach(&assm);
-        if (err != asmjit::kErrorOk || !fn) continue;
+        if (err != asmjit::kErrorOk || !fn)
+            continue;
         auto jit = disassemble_blob((void*)fn, sz);
-        if (jit.empty()) continue;
+        if (jit.empty())
+            continue;
         instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
         instr_iter += (int)jit.size();
     }
     return true;
 }
 bool obfuscator::inject_fake_call_graph(
-    std::vector<obfuscator::function_t>::iterator& func_iter)
+    vector<obfuscator::function_t>::iterator& func_iter)
 {
     auto& instrs = func_iter->instructions;
-    if (instrs.empty()) return false;
-    if (instrs.size() < 4) return false;
-    if (rand() % 3 != 0) return false;
+    if (instrs.empty())
+        return false;
+    if (instrs.size() < 4)
+        return false;
+    if (rand() % 3 != 0)
+        return false;
     auto dead_list = get_function_dead_registers(func_iter);
-    if (dead_list.empty()) return false;
+    if (dead_list.empty())
+        return false;
     ZydisRegister rd = dead_list[rand() % (int)dead_list.size()];
     auto rd_it = lookupmap.find(rd);
-    if (rd_it == lookupmap.end()) rd_it = lookupmap.find(ZYDIS_REGISTER_RAX);
-    if (rd_it == lookupmap.end()) return false;
+    if (rd_it == lookupmap.end())
+        rd_it = lookupmap.find(ZYDIS_REGISTER_RAX);
+    if (rd_it == lookupmap.end())
+        return false;
     auto asmrd = rd_it->second;
-    if (!asmrd.isGpq()) return false;
+    if (!asmrd.isGpq())
+        return false;
     auto label_skip = assm.newLabel();
     auto label_fake = assm.newLabel();
     assm.pushfq();
@@ -172,9 +192,11 @@ bool obfuscator::inject_fake_call_graph(
     void* fn = nullptr;
     asmjit::Error err = rt.add(&fn, &code);
     code.reset(); code.init(rt.environment()); code.attach(&assm);
-    if (err != asmjit::kErrorOk || !fn) return false;
+    if (err != asmjit::kErrorOk || !fn)
+        return false;
     auto jit = disassemble_blob((void*)fn, sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     static const uint32_t fake_targets[] = {
         0x41414141, 0x42424242, 0x43434343, 0x44444444,
         0x50000000, 0x60000000, 0x70000000, 0x7FFF0000,
@@ -197,8 +219,8 @@ bool obfuscator::inject_fake_call_graph(
     return true;
 }
 bool obfuscator::inject_register_confusion(
-    std::vector<obfuscator::function_t>::iterator& func_iter,
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter,
+    vector<obfuscator::function_t>::iterator& func_iter,
+    vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
     static const ZydisRegister safe_regs[] = {
@@ -207,13 +229,16 @@ bool obfuscator::inject_register_confusion(
     };
     ZydisRegister rd = safe_regs[rand() % 5];
     ZydisRegister rs = safe_regs[rand() % 5];
-    if (rd == rs) rs = safe_regs[(rand() + 1) % 5];
+    if (rd == rs) rs = safe_regs[(rand() + 1)
+        % 5];
     auto rd_it = lookupmap.find(rd);
     auto rs_it = lookupmap.find(rs);
-    if (rd_it == lookupmap.end() || rs_it == lookupmap.end()) return false;
+    if (rd_it == lookupmap.end() || rs_it == lookupmap.end())
+        return false;
     auto asmrd = rd_it->second;
     auto asms = rs_it->second;
-    if (!asmrd.isGpq() || !asms.isGpq()) return false;
+    if (!asmrd.isGpq() || !asms.isGpq())
+        return false;
     uint64_t imm = ((uint64_t)rand() << 32) | rand();
     assm.pushfq();
     assm.push(asmrd);
@@ -238,16 +263,18 @@ bool obfuscator::inject_register_confusion(
     code.reset();
     code.init(rt.environment());
     code.attach(&assm);
-    if (err != asmjit::kErrorOk || !fn) return false;
+    if (err != asmjit::kErrorOk || !fn)
+        return false;
     auto jit = disassemble_blob((void*)fn, sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
 }
 bool obfuscator::inject_fake_control_flow(
-    std::vector<obfuscator::function_t>::iterator& func_iter,
-    std::vector<obfuscator::instruction_t>::iterator& instr_iter,
+    vector<obfuscator::function_t>::iterator& func_iter,
+    vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
     static const ZydisRegister safe_regs[] = {
@@ -256,13 +283,16 @@ bool obfuscator::inject_fake_control_flow(
     };
     ZydisRegister rd = safe_regs[rand() % 5];
     ZydisRegister rs = safe_regs[rand() % 5];
-    if (rd == rs) rs = safe_regs[(rand() + 1) % 5];
+    if (rd == rs) rs = safe_regs[(rand() + 1)
+        % 5];
     auto rd_it = lookupmap.find(rd);
     auto rs_it = lookupmap.find(rs);
-    if (rd_it == lookupmap.end() || rs_it == lookupmap.end()) return false;
+    if (rd_it == lookupmap.end() || rs_it == lookupmap.end())
+        return false;
     auto asmrd = rd_it->second;
     auto asms = rs_it->second;
-    if (!asmrd.isGpq() || !asms.isGpq()) return false;
+    if (!asmrd.isGpq() || !asms.isGpq())
+        return false;
     uint64_t imm1 = ((uint64_t)rand() << 32) | rand();
     uint64_t imm2 = ((uint64_t)rand() << 32) | rand();
     assm.pushfq();
@@ -288,9 +318,11 @@ bool obfuscator::inject_fake_control_flow(
     code.reset();
     code.init(rt.environment());
     code.attach(&assm);
-    if (err != asmjit::kErrorOk || !fn) return false;
+    if (err != asmjit::kErrorOk || !fn)
+        return false;
     auto jit = disassemble_blob((void*)fn, sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;

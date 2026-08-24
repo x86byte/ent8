@@ -1,5 +1,6 @@
 #pragma once
 #include "ssa_form.hpp"
+using namespace std;
 namespace ent8 {
 enum class ConstClass : uint8_t {
     ADDRESS,
@@ -27,15 +28,15 @@ struct ConstantCandidate {
 };
 class ConstantFinder {
 public:
-    static std::vector<ConstantCandidate>
+    static vector<ConstantCandidate>
         find(const Function& fn, const SsaFunction& ssa,
              VA image_base, uint32_t image_size);
-    static std::unordered_map<RVA, std::vector<ConstantCandidate>>
-        find_all(const std::vector<std::unique_ptr<Function>>& funcs,
-                 const std::vector<std::unique_ptr<SsaFunction>>& ssas,
+    static unordered_map<RVA, vector<ConstantCandidate>>
+        find_all(const vector<unique_ptr<Function>>& funcs,
+                 const vector<unique_ptr<SsaFunction>>& ssas,
                  VA image_base, uint32_t image_size);
-    static void dump(const std::vector<ConstantCandidate>& cands,
-                     const std::string& func_name);
+    static void dump(const vector<ConstantCandidate>& cands,
+                     const string& func_name);
 private:
     static ConstClass classify(uint64_t val, ZydisMnemonic mnemonic,
                                 VA image_base, uint32_t image_size);

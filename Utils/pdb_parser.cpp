@@ -15,6 +15,7 @@
 #include "../third_party/raw_pdb/src/PDB_PublicSymbolStream.h"
 #include "../third_party/raw_pdb/src/PDB_CoalescedMSFStream.h"
 #include "../third_party/raw_pdb/src/PDB_DBITypes.h"
+using namespace std;
 
 struct codeviewInfo_t {
     ULONG CvSignature;
@@ -23,7 +24,7 @@ struct codeviewInfo_t {
     char  PdbFileName[ANYSIZE_ARRAY];
 };
 
-static std::string find_pdb_path(PeFile* pe) {
+static string find_pdb_path(PeFile* pe) {
     auto debug_directory = pe->nt()->OptionalHeader
                               .DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG]
                               .VirtualAddress;
@@ -36,47 +37,47 @@ static std::string find_pdb_path(PeFile* pe) {
                 continue;
             auto* cv = reinterpret_cast<codeviewInfo_t*>(
                            pe->raw_buffer()->data() + cur->PointerToRawData);
-            if (std::filesystem::exists(cv->PdbFileName))
+            if (filesystem::exists(cv->PdbFileName))
                 return cv->PdbFileName;
         }
     }
-    std::filesystem::path ppdb = pe->path();
+    filesystem::path ppdb = pe->path();
     ppdb.replace_extension(".pdb");
-    if (std::filesystem::exists(ppdb.string()))
+    if (filesystem::exists(ppdb.string()))
         return ppdb.string();
-    throw std::runtime_error("Couldn't find PDB file. Tried: " + ppdb.string());
+    throw runtime_error("Couldn't find PDB file. Tried: " + ppdb.string());
 }
 
 PdbReader::PdbReader(PeFile* pe) : pe_(pe) {}
 
-std::vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
-    std::string pdb_path = find_pdb_path(pe_);
+vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
+    string pdb_path = find_pdb_path(pe_);
 
     HANDLE hFile = CreateFileA(pdb_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                                nullptr, OPEN_EXISTING, 0, nullptr);
     if (hFile == INVALID_HANDLE_VALUE)
-        throw std::runtime_error("Failed to open PDB: " + pdb_path);
+        throw runtime_error("Failed to open PDB: " + pdb_path);
 
     DWORD file_size = GetFileSize(hFile, nullptr);
     if (file_size == INVALID_FILE_SIZE || file_size == 0) {
         CloseHandle(hFile);
-        throw std::runtime_error("Invalid PDB file size: " + pdb_path);
+        throw runtime_error("Invalid PDB file size: " + pdb_path);
     }
 
     HANDLE hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!hMap) {
         CloseHandle(hFile);
-        throw std::runtime_error("Failed to create file mapping for PDB");
+        throw runtime_error("Failed to create file mapping for PDB");
     }
 
     const void* mapped_data = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
     if (!mapped_data) {
         CloseHandle(hMap);
         CloseHandle(hFile);
-        throw std::runtime_error("Failed to map PDB file");
+        throw runtime_error("Failed to map PDB file");
     }
 
-    std::vector<FuncInfo> functions;
+    vector<FuncInfo> functions;
 
     try {
         const PDB::RawFile rawPdbFile(mapped_data);
@@ -88,7 +89,7 @@ std::vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
         const PDB::CoalescedMSFStream symbolRecordStream =
             dbiStream.CreateSymbolRecordStream(rawPdbFile);
 
-        std::unordered_set<uint32_t> seen_offsets;
+        unordered_set<uint32_t> seen_offsets;
 
         {
             const PDB::ArrayView<PDB::ModuleInfoStream::Module> modules =
@@ -173,7 +174,7 @@ std::vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
             }
         }
 
-        std::sort(functions.begin(), functions.end(),
+        sort(functions.begin(), functions.end(),
                   [](const FuncInfo& a, const FuncInfo& b) {
                       return a.offset < b.offset;
                   });

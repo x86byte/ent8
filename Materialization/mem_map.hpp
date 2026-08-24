@@ -1,5 +1,6 @@
 #pragma once
 #include "ssa_form.hpp"
+using namespace std;
 namespace ent8 {
 enum class MemAccess : uint8_t { Read, Write, ReadWrite };
 struct MemRef {
@@ -18,20 +19,20 @@ struct MemRef {
 };
 struct FuncMemProfile {
     RVA                  func_rva = 0;
-    std::vector<MemRef>  refs;
-    std::vector<VA>      rip_targets;
+    vector<MemRef>  refs;
+    vector<VA>      rip_targets;
     struct Region { VA begin; VA end; };
-    std::vector<Region>  global_regions;
+    vector<Region>  global_regions;
 };
 class GlobalMemMap {
 public:
     static GlobalMemMap build(
-        const std::vector<std::unique_ptr<Function>>& funcs,
-        const std::vector<std::unique_ptr<SsaFunction>>& ssas,
+        const vector<unique_ptr<Function>>& funcs,
+        const vector<unique_ptr<SsaFunction>>& ssas,
         VA image_base, uint32_t image_size);
     bool touches(VA va, size_t size) const;
-    const std::vector<VA>& all_rip_targets() const { return all_rip_targets_; }
-    const std::unordered_map<RVA, FuncMemProfile>& profiles() const { return profiles_; }
+    const vector<VA>& all_rip_targets() const { return all_rip_targets_; }
+    const unordered_map<RVA, FuncMemProfile>& profiles() const { return profiles_; }
     const FuncMemProfile* profile(RVA rva) const;
     VA suggest_capsule_placement(VA image_base, uint32_t image_size,
                                   size_t size) const;
@@ -43,7 +44,7 @@ private:
         VA image_base, uint32_t image_size,
         FuncMemProfile& out);
     static SsaVal ssa_val_before(const SsaBlock& sb, size_t insn_idx, Reg r);
-    std::unordered_map<RVA, FuncMemProfile> profiles_;
-    std::vector<VA>                          all_rip_targets_;
+    unordered_map<RVA, FuncMemProfile> profiles_;
+    vector<VA>                          all_rip_targets_;
 };
 }

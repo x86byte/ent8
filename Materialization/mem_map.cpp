@@ -1,13 +1,17 @@
 #include "mem_map.hpp"
+#include "../Utils/ent8_Macros.hpp"
 #include <algorithm>
 #include <cstdio>
+using namespace std;
 namespace ent8 {
 SsaVal GlobalMemMap::ssa_val_before(const SsaBlock& sb, size_t insn_idx, Reg r) {
     for (int i = (int)insn_idx - 1; i >= 0; --i)
         for (auto& def : sb.insns[i].ssa_defs)
-            if (def.reg == r) return def;
+            if (def.reg == r)
+                return def;
     for (auto& phi : sb.phis)
-        if (phi.dest.reg == r) return phi.dest;
+        if (phi.dest.reg == r)
+            return phi.dest;
     return { r, 0 };
 }
 void GlobalMemMap::analyze_func(
@@ -31,11 +35,12 @@ void GlobalMemMap::analyze_func(
             if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(
                     &tl_dec, ins.bytes, ins.length, &tl_ins, tl_ops)))
                 continue;
-            uint8_t nops = std::min<uint8_t>(tl_ins.operand_count_visible,
+            uint8_t nops = min<uint8_t>(tl_ins.operand_count_visible,
                                               ZYDIS_MAX_OPERAND_COUNT_VISIBLE);
             for (uint8_t oi = 0; oi < nops; ++oi) {
                 auto& op = tl_ops[oi];
-                if (op.type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
+                if (op.type != ZYDIS_OPERAND_TYPE_MEMORY)
+                    continue;
                 MemRef ref;
                 ref.insn_va    = ins.va;
                 ref.func_rva   = fn.rva_start;
@@ -91,12 +96,12 @@ void GlobalMemMap::analyze_func(
                     if (ref.index != Reg::INVALID)
                         ref.index_ssaval = ssa_val_before(*sb, ii, ref.index);
                 }
-                out.refs.push_back(std::move(ref));
+                out.refs.push_back(move(ref));
             }
         }
     }
-    std::sort(out.rip_targets.begin(), out.rip_targets.end());
-    out.rip_targets.erase(std::unique(out.rip_targets.begin(),
+    sort(out.rip_targets.begin(), out.rip_targets.end());
+    out.rip_targets.erase(unique(out.rip_targets.begin(),
                                       out.rip_targets.end()),
                            out.rip_targets.end());
     out.global_regions.clear();
@@ -110,31 +115,33 @@ void GlobalMemMap::analyze_func(
     }
 }
 GlobalMemMap GlobalMemMap::build(
-        const std::vector<std::unique_ptr<Function>>& funcs,
-        const std::vector<std::unique_ptr<SsaFunction>>& ssas,
+        const vector<unique_ptr<Function>>& funcs,
+        const vector<unique_ptr<SsaFunction>>& ssas,
         VA image_base, uint32_t image_size) {
     GlobalMemMap mm;
-    size_t n = std::min(funcs.size(), ssas.size());
+    size_t n = min(funcs.size(), ssas.size());
     for (size_t i = 0; i < n; ++i) {
-        if (!funcs[i] || funcs[i]->too_large) continue;
-        if (!ssas[i]) continue;
+        if (!funcs[i] || funcs[i]->too_large)
+            continue;
+        if (!ssas[i])
+            continue;
         FuncMemProfile prof;
         prof.func_rva = funcs[i]->rva_start;
         analyze_func(*funcs[i], *ssas[i], image_base, image_size, prof);
-        mm.profiles_.emplace(funcs[i]->rva_start, std::move(prof));
+        mm.profiles_.emplace(funcs[i]->rva_start, move(prof));
     }
     for (auto& [rva, prof] : mm.profiles_)
         for (VA t : prof.rip_targets)
             mm.all_rip_targets_.push_back(t);
-    std::sort(mm.all_rip_targets_.begin(), mm.all_rip_targets_.end());
+    sort(mm.all_rip_targets_.begin(), mm.all_rip_targets_.end());
     mm.all_rip_targets_.erase(
-        std::unique(mm.all_rip_targets_.begin(), mm.all_rip_targets_.end()),
+        unique(mm.all_rip_targets_.begin(), mm.all_rip_targets_.end()),
         mm.all_rip_targets_.end());
     return mm;
 }
 bool GlobalMemMap::touches(VA va, size_t size) const {
     VA end = va + size;
-    auto it = std::lower_bound(all_rip_targets_.begin(),
+    auto it = lower_bound(all_rip_targets_.begin(),
                                 all_rip_targets_.end(), va);
     return it != all_rip_targets_.end() && *it < end;
 }
@@ -158,17 +165,17 @@ VA GlobalMemMap::suggest_capsule_placement(VA image_base, uint32_t image_size,
     return 0;
 }
 void GlobalMemMap::dump_top(size_t n) const {
-    std::printf("=== GLOBAL MEMORY MAP ===\n");
-    std::printf("  %zu unique RIP-relative targets across %zu functions\n",
+    println("=== GLOBAL MEMORY MAP ===");
+    println("  %zu unique RIP-relative targets across %zu functions",
                 all_rip_targets_.size(), profiles_.size());
-    std::vector<std::pair<size_t,RVA>> ranked;
+    vector<pair<size_t,RVA>> ranked;
     for (auto& [rva, p] : profiles_)
         ranked.push_back({p.rip_targets.size(), rva});
-    std::sort(ranked.rbegin(), ranked.rend());
-    std::printf("  Top %zu functions by global access count:\n", std::min(n, ranked.size()));
-    for (size_t i = 0; i < std::min(n, ranked.size()); ++i) {
+    sort(ranked.rbegin(), ranked.rend());
+    println("  Top %zu functions by global access count:", min(n, ranked.size()));
+    for (size_t i = 0; i < min(n, ranked.size()); ++i) {
         auto& [cnt, rva] = ranked[i];
-        std::printf("    RVA=%08X  rip_accesses=%zu\n", rva, cnt);
+        println("    RVA=%08X  rip_accesses=%zu", rva, cnt);
     }
 }
 }

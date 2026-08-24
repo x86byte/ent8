@@ -1,6 +1,7 @@
 #pragma once
 #include "ssa_form.hpp"
 #include "callgraph.hpp"
+using namespace std;
 namespace ent8 {
 static constexpr Reg kArgRegs[4] = { Reg::RCX, Reg::RDX, Reg::R8, Reg::R9 };
 static constexpr Reg kReturnReg  = Reg::RAX;
@@ -16,12 +17,12 @@ struct CallSiteAnalysis {
 };
 class CallSiteAnalyzer {
 public:
-    static std::vector<CallSiteAnalysis>
+    static vector<CallSiteAnalysis>
         analyze(const Function& fn, const SsaFunction& ssa,
                 const CallGraph& cg);
-    static std::unordered_map<VA, CallSiteAnalysis>
-        analyze_all(const std::vector<std::unique_ptr<Function>>& funcs,
-                    const std::vector<std::unique_ptr<SsaFunction>>& ssas,
+    static unordered_map<VA, CallSiteAnalysis>
+        analyze_all(const vector<unique_ptr<Function>>& funcs,
+                    const vector<unique_ptr<SsaFunction>>& ssas,
                     const CallGraph& cg);
 private:
     static SsaVal cur_ver_at(const SsaBlock& sb, size_t insn_idx, Reg r);

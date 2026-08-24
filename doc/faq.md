@@ -81,8 +81,8 @@ Every run uses `srand(time(nullptr))` — no seed argument. The same binary prod
 
 Yes. ent8 works on any 64-bit Windows PE binary. The only requirement is a matching PDB file:
 
-- **C/C++ (MSVC)**: Fully supported — primary target
-- **Rust**: Fully supported — compile with `--target x86_64-pc-windows-msvc` and `-g`
+- **C/C++ (MSVC)**: Fully supported — primary target, tested and verified
+- **Rust**: Partially supported — known stability issues with some Rust code patterns, needs further investigation
 - **Go**: Partially supported — Go doesn't produce PDB natively, needs external conversion from DWARF
 - **D (LDC)**, **Nim**, **Zig**: Supported with MSVC backend
 

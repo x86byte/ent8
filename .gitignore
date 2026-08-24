@@ -1,5 +1,6 @@
 # Build
 build/
+bin/
 
 # Generated obfuscated files
 *.obf.exe
@@ -37,7 +38,17 @@ CMakeFiles/
 cmake_install.cmake
 _deps/
 
-# Test artifacts
+# Object files and libs
 *.obj
 *.ilk
-*.pdb
+*.lib
+*.exp
+
+# Test binaries and data
+tests/*.exe
+tests/*.dll
+tests/*.pd_
+tests/*_out.txt
+tests/*_err.txt
+tests/run_*.txt
+tests/benchmark/

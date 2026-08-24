@@ -63,25 +63,16 @@ int main(int argc, char* argv[]) {
     println("  Copyright (c) 2026 x86byte");
     println("  License: MIT Open Source");
     println("=================================================================\n");
-    unsigned seed_override = 0;
-    for (int i = 1; i < argc - 1; i++) {
-        seed_override = (unsigned)strtoul(argv[i], nullptr, 10);
-    }
     if (argc < 2) {
-        println("Usage: ent8.exe [<seed>] <target.exe|target.dll|target.sys>");
+        println("Usage: ent8.exe <target.exe|target.dll|target.sys>");
         println("       A matching .pdb must exist alongside the target.\n");
         return 0;
     }
     string binary_path = argv[argc - 1];
     println(MSG_INFO "Target : %s", binary_path.c_str());
-    if (seed_override)
-        println(MSG_INFO "Seed   : %u (override)", seed_override);
     const auto t0 = chrono::high_resolution_clock::now();
     try {
-        if (seed_override)
-            srand(seed_override);
-        else
-            srand((unsigned)time(nullptr));
+        srand((unsigned)time(nullptr));
         log_open(binary_path.c_str());
         PeFile pe(binary_path);
         println(MSG_INFO "Type   : %s  (EP RVA = 0x%08X)",

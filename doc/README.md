@@ -53,6 +53,7 @@ A matching `.pdb` file must exist alongside the target binary. ent8 requires PDB
 
 - [Obfuscation Features](features.md) — complete list of all transforms
 - [Architecture](architecture.md) — pipeline overview and internal design
+- [Multi-Language Support](languages.md) — supported languages and PDB generation
 - [FAQ](faq.md) — common questions
 
 ## License

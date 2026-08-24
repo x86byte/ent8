@@ -46,7 +46,11 @@ FetchContent_MakeAvailable(asmjit)
 
 # 4. RawPDB (replaces DIA SDK / dbghelp for PDB parsing)
 set(RAWPDB_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-add_subdirectory(third_party/raw_pdb/src)
+FetchContent_Declare(raw_pdb
+    GIT_REPOSITORY https://github.com/MolecularMatters/raw_pdb.git
+    GIT_TAG        43cc59b
+)
+FetchContent_MakeAvailable(raw_pdb)
 
 # ---- Sources ----
 set(SOURCES

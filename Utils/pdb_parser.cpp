@@ -6,15 +6,15 @@
 #include <vector>
 #include <unordered_set>
 #include <cstring>
-#include "../third_party/raw_pdb/src/PDB.h"
-#include "../third_party/raw_pdb/src/PDB_RawFile.h"
-#include "../third_party/raw_pdb/src/PDB_DBIStream.h"
-#include "../third_party/raw_pdb/src/PDB_ImageSectionStream.h"
-#include "../third_party/raw_pdb/src/PDB_ModuleInfoStream.h"
-#include "../third_party/raw_pdb/src/PDB_ModuleSymbolStream.h"
-#include "../third_party/raw_pdb/src/PDB_PublicSymbolStream.h"
-#include "../third_party/raw_pdb/src/PDB_CoalescedMSFStream.h"
-#include "../third_party/raw_pdb/src/PDB_DBITypes.h"
+#include <PDB.h>
+#include <PDB_RawFile.h>
+#include <PDB_DBIStream.h>
+#include <PDB_ImageSectionStream.h>
+#include <PDB_ModuleInfoStream.h>
+#include <PDB_ModuleSymbolStream.h>
+#include <PDB_PublicSymbolStream.h>
+#include <PDB_CoalescedMSFStream.h>
+#include <PDB_DBITypes.h>
 using namespace std;
 
 struct codeviewInfo_t {

@@ -106,6 +106,24 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
             }
         }
     }
+    for (auto& fn : functions) {
+        const string& n = fn.name;
+        if (n.find("core::fmt") != string::npos ||
+            n.find("core::ops::") != string::npos ||
+            n.find("core::option::") != string::npos ||
+            n.find("core::result::") != string::npos ||
+            n.find("alloc::vec::") != string::npos ||
+            n.find("alloc::string::") != string::npos ||
+            n.find("$LT") != string::npos ||
+            n.find("std::rt::") != string::npos ||
+            n.find("std::panicking::") != string::npos ||
+            n.find("flt2dec") != string::npos) {
+            is_rust = true;
+            break;
+        }
+    }
+    if (is_rust)
+        println("\n  [ent8] Rust binary detected — enabling safe transform mode for complex functions");
 }
 void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                                          PIMAGE_SECTION_HEADER sec_stub)
@@ -993,6 +1011,12 @@ int cnt_fns_done    = 0;
             }
         }
         phase = "prepass";
+        bool complex_fn = false;
+        if (is_rust && fa) {
+            auto it = func_analyses.find(func->func_id);
+            if (it != func_analyses.end() && (int)it->second.blocks.size() > 30)
+                complex_fn = true;
+        }
         if (fa)
         {
             const uint64_t buf_base = (uint64_t)pe->buffer()->data();
@@ -1011,7 +1035,7 @@ int cnt_fns_done    = 0;
                             ++cnt_opaque;
                         if (ii->is_merge_point && insert_opaque_predicate(func, ins, *ii))
                             ++cnt_opaque;
-                    } else if (OBF_GATE(2)) {
+                    } else if (complex_fn ? OBF_GATE(20) : OBF_GATE(2)) {
                         if (insert_opaque_predicate(func, ins, *ii))
                             ++cnt_opaque;
                     }
@@ -1024,6 +1048,7 @@ int cnt_fns_done    = 0;
             ++cnt_cff;
         }
         phase = "mutation_loop";
+        if (!complex_fn) {
         for (auto ins = func->instructions.begin();
              ins != func->instructions.end(); ++ins)
         {
@@ -1050,11 +1075,11 @@ int cnt_fns_done    = 0;
                         ++cnt_mem_fence;
             }
             if (fa && func->antidisassembly && ii) {
-                if (OBF_GATE(4) && inject_garbage_junk(func, ins, *ii))
+                if ((complex_fn ? OBF_GATE(200) : OBF_GATE(4)) && inject_garbage_junk(func, ins, *ii))
                     ++cnt_junk;
-                if (OBF_GATE(4) && inject_register_confusion(func, ins, *ii))
+                if ((complex_fn ? OBF_GATE(200) : OBF_GATE(4)) && inject_register_confusion(func, ins, *ii))
                     ++cnt_anti_disasm;
-                if (OBF_GATE(4) && inject_fake_control_flow(func, ins, *ii))
+                if ((complex_fn ? OBF_GATE(200) : OBF_GATE(4)) && inject_fake_control_flow(func, ins, *ii))
                     ++cnt_fake_ctrl;
             }
             if (func->mutateobf
@@ -1068,11 +1093,11 @@ int cnt_fns_done    = 0;
                 if (mangle_pop(func, ins))
                     ++cnt_pop_expand;
             if (fa && func->mutateobf && !fragile_point && ii
-                && OBF_GATE(100))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(100)))
                 if (inject_dead_code(func, ins, *ii))
                     ++cnt_dead;
             if (fa && func->mutateobf && ii
-                && OBF_GATE(50))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(50)))
                 if (obfuscate_loop_instr(func, ins, *ii))
                     ++cnt_loop_obf;
             if (func->mutateobf
@@ -1101,47 +1126,47 @@ int cnt_fns_done    = 0;
                 if (mangle_or(func, ins))
                     ++cnt_or;
             if (fa && func->antidisassembly && ii
-                && OBF_GATE(40))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(40)))
                 if (inject_code_integrity_check(func, ins, *ii))
                     ++cnt_integrity;
             if (fa && func->antidisassembly && ii
-                && OBF_GATE(60))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(60)))
                 if (insert_timing_check(func, ins, *ii))
                     ++cnt_timing;
             if (fa && func->antidisassembly && ii
-                && OBF_GATE(50))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(50)))
                 if (insert_stack_canary(func, ins, *ii))
                     ++cnt_canary;
             if (fa && func->antidisassembly && ii
-                && OBF_GATE(70))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(70)))
                 if (insert_control_flow_guard(func, ins, *ii))
                     ++cnt_cfi;
             if (fa && func->antidisassembly && ii
-                && OBF_GATE(80))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(80)))
                 if (insert_anti_patch_trap(func, ins, *ii))
                     ++cnt_anti_patch;
             if (fa && func->antidisassembly && ii
-                && OBF_GATE(90))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(90)))
                 if (insert_data_corruption_trap(func, ins, *ii))
                     ++cnt_data_corrupt;
 
             if (fa && func->mutateobf && ii
-                && OBF_GATE(50))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(50)))
                 if (inject_fake_dependency(func, ins, *ii))
                     ++cnt_fake_dep;
             if (fa && func->antidisassembly && ii
-                && OBF_GATE(50))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(50)))
                 if (inject_fake_control_dependence(func, ins, *ii))
                     ++cnt_fake_dep;
             if (func->antidisassembly && OBF_GATE(20))
                 if (widen_cf_noise(func, ins))
                     ++cnt_widen;
             if (fa && func->mutateobf && ii
-                && OBF_GATE(80))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(80)))
                 if (manipulate_register_pressure(func, ins, *ii))
                     ++cnt_reg_pressure;
             if (fa && func->mutateobf && ii
-                && OBF_GATE(30))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(30)))
                 if (insert_dead_code_anti_analysis(func, ins, *ii))
                     ++cnt_dead_aa;
             if (func->mutateobf
@@ -1185,17 +1210,18 @@ int cnt_fns_done    = 0;
                 if (transform_to_cmov(func, ins))
                     ++cnt_cmov;
             }
-            if (fa && func->mutateobf && ii && OBF_GATE(30))
+            if (fa && func->mutateobf && ii && (complex_fn ? OBF_GATE(200) : OBF_GATE(30)))
                 if (insert_division_opaque(func, ins, *ii))
                     ++cnt_division_opaque;
-            if (fa && func->mutateobf && ii && OBF_GATE(40))
+            if (fa && func->mutateobf && ii && (complex_fn ? OBF_GATE(200) : OBF_GATE(40)))
                 if (insert_advanced_opaque(func, ins, *ii))
                     ++cnt_advanced_opaque;
             if (fa && func->antidisassembly && ii && OBF_GATE(50))
                 if (insert_branch_predictor_poison(func, ins, *ii))
                     ++cnt_branch_poison;
         }
-        if (fa && func->mutateobf) {
+        }
+        if (fa && func->mutateobf && !complex_fn) {
             if (inject_fake_call_graph(func))
                 ++cnt_fake_call_graph;
             const uint64_t fb = (uint64_t)pe->buffer()->data();

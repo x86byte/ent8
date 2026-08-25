@@ -95,6 +95,7 @@ private:
     CodeHolder code;
     x86::Assembler assm;
     uint32_t total_size_used = 0;
+    bool is_rust = false;
     void inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub);
     void mark_dispatch_tables();
     bool index_reloc_refs();

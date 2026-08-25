@@ -41,33 +41,26 @@ ent8.exe target\release\my_program.exe
 
 Rust with the MSVC target produces PDB files natively via `rustc -g`. The GNU target (`x86_64-pc-windows-gnu`) uses DWARF debug info which is not supported by ent8.
 
-**Known issues — Rust crash after obfuscation:**
+**Be careful — Rust is not C/C++.**
 
-Rust binaries crash after obfuscation while identical logic compiled with C/C++ works perfectly. The crash is NOT caused by unwinding or panic behavior — it persists even with `-C panic=abort`. Testing with `-C panic=abort` proves this is unrelated to SEH or exception handling.
+Rust binaries can crash after obfuscation. This does not happen with C/C++ binaries — the exact same algorithm written in C with MSVC obfuscates and runs correctly every time. The reason is simple: Rust is not C/C++.
 
-**Root cause:** Rust statically links its entire standard library into the binary. A simple `writeln!` of a float value pulls in `core::fmt::float::*` and `core::num::flt2dec::strategy::dragon::*` — functions with 20-240+ basic blocks, deep loop nests, and intricate control flow. ent8 applies ALL transforms (CFF, opaque predicates, MBA mutations, dead code injection, block shuffling) to ALL ~400+ functions in the binary, including these critical library internals.
+When you write C/C++, the compiler calls `printf` or `std::cout` for output. Those live inside `msvcrt.dll` and `vcruntime140.dll` — system DLLs that are **imported**, not embedded. ent8 never touches them. The formatting code stays intact, the binary works.
 
-This is the fundamental difference between Rust and C++ for bin2bin obfuscation:
+Rust does not work this way. Rust statically links its entire standard library into your binary. Every `println!`, every `format!`, every `Display` impl for every type — it is all baked into your `.exe`. A simple `println!("{}", my_float)` pulls in hundreds of formatting functions from `core::fmt` and `core::flt2dec` — complex library code with hundreds of basic blocks, deep loops, and intricate control flow. ent8 sees 400+ functions in a basic Rust binary (vs 5-50 in a typical C++ binary) and obfuscates all of them. It does not know which functions are yours and which are library internals. It treats them all the same.
 
-| Aspect | C/C++ (MSVC) | Rust |
-|--------|-------------|------|
-| CRT/stdlib | Dynamic link (`msvcrt.dll`, `vcruntime140.dll`) | **Static link** into the binary |
-| Functions in binary | User code only (~5-50 typical) | User code + full stdlib (~400+ typical) |
-| Float formatting | `printf` / `iostream` in external DLL — **never obfuscated** | `core::fmt` in binary — **obfuscated** |
-| Obfuscation scope | Only user functions | ALL functions including stdlib internals |
+**What this means in practice:**
+- C/C++ binary: ~10-50 user functions + CRT in DLL = safe, only your code gets obfuscated
+- Rust binary: ~10-50 user functions + **400+ stdlib functions in the same binary** = library code gets obfuscated too, and some of it breaks
 
-**What breaks specifically:** Float formatting via the `Display` trait for `f32`/`f64` (e.g., `println!("{}", float_val)`). Integer formatting, string operations, and all other tested functionality works correctly after obfuscation. The crash occurs because ent8's opaque predicates (especially `insert_division_opaque` which uses `idiv` without saving RAX/RDX) and CFF dispatcher injection can corrupt register state in complex library functions where the liveness analysis (built for MSVC-generated code) may not fully account for LLVM's code generation patterns.
+**What works:** Integer formatting, string operations, loops, math, heap allocation, all basic logic — tested and verified.
 
-**Verified behavior:**
-- Integer formatting (`{}`, `{i32}`, `{u64}`) — works after obfuscation
-- Float formatting (`Display` for `f32`/`f64`) — crashes after obfuscation
-- Same float logic as C++ — C++ works, Rust crashes (because C++ float formatting lives in `msvcrt.dll`, not in the binary)
+**What breaks:** Float formatting via `Display` for `f32`/`f64`. The `core::fmt` internals are complex LLVM-generated code that ent8's transforms (especially opaque predicates and control flow flattening) can corrupt due to differences between MSVC and LLVM code generation patterns. This persists even with `-C panic=abort`, proving it is not about unwinding or exceptions.
 
-**Workaround:** If you need to protect Rust code:
-1. Avoid `Display` / `Debug` formatting for floats in obfuscated binaries — cast to integers and format as integers instead
-2. Compile the performance-critical / formatting-heavy parts in C/C++ and link
-3. Use `println!("{:.0}", float_val)` carefully — any float Display formatting may trigger the crash
-4. Testing thoroughly after obfuscation is mandatory
+**If you need to protect Rust code, be careful:**
+1. Test every binary after obfuscation — do not assume it works
+2. Avoid `Display`/`Debug` formatting for floats — cast to integers first
+3. Or compile the critical parts in C/C++ instead and link them into your Rust project
 
 ### C# / .NET
 

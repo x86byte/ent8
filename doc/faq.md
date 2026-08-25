@@ -82,7 +82,7 @@ Every run uses `srand(time(nullptr))` — no seed argument. The same binary prod
 Yes. ent8 works on any 64-bit Windows PE binary. The only requirement is a matching PDB file:
 
 - **C/C++ (MSVC)**: Fully supported — primary target, tested and verified
-- **Rust**: Partially supported — known stability issues with some Rust code patterns, needs further investigation
+- **Rust (MSVC target)**: Partially supported — float formatting (`Display`/`Debug` for `f32`/`f64`) crashes after obfuscation because Rust statically links its standard library (including `core::fmt` formatting internals) into the binary, and ent8 obfuscates ALL of them. C++ does not have this problem because float formatting lives in `msvcrt.dll` (imported, never obfuscated). Integer and string formatting work correctly. See [Multi-Language Support](languages.md) for details and workarounds
 - **Go**: Partially supported — Go doesn't produce PDB natively, needs external conversion from DWARF
 - **D (LDC)**, **Nim**, **Zig**: Supported with MSVC backend
 

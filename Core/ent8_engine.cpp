@@ -282,26 +282,14 @@ bool obfuscator::query_instr_by_id(int fid, int iid, instruction_t* out) {
     return false;
 }
 static uint16_t expand_cc_opcode(ZydisMnemonic mn) {
-    switch (mn) {
-        case ZYDIS_MNEMONIC_JNBE:  return 0x870F;
-        case ZYDIS_MNEMONIC_JB:    return 0x820F;
-        case ZYDIS_MNEMONIC_JBE:   return 0x860F;
-        case ZYDIS_MNEMONIC_JL:    return 0x8C0F;
-        case ZYDIS_MNEMONIC_JLE:   return 0x8E0F;
-        case ZYDIS_MNEMONIC_JNB:   return 0x830F;
-        case ZYDIS_MNEMONIC_JNL:   return 0x8D0F;
-        case ZYDIS_MNEMONIC_JNLE:  return 0x8F0F;
-        case ZYDIS_MNEMONIC_JNO:   return 0x810F;
-        case ZYDIS_MNEMONIC_JNP:   return 0x8B0F;
-        case ZYDIS_MNEMONIC_JNS:   return 0x890F;
-        case ZYDIS_MNEMONIC_JNZ:   return 0x850F;
-        case ZYDIS_MNEMONIC_JO:    return 0x800F;
-        case ZYDIS_MNEMONIC_JP:    return 0x8A0F;
-        case ZYDIS_MNEMONIC_JS:    return 0x880F;
-        case ZYDIS_MNEMONIC_JZ:    return 0x840F;
-        case ZYDIS_MNEMONIC_JMP:   return 0xE990;
-        default:                   return 0;
-    }
+    if (mn == ZYDIS_MNEMONIC_JMP) return 0xE990;
+    int idx = (int)mn - (int)ZYDIS_MNEMONIC_JB;
+    if (idx < 0 || idx > 21) return 0;
+    static const uint8_t cc[] = {
+        2,6, 0xFF,0xFF,0xFF,0xFF, 12,14, 0xFF, 3,7,13,15,1,11,9,5,0,10, 0xFF,8,4
+    };
+    if (cc[idx] == 0xFF) return 0;
+    return (uint16_t)((0x80 + cc[idx]) << 8 | 0x0F);
 }
 bool obfuscator::widen_short_branches(function_t* fn) {
     static constexpr int kMaxPasses = 8192;
@@ -1385,19 +1373,10 @@ obfuscator::disassemble_blob(void* fn, uint32_t len) {
     return out;
 }
 static bool is_branch_or_call(ZydisDecodedInstruction instr) {
-    switch (instr.mnemonic) {
-        case ZYDIS_MNEMONIC_JNBE: case ZYDIS_MNEMONIC_JB:    case ZYDIS_MNEMONIC_JBE:
-        case ZYDIS_MNEMONIC_JCXZ: case ZYDIS_MNEMONIC_JECXZ: case ZYDIS_MNEMONIC_JKNZD:
-        case ZYDIS_MNEMONIC_JKZD: case ZYDIS_MNEMONIC_JL:    case ZYDIS_MNEMONIC_JLE:
-        case ZYDIS_MNEMONIC_JNB:  case ZYDIS_MNEMONIC_JNL:   case ZYDIS_MNEMONIC_JNLE:
-        case ZYDIS_MNEMONIC_JNO:  case ZYDIS_MNEMONIC_JNP:   case ZYDIS_MNEMONIC_JNS:
-        case ZYDIS_MNEMONIC_JNZ:  case ZYDIS_MNEMONIC_JO:    case ZYDIS_MNEMONIC_JP:
-        case ZYDIS_MNEMONIC_JRCXZ:case ZYDIS_MNEMONIC_JS:    case ZYDIS_MNEMONIC_JZ:
-        case ZYDIS_MNEMONIC_JMP:  case ZYDIS_MNEMONIC_CALL:
-            return true;
-        default:
-            return false;
-    }
+    auto m = instr.mnemonic;
+    return (m >= ZYDIS_MNEMONIC_JB   && m <= ZYDIS_MNEMONIC_JLE) ||
+           (m >= ZYDIS_MNEMONIC_JNB  && m <= ZYDIS_MNEMONIC_JZ)  ||
+            m == ZYDIS_MNEMONIC_JMP  || m == ZYDIS_MNEMONIC_CALL;
 }
 void obfuscator::instruction_t::parse_reloc_field() {
     if (!(zyinstr.info.attributes & ZYDIS_ATTRIB_IS_RELATIVE)) {

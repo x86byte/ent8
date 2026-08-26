@@ -25,10 +25,9 @@ bool obfuscator::mangle_xor(
     const auto& op1 = ins->zyinstr.operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER ||
         op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || op0.size != 32) return true;
-    auto it0 = lookupmap.find(op0.reg.value);
-    if (it0 == lookupmap.end())
+    auto r0 = resolve_reg(op0.reg.value).r32();
+    if (!r0.isValid())
         return true;
-    auto r0 = it0->second.r32();
     if (r0 == x86::esp)
         return true;
     uint32_t imm = (uint32_t)op1.imm.value.u;
@@ -48,10 +47,9 @@ bool obfuscator::mangle_and(
     const auto& op1 = ins->zyinstr.operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER ||
         op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || op0.size != 32) return true;
-    auto it0 = lookupmap.find(op0.reg.value);
-    if (it0 == lookupmap.end())
+    auto r0 = resolve_reg(op0.reg.value).r32();
+    if (!r0.isValid())
         return true;
-    auto r0 = it0->second.r32();
     if (r0 == x86::esp)
         return true;
     uint32_t imm   = (uint32_t)op1.imm.value.u;
@@ -74,10 +72,9 @@ bool obfuscator::mangle_or(
     const auto& op1 = ins->zyinstr.operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER ||
         op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || op0.size != 32) return true;
-    auto it0 = lookupmap.find(op0.reg.value);
-    if (it0 == lookupmap.end())
+    auto r0 = resolve_reg(op0.reg.value).r32();
+    if (!r0.isValid())
         return true;
-    auto r0 = it0->second.r32();
     if (r0 == x86::esp)
         return true;
     uint32_t imm = (uint32_t)op1.imm.value.u;

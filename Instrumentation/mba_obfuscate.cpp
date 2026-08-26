@@ -18,12 +18,10 @@ bool obfuscator::mba_mutate_add(
         return false;
     if (op0.size < 32)
         return false;
-    auto it0 = lookupmap.find(op0.reg.value);
-    auto it1 = lookupmap.find(op1.reg.value);
-    if (it0 == lookupmap.end() || it1 == lookupmap.end())
-        return false;
-    auto rd = it0->second;
-    auto rs = it1->second;
+    auto rd = resolve_reg(op0.reg.value).r32();
+    auto rs = resolve_reg(op1.reg.value).r32();
+    if (!rd.isValid() || !rs.isValid())
+        return true;
     if (rd == x86::rsp || rs == x86::rsp)
         return false;
     if (rd.size() != rs.size())
@@ -71,12 +69,10 @@ bool obfuscator::mba_mutate_sub(
         return false;
     if (op0.size < 32)
         return false;
-    auto it0 = lookupmap.find(op0.reg.value);
-    auto it1 = lookupmap.find(op1.reg.value);
-    if (it0 == lookupmap.end() || it1 == lookupmap.end())
-        return false;
-    auto rd = it0->second;
-    auto rs = it1->second;
+    auto rd = resolve_reg(op0.reg.value).r32();
+    auto rs = resolve_reg(op1.reg.value).r32();
+    if (!rd.isValid() || !rs.isValid())
+        return true;
     if (rd == x86::rsp || rs == x86::rsp)
         return false;
     if (rd.size() != rs.size())
@@ -126,12 +122,10 @@ bool obfuscator::mba_mutate_xor(
         return false;
     if (op0.size < 32)
         return false;
-    auto it0 = lookupmap.find(op0.reg.value);
-    auto it1 = lookupmap.find(op1.reg.value);
-    if (it0 == lookupmap.end() || it1 == lookupmap.end())
-        return false;
-    auto rd = it0->second;
-    auto rs = it1->second;
+    auto rd = resolve_reg(op0.reg.value).r32();
+    auto rs = resolve_reg(op1.reg.value).r32();
+    if (!rd.isValid() || !rs.isValid())
+        return true;
     if (rd == x86::rsp || rs == x86::rsp)
         return false;
     if (rd.size() != rs.size())
@@ -179,12 +173,10 @@ bool obfuscator::mba_mutate_and(
         return false;
     if (op0.size < 32)
         return false;
-    auto it0 = lookupmap.find(op0.reg.value);
-    auto it1 = lookupmap.find(op1.reg.value);
-    if (it0 == lookupmap.end() || it1 == lookupmap.end())
-        return false;
-    auto rd = it0->second;
-    auto rs = it1->second;
+    auto rd = resolve_reg(op0.reg.value).r32();
+    auto rs = resolve_reg(op1.reg.value).r32();
+    if (!rd.isValid() || !rs.isValid())
+        return true;
     if (rd == x86::rsp || rs == x86::rsp)
         return false;
     if (rd.size() != rs.size())
@@ -232,12 +224,10 @@ bool obfuscator::mba_mutate_or(
         return false;
     if (op0.size < 32)
         return false;
-    auto it0 = lookupmap.find(op0.reg.value);
-    auto it1 = lookupmap.find(op1.reg.value);
-    if (it0 == lookupmap.end() || it1 == lookupmap.end())
-        return false;
-    auto rd = it0->second;
-    auto rs = it1->second;
+    auto rd = resolve_reg(op0.reg.value).r32();
+    auto rs = resolve_reg(op1.reg.value).r32();
+    if (!rd.isValid() || !rs.isValid())
+        return true;
     if (rd == x86::rsp || rs == x86::rsp)
         return false;
     if (rd.size() != rs.size())

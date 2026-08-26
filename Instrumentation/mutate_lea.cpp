@@ -3,8 +3,8 @@
 using namespace asmjit;
 using namespace std;
 bool obfuscator::mangle_lea(vector<obfuscator::function_t>::iterator& function, vector<obfuscator::instruction_t>::iterator& instruction) {
-	auto x86_register_map = lookupmap.find(instruction->zyinstr.operands[0].reg.value);
-	if (x86_register_map != lookupmap.end()) {
+	auto x86_reg = resolve_reg(instruction->zyinstr.operands[0].reg.value);
+	if (x86_reg.isValid()) {
 		switch (instruction->relative.size) {
 		case 32:
 			random_device rd;
@@ -12,7 +12,7 @@ bool obfuscator::mangle_lea(vector<obfuscator::function_t>::iterator& function, 
 			uniform_int_distribution<uint32_t>distribution(INT32_MAX / 2, INT32_MAX);
 			auto rand_add_val = distribution(generator);
 			instruction->location_of_data += rand_add_val;
-			assm.lea(x86_register_map->second, x86::ptr(x86_register_map->second, -static_cast<int32_t>(rand_add_val)));
+			assm.lea(x86_reg, x86::ptr(x86_reg, -static_cast<int32_t>(rand_add_val)));
 			void* fn;
 			auto err = rt.add(&fn, &code);
 			auto jitinstructions = this->disassemble_blob((uint8_t*)fn, code.codeSize());

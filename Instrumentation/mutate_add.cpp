@@ -4,8 +4,8 @@ bool obfuscator::mangle_add(vector<obfuscator::function_t>::iterator& function, 
 	if (instruction->zyinstr.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && instruction->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
 		if (instruction->zyinstr.operands[0].size < 32)
 			return true;
-		auto first = lookupmap.find(instruction->zyinstr.operands[0].reg.value)->second;
-		auto second = lookupmap.find(instruction->zyinstr.operands[1].reg.value)->second;
+		auto first = resolve_reg(instruction->zyinstr.operands[0].reg.value);
+		auto second = resolve_reg(instruction->zyinstr.operands[1].reg.value);
 		if (first == second)
 			return true;
 		if (first == x86::rsp || second == x86::rsp)

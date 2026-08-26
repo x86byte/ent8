@@ -14,14 +14,11 @@ bool obfuscator::inject_dead_code(
     ZydisRegister rl  = info.live_in.first64(true);
     if (rl == ZYDIS_REGISTER_NONE)
         return false;
-    auto rd1_it = lookupmap.find(rd1);
-    auto rd2_it = lookupmap.find(rd2);
-    auto rl_it  = lookupmap.find(rl);
-    if (rd1_it == lookupmap.end() || rd2_it == lookupmap.end() || rl_it == lookupmap.end())
+    auto asmrd1 = resolve_reg(rd1);
+    auto asmrd2 = resolve_reg(rd2);
+    auto asmrl  = resolve_reg(rl);
+    if (!asmrd1.isValid() || !asmrd2.isValid() || !asmrl.isValid())
         return false;
-    auto asmrd1 = rd1_it->second;
-    auto asmrd2 = rd2_it->second;
-    auto asmrl  = rl_it->second;
     if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asmrl.isGpq())
         return false;
     int32_t k1  = (int32_t)(rand() % 0x3FFFFF + 1);

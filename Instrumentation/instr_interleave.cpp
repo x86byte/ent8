@@ -16,10 +16,9 @@ bool obfuscator::interleave_instructions(
     if (op1.type != ZYDIS_OPERAND_TYPE_REGISTER && 
         op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
     ZydisRegister dst = op0.reg.value;
-    auto dst_it = lookupmap.find(dst);
-    if (dst_it == lookupmap.end())
+    auto asmdst = resolve_reg(dst);
+    if (!asmdst.isValid())
         return false;
-    auto asmdst = dst_it->second;
     if (!asmdst.isGpq())
         return false;
     int32_t magic = (int32_t)(rand() % 0x10000);

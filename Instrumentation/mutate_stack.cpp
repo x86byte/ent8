@@ -18,10 +18,9 @@ bool obfuscator::mangle_push(
                             ZYDIS_MACHINE_MODE_LONG_64, op0.reg.value);
     if (r64 == ZYDIS_REGISTER_RSP)
         return true;
-    auto it0 = lookupmap.find(r64);
-    if (it0 == lookupmap.end())
+    auto r = resolve_reg(r64);
+    if (!r.isValid())
         return true;
-    auto r = it0->second;
     if (!r.isGpq())
         return true;
     assm.sub(x86::rsp, 8);
@@ -46,10 +45,9 @@ bool obfuscator::mangle_pop(
                             ZYDIS_MACHINE_MODE_LONG_64, op0.reg.value);
     if (r64 == ZYDIS_REGISTER_RSP)
         return true;
-    auto it0 = lookupmap.find(r64);
-    if (it0 == lookupmap.end())
+    auto r = resolve_reg(r64);
+    if (!r.isValid())
         return true;
-    auto r = it0->second;
     if (!r.isGpq())
         return true;
     assm.mov(r, x86::ptr(x86::rsp));

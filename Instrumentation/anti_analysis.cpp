@@ -57,10 +57,9 @@ bool obfuscator::polymorphic_instruction(
     int count = 1 + rand() % 2;
     for (int n = 0; n < count; n++) {
         ZydisRegister rd = regs[rand() % 7];
-        auto rd_it = lookupmap.find(rd);
-        if (rd_it == lookupmap.end())
+        auto asmrd = resolve_reg(rd);
+        if (!asmrd.isValid())
             continue;
-        auto asmrd = rd_it->second;
         if (!asmrd.isGpq())
             continue;
         uint64_t magic = ((uint64_t)rand() << 32) | rand();
@@ -112,10 +111,9 @@ bool obfuscator::inject_garbage_junk(
     int count = 1 + rand() % 2;
     for (int n = 0; n < count; n++) {
         ZydisRegister rd = safe_regs[rand() % 4];
-        auto rd_it = lookupmap.find(rd);
-        if (rd_it == lookupmap.end())
+        auto asmrd = resolve_reg(rd);
+        if (!asmrd.isValid())
             continue;
-        auto asmrd = rd_it->second;
         if (!asmrd.isGpq())
             continue;
         uint64_t val1 = ((uint64_t)rand() << 32) | rand();
@@ -163,12 +161,11 @@ bool obfuscator::inject_fake_call_graph(
     if (dead_list.empty())
         return false;
     ZydisRegister rd = dead_list[rand() % (int)dead_list.size()];
-    auto rd_it = lookupmap.find(rd);
-    if (rd_it == lookupmap.end())
-        rd_it = lookupmap.find(ZYDIS_REGISTER_RAX);
-    if (rd_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    if (!asmrd.isValid())
+        asmrd = resolve_reg(ZYDIS_REGISTER_RAX);
+    if (!asmrd.isValid())
         return false;
-    auto asmrd = rd_it->second;
     if (!asmrd.isGpq())
         return false;
     auto label_skip = assm.newLabel();
@@ -231,12 +228,10 @@ bool obfuscator::inject_register_confusion(
     ZydisRegister rs = safe_regs[rand() % 5];
     if (rd == rs) rs = safe_regs[(rand() + 1)
         % 5];
-    auto rd_it = lookupmap.find(rd);
-    auto rs_it = lookupmap.find(rs);
-    if (rd_it == lookupmap.end() || rs_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    auto asms = resolve_reg(rs);
+    if (!asmrd.isValid() || !asms.isValid())
         return false;
-    auto asmrd = rd_it->second;
-    auto asms = rs_it->second;
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
     uint64_t imm = ((uint64_t)rand() << 32) | rand();
@@ -285,12 +280,10 @@ bool obfuscator::inject_fake_control_flow(
     ZydisRegister rs = safe_regs[rand() % 5];
     if (rd == rs) rs = safe_regs[(rand() + 1)
         % 5];
-    auto rd_it = lookupmap.find(rd);
-    auto rs_it = lookupmap.find(rs);
-    if (rd_it == lookupmap.end() || rs_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    auto asms = resolve_reg(rs);
+    if (!asmrd.isValid() || !asms.isValid())
         return false;
-    auto asmrd = rd_it->second;
-    auto asms = rs_it->second;
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
     uint64_t imm1 = ((uint64_t)rand() << 32) | rand();

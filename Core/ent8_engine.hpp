@@ -24,6 +24,30 @@ static inline void dbg_log(const char* fmt, ...) {
 using namespace std;
 using namespace asmjit;
 
+static inline x86::Gp resolve_reg(ZydisRegister zy) {
+    static constexpr x86::Gp base64[16] = {
+        x86::rax, x86::rcx, x86::rdx, x86::rbx,
+        x86::rsp, x86::rbp, x86::rsi, x86::rdi,
+        x86::r8,  x86::r9,  x86::r10, x86::r11,
+        x86::r12, x86::r13, x86::r14, x86::r15
+    };
+    auto enc = ZydisRegisterGetLargestEnclosing(
+                   ZYDIS_MACHINE_MODE_LONG_64, zy);
+    if (enc < ZYDIS_REGISTER_RAX || enc > ZYDIS_REGISTER_R15)
+        return x86::Gp();
+    int id = (int)enc - (int)ZYDIS_REGISTER_RAX;
+    auto base = base64[id];
+    if (zy >= ZYDIS_REGISTER_AH && zy <= ZYDIS_REGISTER_BH)
+        return base.r8Hi();
+    if (zy >= ZYDIS_REGISTER_AL && zy <= ZYDIS_REGISTER_R15B)
+        return base.r8Lo();
+    if (zy >= ZYDIS_REGISTER_AX && zy <= ZYDIS_REGISTER_R15W)
+        return base.r16();
+    if (zy >= ZYDIS_REGISTER_EAX && zy <= ZYDIS_REGISTER_R15D)
+        return base.r32();
+    return base;
+}
+
 class obfuscator {
 public:
     struct instruction_t {
@@ -86,7 +110,6 @@ public:
     bool query_instr_by_id(int fid, int iid, instruction_t* out);
     static int instruction_id;
     static int function_iterator;
-    static unordered_map<ZydisRegister, x86::Gp> lookupmap;
 private:
     PeFile* pe;
     vector<function_t> functions;

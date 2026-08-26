@@ -12,12 +12,12 @@ bool obfuscator::insert_polynomial_opaque(
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = dead_list[1];
     ZydisRegister rl = dead_list[2];
-    auto rd_it = lookupmap.find(rd);
-    auto rs_it = lookupmap.find(rs);
-    auto rl_it = lookupmap.find(rl);
-    if (rd_it == lookupmap.end() || rs_it == lookupmap.end() || rl_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    auto asms = resolve_reg(rs);
+    auto asmrl = resolve_reg(rl);
+    if (!asmrd.isValid() || !asms.isValid() || !asmrl.isValid())
         return false;
-    if (!rd_it->second.isGpq() || !rs_it->second.isGpq() || !rl_it->second.isGpq())
+    if (!asmrd.isGpq() || !asms.isGpq() || !asmrl.isGpq())
         return false;
     code.reset();
     code.init(rt.environment());
@@ -25,23 +25,23 @@ bool obfuscator::insert_polynomial_opaque(
     int64_t k1 = (int64_t)(rand() % 0xFFFF + 1);
     int64_t k2 = (int64_t)(rand() % 0xFFFF + 1);
     assm.pushfq();
-    assm.push(rd_it->second);
-    assm.push(rs_it->second);
-    assm.push(rl_it->second);
-    assm.mov(rd_it->second, k1);
-    assm.mov(rs_it->second, k2);
-    assm.imul(rd_it->second, rd_it->second);
-    assm.imul(rs_it->second, rs_it->second);
-    assm.sub(rd_it->second, rs_it->second);
-    assm.mov(rs_it->second, k1);
-    assm.mov(rl_it->second, k2);
-    assm.imul(rs_it->second, rs_it->second);
-    assm.imul(rl_it->second, rl_it->second);
-    assm.sub(rs_it->second, rl_it->second);
-    assm.cmp(rd_it->second, rs_it->second);
-    assm.pop(rl_it->second);
-    assm.pop(rs_it->second);
-    assm.pop(rd_it->second);
+    assm.push(asmrd);
+    assm.push(asms);
+    assm.push(asmrl);
+    assm.mov(asmrd, k1);
+    assm.mov(asms, k2);
+    assm.imul(asmrd, asmrd);
+    assm.imul(asms, asms);
+    assm.sub(asmrd, asms);
+    assm.mov(asms, k1);
+    assm.mov(asmrl, k2);
+    assm.imul(asms, asms);
+    assm.imul(asmrl, asmrl);
+    assm.sub(asms, asmrl);
+    assm.cmp(asmrd, asms);
+    assm.pop(asmrl);
+    assm.pop(asms);
+    assm.pop(asmrd);
     assm.popfq();
     uint32_t sz = (uint32_t)code.codeSize();
     void* fn = nullptr;
@@ -69,31 +69,31 @@ bool obfuscator::insert_xor_chain_opaque(
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = dead_list[1];
     ZydisRegister rt = dead_list[2];
-    auto rd_it = lookupmap.find(rd);
-    auto rs_it = lookupmap.find(rs);
-    auto rt_it = lookupmap.find(rt);
-    if (rd_it == lookupmap.end() || rs_it == lookupmap.end() || rt_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    auto asms = resolve_reg(rs);
+    auto asmrt = resolve_reg(rt);
+    if (!asmrd.isValid() || !asms.isValid() || !asmrt.isValid())
         return false;
-    if (!rd_it->second.isGpq() || !rs_it->second.isGpq() || !rt_it->second.isGpq())
+    if (!asmrd.isGpq() || !asms.isGpq() || !asmrt.isGpq())
         return false;
     uint64_t k1 = ((uint64_t)rand() << 32) | rand();
     uint64_t k2 = ((uint64_t)rand() << 32) | rand();
     uint64_t k3 = ((uint64_t)rand() << 32) | rand();
     assm.pushfq();
-    assm.push(rd_it->second);
-    assm.push(rs_it->second);
-    assm.push(rt_it->second);
-    assm.mov(rd_it->second, (int64_t)k1);
-    assm.mov(rs_it->second, (int64_t)k2);
-    assm.mov(rt_it->second, (int64_t)k3);
-    assm.xor_(rd_it->second, rs_it->second);
-    assm.xor_(rd_it->second, rt_it->second);
-    assm.xor_(rd_it->second, (int64_t)(k1 ^ k2 ^ k3));
-    assm.test(rd_it->second, rd_it->second);
-    assm.cmp(rd_it->second, 0);
-    assm.pop(rt_it->second);
-    assm.pop(rs_it->second);
-    assm.pop(rd_it->second);
+    assm.push(asmrd);
+    assm.push(asms);
+    assm.push(asmrt);
+    assm.mov(asmrd, (int64_t)k1);
+    assm.mov(asms, (int64_t)k2);
+    assm.mov(asmrt, (int64_t)k3);
+    assm.xor_(asmrd, asms);
+    assm.xor_(asmrd, asmrt);
+    assm.xor_(asmrd, (int64_t)(k1 ^ k2 ^ k3));
+    assm.test(asmrd, asmrd);
+    assm.cmp(asmrd, 0);
+    assm.pop(asmrt);
+    assm.pop(asms);
+    assm.pop(asmrd);
     assm.popfq();
     uint32_t sz = (int32_t)code.codeSize();
     void* fn = nullptr;
@@ -120,25 +120,25 @@ bool obfuscator::insert_division_opaque(
         return false;
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = dead_list[1];
-    auto rd_it = lookupmap.find(rd);
-    auto rs_it = lookupmap.find(rs);
-    if (rd_it == lookupmap.end() || rs_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    auto asms = resolve_reg(rs);
+    if (!asmrd.isValid() || !asms.isValid())
         return false;
-    if (!rd_it->second.isGpq() || !rs_it->second.isGpq())
+    if (!asmrd.isGpq() || !asms.isGpq())
         return false;
     int32_t k1 = (int32_t)(rand() % 0xFFFE + 2);
     assm.pushfq();
-    assm.push(rd_it->second);
-    assm.push(rs_it->second);
-    assm.mov(rd_it->second, (int64_t)k1);
-    assm.mov(rs_it->second, (int64_t)(k1 * k1));
-    assm.test(rs_it->second, rs_it->second);
+    assm.push(asmrd);
+    assm.push(asms);
+    assm.mov(asmrd, (int64_t)k1);
+    assm.mov(asms, (int64_t)(k1 * k1));
+    assm.test(asms, asms);
     assm.jz(assm.newLabel());
-    assm.idiv(rs_it->second, rd_it->second);
-    assm.add(rd_it->second, rd_it->second);
+    assm.idiv(asms, asmrd);
+    assm.add(asmrd, asmrd);
     assm.bind(assm.newLabel());
-    assm.pop(rs_it->second);
-    assm.pop(rd_it->second);
+    assm.pop(asms);
+    assm.pop(asmrd);
     assm.popfq();
     uint32_t sz = (uint32_t)code.codeSize();
     void* fn = nullptr;
@@ -165,27 +165,27 @@ bool obfuscator::insert_rotate_opaque(
         return false;
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = dead_list[1];
-    auto rd_it = lookupmap.find(rd);
-    auto rs_it = lookupmap.find(rs);
-    if (rd_it == lookupmap.end() || rs_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    auto asms = resolve_reg(rs);
+    if (!asmrd.isValid() || !asms.isValid())
         return false;
-    if (!rd_it->second.isGpq() || !rs_it->second.isGpq())
+    if (!asmrd.isGpq() || !asms.isGpq())
         return false;
     uint8_t rot1 = (uint8_t)(rand() % 32 + 1);
     uint8_t rot2 = (uint8_t)(rand() % 32 + 1);
     assm.pushfq();
-    assm.push(rd_it->second);
-    assm.push(rs_it->second);
-    assm.mov(rd_it->second, (int64_t)0x123456789ABCDEF0);
-    assm.mov(rs_it->second, (int64_t)0xFEDCBA9876543210);
-    assm.ror(rd_it->second, rot1);
-    assm.rol(rs_it->second, rot2);
-    assm.xor_(rd_it->second, rs_it->second);
-    assm.ror(rd_it->second, rot1);
-    assm.rol(rs_it->second, rot2);
-    assm.cmp(rd_it->second, rs_it->second);
-    assm.pop(rs_it->second);
-    assm.pop(rd_it->second);
+    assm.push(asmrd);
+    assm.push(asms);
+    assm.mov(asmrd, (int64_t)0x123456789ABCDEF0);
+    assm.mov(asms, (int64_t)0xFEDCBA9876543210);
+    assm.ror(asmrd, rot1);
+    assm.rol(asms, rot2);
+    assm.xor_(asmrd, asms);
+    assm.ror(asmrd, rot1);
+    assm.rol(asms, rot2);
+    assm.cmp(asmrd, asms);
+    assm.pop(asms);
+    assm.pop(asmrd);
     assm.popfq();
     uint32_t sz = (uint32_t)code.codeSize();
     void* fn = nullptr;
@@ -238,12 +238,10 @@ bool obfuscator::insert_opaque_predicate(
     }
     if (rd == rs)
         return false;
-    auto rd_it = lookupmap.find(rd);
-    auto rs_it = lookupmap.find(rs);
-    if (rd_it == lookupmap.end() || rs_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    auto asms = resolve_reg(rs);
+    if (!asmrd.isValid() || !asms.isValid())
         return false;
-    auto asmrd = rd_it->second;
-    auto asms = rs_it->second;
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
     int32_t magic1 = (int32_t)(rand() % 0x3FFFFF + 1);

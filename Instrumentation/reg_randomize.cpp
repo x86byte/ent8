@@ -37,11 +37,11 @@ bool obfuscator::randomize_register_usage(
         return false;
     map<ZydisRegister, x86::Gp> asm_map;
     for (auto& pair : reg_map) {
-        auto from_it = lookupmap.find(pair.first);
-        auto to_it = lookupmap.find(pair.second);
-        if (from_it != lookupmap.end() && to_it != lookupmap.end()) {
-            if (from_it->second.isGpq() && to_it->second.isGpq()) {
-                asm_map[pair.first] = to_it->second;
+        auto from_reg = resolve_reg(pair.first);
+        auto to_reg = resolve_reg(pair.second);
+        if (from_reg.isValid() && to_reg.isValid()) {
+            if (from_reg.isGpq() && to_reg.isGpq()) {
+                asm_map[pair.first] = to_reg;
             }
         }
     }

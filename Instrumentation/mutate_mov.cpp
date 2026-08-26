@@ -3,10 +3,10 @@
 using namespace std;
 bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function, vector<obfuscator::instruction_t>::iterator& instruction) {
 	if (instruction->zyinstr.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && instruction->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-		auto x86_register_map = lookupmap.find(instruction->zyinstr.operands[0].reg.value);
-		if (x86_register_map != lookupmap.end()) {
+		auto x86_reg = resolve_reg(instruction->zyinstr.operands[0].reg.value);
+		if (x86_reg.isValid()) {
 			int bit_of_value = instruction->zyinstr.info.raw.imm->size;
-			auto usingregister = x86_register_map->second;
+			auto usingregister = x86_reg;
 			if (bit_of_value == 8 && !usingregister.isGpb())
 				return false;
 			if (bit_of_value == 16 && !usingregister.isGpw())

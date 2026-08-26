@@ -63,12 +63,10 @@ bool obfuscator::inject_code_integrity_check(
     }
     if (rd == rs)
         return false;
-    auto rd_it = lookupmap.find(rd);
-    auto rs_it = lookupmap.find(rs);
-    if (rd_it == lookupmap.end() || rs_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    auto asms = resolve_reg(rs);
+    if (!asmrd.isValid() || !asms.isValid())
         return false;
-    auto asmrd = rd_it->second;
-    auto asms = rs_it->second;
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
     uint32_t magic = (uint32_t)(rand() ^ (rd * 0x9E3779B9));
@@ -108,10 +106,9 @@ bool obfuscator::insert_timing_check(
     if (dead_list.empty())
         return false;
     ZydisRegister rd = dead_list[0];
-    auto rd_it = lookupmap.find(rd);
-    if (rd_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    if (!asmrd.isValid())
         return false;
-    auto asmrd = rd_it->second;
     if (!asmrd.isGpq())
         return false;
     ZydisRegister rs = info.live_in.first64(true);
@@ -119,10 +116,9 @@ bool obfuscator::insert_timing_check(
         > 1 ? dead_list[1] : dead_list[0];
     if (rs == ZYDIS_REGISTER_NONE)
         return false;
-    auto rs_it = lookupmap.find(rs);
-    if (rs_it == lookupmap.end())
+    auto asms = resolve_reg(rs);
+    if (!asms.isValid())
         return false;
-    auto asms = rs_it->second;
     if (!asms.isGpq())
         return false;
     uint32_t magic = (uint32_t)(rand() ^ (rd * 0x9E3779B9));
@@ -162,10 +158,9 @@ bool obfuscator::insert_stack_canary(
     if (dead_list.empty())
         return false;
     ZydisRegister rd = dead_list[0];
-    auto rd_it = lookupmap.find(rd);
-    if (rd_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    if (!asmrd.isValid())
         return false;
-    auto asmrd = rd_it->second;
     if (!asmrd.isGpq())
         return false;
     int32_t canary = (int32_t)(rand() ^ 0xDEADBEEF);
@@ -210,14 +205,11 @@ bool obfuscator::insert_control_flow_guard(
         > 2 ? dead_list[2] : dead_list[0];
     if (rs == ZYDIS_REGISTER_NONE)
         return false;
-    auto rd1_it = lookupmap.find(rd1);
-    auto rd2_it = lookupmap.find(rd2);
-    auto rs_it = lookupmap.find(rs);
-    if (rd1_it == lookupmap.end() || rd2_it == lookupmap.end() || rs_it == lookupmap.end())
+    auto asmrd1 = resolve_reg(rd1);
+    auto asmrd2 = resolve_reg(rd2);
+    auto asms = resolve_reg(rs);
+    if (!asmrd1.isValid() || !asmrd2.isValid() || !asms.isValid())
         return false;
-    auto asmrd1 = rd1_it->second;
-    auto asmrd2 = rd2_it->second;
-    auto asms = rs_it->second;
     if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq())
         return false;
     int32_t k1 = (int32_t)(rand() % 0xFFFF + 1);
@@ -259,10 +251,9 @@ bool obfuscator::insert_anti_patch_trap(
     if (dead_list.empty())
         return false;
     ZydisRegister rd = dead_list[0];
-    auto rd_it = lookupmap.find(rd);
-    if (rd_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    if (!asmrd.isValid())
         return false;
-    auto asmrd = rd_it->second;
     if (!asmrd.isGpq())
         return false;
     uint32_t trap_val = (uint32_t)(rand() | 0x80000000);
@@ -304,10 +295,9 @@ bool obfuscator::insert_data_corruption_trap(
     if (dead_list.empty())
         return false;
     ZydisRegister rd = dead_list[0];
-    auto rd_it = lookupmap.find(rd);
-    if (rd_it == lookupmap.end())
+    auto asmrd = resolve_reg(rd);
+    if (!asmrd.isValid())
         return false;
-    auto asmrd = rd_it->second;
     if (!asmrd.isGpq())
         return false;
     uint64_t corrupt_val = ((uint64_t)rand() << 32) | rand();
@@ -352,14 +342,11 @@ bool obfuscator::insert_dead_code_anti_analysis(
         > 2 ? dead_list[2] : dead_list[0];
     if (rs == ZYDIS_REGISTER_NONE)
         return false;
-    auto rd1_it = lookupmap.find(rd1);
-    auto rd2_it = lookupmap.find(rd2);
-    auto rs_it = lookupmap.find(rs);
-    if (rd1_it == lookupmap.end() || rd2_it == lookupmap.end() || rs_it == lookupmap.end())
+    auto asmrd1 = resolve_reg(rd1);
+    auto asmrd2 = resolve_reg(rd2);
+    auto asms = resolve_reg(rs);
+    if (!asmrd1.isValid() || !asmrd2.isValid() || !asms.isValid())
         return false;
-    auto asmrd1 = rd1_it->second;
-    auto asmrd2 = rd2_it->second;
-    auto asms = rs_it->second;
     if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq())
         return false;
     int32_t k1 = (int32_t)(rand() % 0x3FFFFF + 1);
@@ -408,14 +395,11 @@ bool obfuscator::insert_branch_predictor_poison(
     ZydisRegister rd1 = dead_list[0];
     ZydisRegister rd2 = dead_list.size() > 1 ? dead_list[1] : dead_list[0];
     ZydisRegister rs = dead_list.size() > 2 ? dead_list[2] : dead_list[0];
-    auto rd1_it = lookupmap.find(rd1);
-    auto rd2_it = lookupmap.find(rd2);
-    auto rs_it = lookupmap.find(rs);
-    if (rd1_it == lookupmap.end() || rd2_it == lookupmap.end() || rs_it == lookupmap.end())
+    auto asmrd1 = resolve_reg(rd1);
+    auto asmrd2 = resolve_reg(rd2);
+    auto asms = resolve_reg(rs);
+    if (!asmrd1.isValid() || !asmrd2.isValid() || !asms.isValid())
         return false;
-    auto asmrd1 = rd1_it->second;
-    auto asmrd2 = rd2_it->second;
-    auto asms = rs_it->second;
     if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq())
         return false;
     int32_t k1 = (int32_t)(rand() % 0xFFFF + 1);

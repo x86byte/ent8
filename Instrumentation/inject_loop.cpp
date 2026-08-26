@@ -15,12 +15,10 @@ bool obfuscator::obfuscate_loop_instr(
     ZydisRegister rl  = info.live_in.first64(true);
     if (rl == ZYDIS_REGISTER_NONE)
         return false;
-    auto rd1_it = lookupmap.find(rd1);
-    auto rl_it  = lookupmap.find(rl);
-    if (rd1_it == lookupmap.end() || rl_it == lookupmap.end())
+    auto asmrd1 = resolve_reg(rd1);
+    auto asmrl  = resolve_reg(rl);
+    if (!asmrd1.isValid() || !asmrl.isValid())
         return false;
-    auto asmrd1 = rd1_it->second;
-    auto asmrl  = rl_it->second;
     if (!asmrd1.isGpq() || !asmrl.isGpq())
         return false;
     int depth = max(1, info.loop_depth);

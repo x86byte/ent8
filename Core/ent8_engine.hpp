@@ -1,4 +1,5 @@
 #pragma once
+#include "../Utils/ent8_Macros.hpp"
 #include "../PE/pe_parser.hpp"
 #include "../PE/win_defs.hpp"
 #include <Zydis/Zydis.h>

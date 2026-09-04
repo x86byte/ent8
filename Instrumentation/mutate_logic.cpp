@@ -32,9 +32,27 @@ bool obfuscator::mangle_xor(
         return true;
     uint32_t imm = (uint32_t)op1.imm.value.u;
     uint32_t K   = (uint32_t)rand();
-    assm.xor_(r0, (int32_t)K);
-    assm.xor_(r0, (int32_t)(K ^ imm));
-    JIT_FLUSH(func, ins);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.xor_(r0, (int32_t)K);
+    a.xor_(r0, (int32_t)(K ^ imm));
+    size_t _sz = ch.textSection()->buffer().size();
+    if (_sz == 0) return true;
+    auto _jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)_sz);
+    if (_jit.empty()) return true;
+    int _orig = ins->inst_id;
+    ins = func->instructions.erase(ins);
+    if (ins != func->instructions.begin()) --ins;
+    else {
+        _jit.front().inst_id = _orig;
+        for (int _k=(int)_jit.size()-1;_k>=0;--_k)
+            ins = func->instructions.insert(ins, _jit[_k]);
+        ins += (int)_jit.size()-1;
+        return true;
+    }
+    _jit.front().inst_id = _orig;
+    for (auto& _ji : _jit)
+        ins = func->instructions.insert(ins + 1, _ji);
     return true;
 }
 bool obfuscator::mangle_and(
@@ -57,9 +75,27 @@ bool obfuscator::mangle_and(
     uint32_t mask1 = imm | extra;
     if (mask1 == imm)
         return true;
-    assm.and_(r0, (int32_t)mask1);
-    assm.and_(r0, (int32_t)imm);
-    JIT_FLUSH(func, ins);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.and_(r0, (int32_t)mask1);
+    a.and_(r0, (int32_t)imm);
+    size_t _sz = ch.textSection()->buffer().size();
+    if (_sz == 0) return true;
+    auto _jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)_sz);
+    if (_jit.empty()) return true;
+    int _orig = ins->inst_id;
+    ins = func->instructions.erase(ins);
+    if (ins != func->instructions.begin()) --ins;
+    else {
+        _jit.front().inst_id = _orig;
+        for (int _k=(int)_jit.size()-1;_k>=0;--_k)
+            ins = func->instructions.insert(ins, _jit[_k]);
+        ins += (int)_jit.size()-1;
+        return true;
+    }
+    _jit.front().inst_id = _orig;
+    for (auto& _ji : _jit)
+        ins = func->instructions.insert(ins + 1, _ji);
     return true;
 }
 bool obfuscator::mangle_or(
@@ -89,8 +125,26 @@ bool obfuscator::mangle_or(
         if (A == 0 || B == 0)
             return true;
     }
-    assm.or_(r0, (int32_t)A);
-    assm.or_(r0, (int32_t)B);
-    JIT_FLUSH(func, ins);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.or_(r0, (int32_t)A);
+    a.or_(r0, (int32_t)B);
+    size_t _sz = ch.textSection()->buffer().size();
+    if (_sz == 0) return true;
+    auto _jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)_sz);
+    if (_jit.empty()) return true;
+    int _orig = ins->inst_id;
+    ins = func->instructions.erase(ins);
+    if (ins != func->instructions.begin()) --ins;
+    else {
+        _jit.front().inst_id = _orig;
+        for (int _k=(int)_jit.size()-1;_k>=0;--_k)
+            ins = func->instructions.insert(ins, _jit[_k]);
+        ins += (int)_jit.size()-1;
+        return true;
+    }
+    _jit.front().inst_id = _orig;
+    for (auto& _ji : _jit)
+        ins = func->instructions.insert(ins + 1, _ji);
     return true;
 }

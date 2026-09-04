@@ -63,32 +63,23 @@ bool obfuscator::polymorphic_instruction(
         if (!asmrd.isGpq())
             continue;
         uint64_t magic = ((uint64_t)rand() << 32) | rand();
-        assm.pushfq();
-        assm.push(asmrd);
-        assm.mov(asmrd, (int64_t)magic);
-        assm.xor_(asmrd, (int64_t)(magic ^ 0xA5A5A5A5A5A5A5A5ULL));
-        assm.not_(asmrd);
-        assm.add(asmrd, (int64_t)1);
-        assm.xor_(asmrd, asmrd);
-        assm.add(asmrd, (int64_t)2);
-        assm.sub(asmrd, (int64_t)1);
-        assm.pop(asmrd);
-        assm.popfq();
-        uint32_t sz = (uint32_t)code.codeSize();
-        if (sz == 0 || sz > 100) {
-            code.reset();
-            code.init(rt.environment());
-            code.attach(&assm);
+        asmjit::CodeHolder ch; ch.init(rt.environment());
+        x86::Assembler a(&ch);
+        a.pushfq();
+        a.push(asmrd);
+        a.mov(asmrd, (int64_t)magic);
+        a.xor_(asmrd, (int64_t)(magic ^ 0xA5A5A5A5A5A5A5A5ULL));
+        a.not_(asmrd);
+        a.add(asmrd, (int64_t)1);
+        a.xor_(asmrd, asmrd);
+        a.add(asmrd, (int64_t)2);
+        a.sub(asmrd, (int64_t)1);
+        a.pop(asmrd);
+        a.popfq();
+        size_t sz = ch.textSection()->buffer().size();
+        if (sz == 0 || sz > 100)
             continue;
-        }
-        void* fn = nullptr;
-        asmjit::Error err = rt.add(&fn, &code);
-        code.reset();
-        code.init(rt.environment());
-        code.attach(&assm);
-        if (err != asmjit::kErrorOk || !fn)
-            continue;
-        auto jit = disassemble_blob((void*)fn, sz);
+        auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
         if (jit.empty())
             continue;
         instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -117,29 +108,20 @@ bool obfuscator::inject_garbage_junk(
         if (!asmrd.isGpq())
             continue;
         uint64_t val1 = ((uint64_t)rand() << 32) | rand();
-        assm.pushfq();
-        assm.push(asmrd);
-        assm.mov(asmrd, (int64_t)val1);
-        assm.add(asmrd, (int64_t)1);
-        assm.not_(asmrd);
-        assm.sub(asmrd, (int64_t)1);
-        assm.pop(asmrd);
-        assm.popfq();
-        uint32_t sz = (uint32_t)code.codeSize();
-        if (sz == 0 || sz > 60) {
-            code.reset();
-            code.init(rt.environment());
-            code.attach(&assm);
+        asmjit::CodeHolder ch; ch.init(rt.environment());
+        x86::Assembler a(&ch);
+        a.pushfq();
+        a.push(asmrd);
+        a.mov(asmrd, (int64_t)val1);
+        a.add(asmrd, (int64_t)1);
+        a.not_(asmrd);
+        a.sub(asmrd, (int64_t)1);
+        a.pop(asmrd);
+        a.popfq();
+        size_t sz = ch.textSection()->buffer().size();
+        if (sz == 0 || sz > 60)
             continue;
-        }
-        void* fn = nullptr;
-        asmjit::Error err = rt.add(&fn, &code);
-        code.reset();
-        code.init(rt.environment());
-        code.attach(&assm);
-        if (err != asmjit::kErrorOk || !fn)
-            continue;
-        auto jit = disassemble_blob((void*)fn, sz);
+        auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
         if (jit.empty())
             continue;
         instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -168,30 +150,25 @@ bool obfuscator::inject_fake_call_graph(
         return false;
     if (!asmrd.isGpq())
         return false;
-    auto label_skip = assm.newLabel();
-    auto label_fake = assm.newLabel();
-    assm.pushfq();
-    assm.push(asmrd);
-    assm.jmp(label_skip);
-    assm.call(label_fake);
-    assm.bind(label_fake);
-    assm.pop(asmrd);
-    assm.push(asmrd);
-    assm.ret();
-    assm.bind(label_skip);
-    assm.pop(asmrd);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    if (sz == 0) {
-        code.reset(); code.init(rt.environment()); code.attach(&assm);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    auto label_skip = a.newLabel();
+    auto label_fake = a.newLabel();
+    a.pushfq();
+    a.push(asmrd);
+    a.jmp(label_skip);
+    a.call(label_fake);
+    a.bind(label_fake);
+    a.pop(asmrd);
+    a.push(asmrd);
+    a.ret();
+    a.bind(label_skip);
+    a.pop(asmrd);
+    a.popfq();
+    size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0)
         return false;
-    }
-    void* fn = nullptr;
-    asmjit::Error err = rt.add(&fn, &code);
-    code.reset(); code.init(rt.environment()); code.attach(&assm);
-    if (err != asmjit::kErrorOk || !fn)
-        return false;
-    auto jit = disassemble_blob((void*)fn, sz);
+    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
     static const uint32_t fake_targets[] = {
@@ -235,32 +212,23 @@ bool obfuscator::inject_register_confusion(
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
     uint64_t imm = ((uint64_t)rand() << 32) | rand();
-    assm.pushfq();
-    assm.push(asmrd);
-    assm.push(asms);
-    assm.mov(asmrd, (int64_t)imm);
-    assm.mov(asms, asmrd);
-    assm.xor_(asms, (int64_t)imm);
-    assm.not_(asmrd);
-    assm.mov(asms, asmrd);
-    assm.pop(asms);
-    assm.pop(asmrd);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    if (sz == 0 || sz > 60) {
-        code.reset();
-        code.init(rt.environment());
-        code.attach(&assm);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd);
+    a.push(asms);
+    a.mov(asmrd, (int64_t)imm);
+    a.mov(asms, asmrd);
+    a.xor_(asms, (int64_t)imm);
+    a.not_(asmrd);
+    a.mov(asms, asmrd);
+    a.pop(asms);
+    a.pop(asmrd);
+    a.popfq();
+    size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0 || sz > 60)
         return false;
-    }
-    void* fn = nullptr;
-    asmjit::Error err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&assm);
-    if (err != asmjit::kErrorOk || !fn)
-        return false;
-    auto jit = disassemble_blob((void*)fn, sz);
+    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -288,32 +256,23 @@ bool obfuscator::inject_fake_control_flow(
         return false;
     uint64_t imm1 = ((uint64_t)rand() << 32) | rand();
     uint64_t imm2 = ((uint64_t)rand() << 32) | rand();
-    assm.pushfq();
-    assm.push(asmrd);
-    assm.push(asms);
-    assm.mov(asmrd, (int64_t)imm1);
-    assm.mov(asms, (int64_t)imm2);
-    assm.cmp(asmrd, asms);
-    assm.cmovne(asmrd, asms);
-    assm.cmove(asms, asmrd);
-    assm.pop(asms);
-    assm.pop(asmrd);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    if (sz == 0 || sz > 60) {
-        code.reset();
-        code.init(rt.environment());
-        code.attach(&assm);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd);
+    a.push(asms);
+    a.mov(asmrd, (int64_t)imm1);
+    a.mov(asms, (int64_t)imm2);
+    a.cmp(asmrd, asms);
+    a.cmovne(asmrd, asms);
+    a.cmove(asms, asmrd);
+    a.pop(asms);
+    a.pop(asmrd);
+    a.popfq();
+    size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0 || sz > 60)
         return false;
-    }
-    void* fn = nullptr;
-    asmjit::Error err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&assm);
-    if (err != asmjit::kErrorOk || !fn)
-        return false;
-    auto jit = disassemble_blob((void*)fn, sz);
+    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());

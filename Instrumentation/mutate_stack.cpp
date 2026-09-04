@@ -23,9 +23,27 @@ bool obfuscator::mangle_push(
         return true;
     if (!r.isGpq())
         return true;
-    assm.sub(x86::rsp, 8);
-    assm.mov(x86::ptr(x86::rsp), r);
-    JIT_FLUSH(func, ins);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.sub(x86::rsp, 8);
+    a.mov(x86::ptr(x86::rsp), r);
+    size_t _sz = ch.textSection()->buffer().size();
+    if (_sz == 0) return true;
+    auto _jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)_sz);
+    if (_jit.empty()) return true;
+    int _orig = ins->inst_id;
+    ins = func->instructions.erase(ins);
+    if (ins != func->instructions.begin()) --ins;
+    else {
+        _jit.front().inst_id = _orig;
+        for (int _k=(int)_jit.size()-1;_k>=0;--_k)
+            ins = func->instructions.insert(ins, _jit[_k]);
+        ins += (int)_jit.size()-1;
+        return true;
+    }
+    _jit.front().inst_id = _orig;
+    for (auto& _ji : _jit)
+        ins = func->instructions.insert(ins + 1, _ji);
     return true;
 }
 bool obfuscator::mangle_pop(
@@ -50,8 +68,26 @@ bool obfuscator::mangle_pop(
         return true;
     if (!r.isGpq())
         return true;
-    assm.mov(r, x86::ptr(x86::rsp));
-    assm.add(x86::rsp, 8);
-    JIT_FLUSH(func, ins);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.mov(r, x86::ptr(x86::rsp));
+    a.add(x86::rsp, 8);
+    size_t _sz = ch.textSection()->buffer().size();
+    if (_sz == 0) return true;
+    auto _jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)_sz);
+    if (_jit.empty()) return true;
+    int _orig = ins->inst_id;
+    ins = func->instructions.erase(ins);
+    if (ins != func->instructions.begin()) --ins;
+    else {
+        _jit.front().inst_id = _orig;
+        for (int _k=(int)_jit.size()-1;_k>=0;--_k)
+            ins = func->instructions.insert(ins, _jit[_k]);
+        ins += (int)_jit.size()-1;
+        return true;
+    }
+    _jit.front().inst_id = _orig;
+    for (auto& _ji : _jit)
+        ins = func->instructions.insert(ins + 1, _ji);
     return true;
 }

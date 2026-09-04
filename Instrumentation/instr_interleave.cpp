@@ -22,20 +22,19 @@ bool obfuscator::interleave_instructions(
     if (!asmdst.isGpq())
         return false;
     int32_t magic = (int32_t)(rand() % 0x10000);
-    assm.push(asmdst);
-    assm.pop(asmdst);
-    assm.mov(asmdst, asmdst);
-    assm.add(asmdst, (int32_t)0);
-    assm.sub(asmdst, (int32_t)0);
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    (void)magic;
+    a.push(asmdst);
+    a.pop(asmdst);
+    a.mov(asmdst, asmdst);
+    a.add(asmdst, (int32_t)0);
+    a.sub(asmdst, (int32_t)0);
+    const uint8_t* sb  = ch.textSection()->buffer().data();
+    const size_t   ssz = ch.textSection()->buffer().size();
+    if (ssz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());

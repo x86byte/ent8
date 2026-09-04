@@ -24,30 +24,28 @@ bool obfuscator::inject_dead_code(
     int32_t k1  = (int32_t)(rand() % 0x3FFFFF + 1);
     int32_t k2  = (int32_t)(rand() % 0x3FFFFF + 1);
     uint8_t rot = (uint8_t)(rand() % 62 + 1);
-    assm.pushfq();
-    assm.push(asmrd1);
-    assm.mov (asmrd1, asmrl);
-    assm.add (asmrd1, (int64_t)k1);
-    assm.ror (asmrd1, rot);
-    assm.xor_(asmrd1, (int64_t)k2);
-    assm.add (asmrd1, asmrl);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd1);
+    a.mov (asmrd1, asmrl);
+    a.add (asmrd1, (int64_t)k1);
+    a.ror (asmrd1, rot);
+    a.xor_(asmrd1, (int64_t)k2);
+    a.add (asmrd1, asmrl);
     if (rd1 != rd2) {
-        assm.push(asmrd2);
-        assm.mov (asmrd2, asmrd1);
-        assm.xor_(asmrd2, asmrl);
-        assm.pop (asmrd2);
+        a.push(asmrd2);
+        a.mov (asmrd2, asmrd1);
+        a.xor_(asmrd2, asmrl);
+        a.pop (asmrd2);
     }
-    assm.pop (asmrd1);
-    assm.popfq();
-    uint32_t sz  = (uint32_t)code.codeSize();
-    void*    fn  = nullptr;
-    auto     err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    a.pop (asmrd1);
+    a.popfq();
+    const uint8_t* sb  = ch.textSection()->buffer().data();
+    const size_t   ssz = ch.textSection()->buffer().size();
+    if (ssz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());

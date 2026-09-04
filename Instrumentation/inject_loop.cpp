@@ -23,32 +23,30 @@ bool obfuscator::obfuscate_loop_instr(
         return false;
     int depth = max(1, info.loop_depth);
     bool use_fake_induction = (info.rva / 4) % 2 == 0;
-    assm.pushfq();
-    assm.push(asmrd1);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd1);
     if (use_fake_induction) {
         int32_t stride = (int32_t)((rand() % 16 + 1) * depth);
         uint8_t mix    = (uint8_t)(7 * depth % 62 + 1);
-        assm.mov(asmrd1, asmrl);
-        assm.add(asmrd1, (int64_t)stride);
-        assm.ror(asmrd1, mix);
+        a.mov(asmrd1, asmrl);
+        a.add(asmrd1, (int64_t)stride);
+        a.ror(asmrd1, mix);
     } else {
         int32_t k1 = (int32_t)(rand() % 0x3FFF00 + depth * 0x13);
-        assm.mov (asmrd1, asmrl);
-        assm.xor_(asmrd1, (int64_t)k1);
-        assm.add (asmrd1, asmrl);
-        assm.add (asmrd1, asmrd1);
+        a.mov (asmrd1, asmrl);
+        a.xor_(asmrd1, (int64_t)k1);
+        a.add (asmrd1, asmrl);
+        a.add (asmrd1, asmrd1);
     }
-    assm.pop (asmrd1);
-    assm.popfq();
-    uint32_t sz  = (uint32_t)code.codeSize();
-    void*    fn  = nullptr;
-    auto     err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    a.pop (asmrd1);
+    a.popfq();
+    const uint8_t* sb  = ch.textSection()->buffer().data();
+    const size_t   ssz = ch.textSection()->buffer().size();
+    if (ssz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());

@@ -104,8 +104,7 @@ public:
     void register_function_table(vector<PdbReader::FuncInfo> syms);
     void run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub, bool patch_ep);
     uint32_t get_added_size();
-    vector<instruction_t> disassemble_blob(void* fn, uint32_t len);
-    vector<instruction_t> disassemble_blob(uint8_t* buf, uint32_t len);
+    vector<instruction_t> disassemble_blob(const uint8_t* buf, uint32_t len);
     bool resolve_va_to_instr(uint64_t va, instruction_t** out_instr, function_t** out_func);
     bool query_instr_by_id(int fid, int iid, instruction_t* out);
     static int instruction_id;
@@ -116,8 +115,6 @@ private:
     map<uint64_t, va_record_t> va_map;
     map<int, FuncAnalysis> func_analyses;
     JitRuntime rt;
-    CodeHolder code;
-    x86::Assembler assm;
     uint32_t total_size_used = 0;
     bool is_rust = false;
     void inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub);
@@ -190,5 +187,4 @@ private:
     bool inject_garbage_junk(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
     bool inject_register_confusion(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
     bool inject_fake_control_flow(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-     vector<instruction_t> from_jit(uint8_t* code, uint32_t size);
 };

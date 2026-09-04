@@ -12,18 +12,17 @@ bool obfuscator::mangle_add(vector<obfuscator::function_t>::iterator& function, 
 			return true;
 		if (first.size() != second.size())
 			return true;
-		code.reset();
-		code.init(rt.environment());
-		code.attach(&assm);
-		assm.push(second);
-		assm.neg(second);
-		assm.sub(first, second);
-		assm.pop(second);
-		void* fn = nullptr;
-		auto err = rt.add(&fn, &code);
-		if (err != asmjit::kErrorOk || !fn)
-		    return false;
-		auto jitinstructions = this->disassemble_blob(fn, code.codeSize());
+		asmjit::CodeHolder ch; ch.init(rt.environment());
+		x86::Assembler a(&ch);
+		a.push(second);
+		a.neg(second);
+		a.sub(first, second);
+		a.pop(second);
+		const uint8_t* sb = ch.textSection()->buffer().data();
+		size_t ssz = ch.textSection()->buffer().size();
+		if (ssz == 0)
+			return false;
+		auto jitinstructions = this->disassemble_blob(sb, (uint32_t)ssz);
 		int orig_id = instruction->inst_id;
 		instruction = function->instructions.erase(instruction);
 		instruction -= 1;

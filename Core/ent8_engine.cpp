@@ -128,30 +128,68 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
 void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                                          PIMAGE_SECTION_HEADER sec_stub)
 {
-    uint8_t*  buf       = pe->buffer()->data();
-    uint32_t  orig_ep   = pe->nt()->OptionalHeader.AddressOfEntryPoint;
-    uint32_t  ts        = pe->nt()->FileHeader.TimeDateStamp;
-    uint32_t  key       = (uint32_t)pe->nt()->OptionalHeader.SizeOfStackCommit;
-    uint32_t enc_ep = _rotl(orig_ep, ts) ^ key;
-    memcpy(buf + sec_keys->VirtualAddress, &enc_ep, sizeof(enc_ep));
-    uint32_t stub_rva  = sec_stub->VirtualAddress;
-    uint32_t ndata_rva = sec_keys->VirtualAddress;
-    uint32_t sub_imm   = stub_rva + 5;
-    uint8_t  ror_cnt   = (uint8_t)(ts & 0x1F);
-    uint8_t  stub[38];
-    stub[0]=0xE8; stub[1]=0x00; stub[2]=0x00; stub[3]=0x00; stub[4]=0x00;
-    stub[5]=0x41; stub[6]=0x5B;
-    stub[7]=0x49; stub[8]=0x81; stub[9]=0xEB;
-    memcpy(&stub[10], &sub_imm, 4);
-    stub[14]=0x45; stub[15]=0x8B; stub[16]=0x93;
-    memcpy(&stub[17], &ndata_rva, 4);
-    stub[21]=0x41; stub[22]=0x81; stub[23]=0xF2;
-    memcpy(&stub[24], &key, 4);
-    stub[28]=0x41; stub[29]=0xC1; stub[30]=0xCA; stub[31]=ror_cnt;
-    stub[32]=0x4D; stub[33]=0x03; stub[34]=0xD3;
-    stub[35]=0x41; stub[36]=0xFF; stub[37]=0xE2;
-    memcpy(buf + stub_rva, stub, sizeof(stub));
-    pe->nt()->OptionalHeader.AddressOfEntryPoint = stub_rva;
+    uint8_t* buf     = pe->buffer()->data();
+    auto*    nt      = pe->nt();
+    auto*    opt     = &nt->OptionalHeader;
+    auto*    fh      = &nt->FileHeader;
+
+    const uint32_t orig_ep = opt->AddressOfEntryPoint;
+
+    /* ---- Multi-layer coupled key schedule (derived from DISTINCT PE fields) -- */
+    const uint32_t k1 = _rotl(opt->SizeOfStackCommit, 7);      // key-schedule seed A
+    const uint32_t k2 = opt->SizeOfCode + opt->CheckSum;       // key-schedule seed B (two coupled fields)
+    const uint32_t k3 = _rotl(opt->SizeOfHeaders, 3);          // key-schedule seed C
+    uint32_t       sa = (fh->TimeDateStamp + 9u) & 0x1Fu;      // per-build rotation (obfuscated from raw stamp)
+    if (!sa) sa = 7;
+
+    /* ---- Layered encoding (3 coupled rounds, non-linear cross repetition) ---- */
+    const uint32_t t1 = _rotl(orig_ep ^ k3, sa) + k1;          // layer 1: xor->rol->add
+    const uint32_t t2 = t1 ^ k2;                               // layer 2: xor
+    const uint32_t enc = (t2 + k1) ^ k2;                       // layer 3: add->xor (couples k1,k2)
+
+    /* ---- Ciphertext layout: decoy at the predictable slot, real at hidden off -- */
+    uint32_t hidden_off = (fh->SizeOfOptionalHeader % 7u) * 13u; // scrambled, non-obvious offset
+    if (hidden_off == 0) hidden_off = 11;
+
+    const uint32_t ndata_rva   = sec_keys->VirtualAddress;
+    const uint32_t hidden_off_rva = ndata_rva + hidden_off;
+
+    uint32_t decoy = (uint32_t)rand() | (fh->TimeDateStamp ^ 0x9E3779B9u); // junk for the old slot
+    memcpy(buf + ndata_rva, &decoy, sizeof(decoy));
+    memcpy(buf + hidden_off_rva, &enc, sizeof(enc));
+
+    /* ---- Self-validating layered decryptor stub (asmjit -> raw buffer) ---- */
+    const uint32_t stub_rva  = sec_stub->VirtualAddress;
+    const uint32_t stub_base = stub_rva + 5;                   // addr after the call+0 (for base derating)
+
+    asmjit::CodeHolder   ch; ch.init(rt.environment());
+    asmjit::x86::Assembler a(&ch);
+    a.embed("\xE8\x00\x00\x00\x00", 5);   // call $+5
+    a.pop(x86::r11);                      // r11 = image_base + stub_base
+    a.sub(x86::r11, (int32_t)stub_base);  // r11 = image_base
+    a.mov(x86::eax, x86::dword_ptr(x86::r11, (int32_t)hidden_off_rva)); // eax = enc
+    a.xor_(x86::eax, (int32_t)k2);        //  = t2 + k1
+    a.sub(x86::eax, (int32_t)k1);         //  = t2
+    a.xor_(x86::eax, (int32_t)k2);        //  = t1
+    a.sub(x86::eax, (int32_t)k1);         //  = rol(ep ^ k3, sa)
+    a.ror(x86::eax, (uint8_t)sa);         //  = ep ^ k3
+    a.xor_(x86::eax, (int32_t)k3);        //  = ep
+    {
+        asmjit::Label ok_ = a.newLabel();
+        a.test(x86::eax, x86::eax);
+        a.jnz(ok_);                       // self-check: entry RVA is never zero
+        a.ud2();                          // decoy trap for wrong-guess tools
+        a.bind(ok_);
+    }
+    a.add(x86::rax, x86::r11);            // rax = image_base + ep
+    a.jmp(x86::rax);
+
+    const uint8_t*  sb = ch.textSection()->buffer().data();
+    const size_t    ssz = ch.textSection()->buffer().size();
+    memcpy(buf + stub_rva, sb, ssz);
+
+    opt->AddressOfEntryPoint = stub_rva;
+    dbg_log("[dbg] layered entry: hidden_off=%u stub_size=%zu\n", hidden_off, ssz);
 }
 bool obfuscator::resolve_va_to_instr(uint64_t va,
                                      instruction_t** out_instr,
@@ -897,8 +935,6 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
         dbg_log("[dbg] Kernel CFF guard: skip flatten when instrs >= %zu\n", kernel_cff_instr_limit);
     }
     run_semantic_scan();
-    code.init(rt.environment());
-    code.attach(&assm);
     println("OBFUSCATING: %i\n", (int)functions.size());
     auto* text_sec = pe->section(".text");
     const uint32_t original_ep_rva = pe->nt()->OptionalHeader.AddressOfEntryPoint;
@@ -1351,7 +1387,7 @@ int cnt_fns_done    = 0;
 }
 uint32_t obfuscator::get_added_size() { return total_size_used; }
 vector<obfuscator::instruction_t>
-obfuscator::disassemble_blob(uint8_t* buf, uint32_t len) {
+obfuscator::disassemble_blob(const uint8_t* buf, uint32_t len) {
     vector<instruction_t> out;
     uint32_t off = 0;
     ZydisDisassembledInstruction z{};
@@ -1364,12 +1400,6 @@ obfuscator::disassemble_blob(uint8_t* buf, uint32_t len) {
         out.push_back(move(ins));
         off += out.back().zyinstr.info.length;
     }
-    return out;
-}
-vector<obfuscator::instruction_t>
-obfuscator::disassemble_blob(void* fn, uint32_t len) {
-    auto out = disassemble_blob((uint8_t*)fn, len);
-    rt.release(fn);
     return out;
 }
 static bool is_branch_or_call(ZydisDecodedInstruction instr) {
@@ -1471,27 +1501,25 @@ bool obfuscator::transform_to_cmov(
         return false;
     if (!asm_dest.isGpq())
         return false;
-    assm.pushfq();
-    assm.push(asm_dest);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    asmjit::x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asm_dest);
     uint64_t magic = ((uint64_t)rand() << 32) | (uint64_t)rand();
-    assm.mov(asm_dest, (int64_t)magic);
+    a.mov(asm_dest, (int64_t)magic);
     switch (rand() % 4) {
-    case 0: assm.cmovz (asm_dest, asm_dest); assm.cmovnz(asm_dest, asm_dest); break;
-    case 1: assm.cmovs (asm_dest, asm_dest); assm.cmovns(asm_dest, asm_dest); break;
-    case 2: assm.cmovc (asm_dest, asm_dest); assm.cmovnc(asm_dest, asm_dest); break;
-    case 3: assm.cmovo (asm_dest, asm_dest); assm.cmovno(asm_dest, asm_dest); break;
+    case 0: a.cmovz (asm_dest, asm_dest); a.cmovnz(asm_dest, asm_dest); break;
+    case 1: a.cmovs (asm_dest, asm_dest); a.cmovns(asm_dest, asm_dest); break;
+    case 2: a.cmovc (asm_dest, asm_dest); a.cmovnc(asm_dest, asm_dest); break;
+    case 3: a.cmovo (asm_dest, asm_dest); a.cmovno(asm_dest, asm_dest); break;
     }
-    assm.pop(asm_dest);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    a.pop(asm_dest);
+    a.popfq();
+    const uint8_t* sb  = ch.textSection()->buffer().data();
+    const size_t   ssz = ch.textSection()->buffer().size();
+    if (ssz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -1521,27 +1549,25 @@ bool obfuscator::insert_fake_induction(
         return false;
     int32_t k1 = (int32_t)(rand() % 0x400000);
     uint32_t fake_bound = (uint32_t)(rand() % 0x1000000 + 1000);
-    assm.pushfq();
-    assm.push(asmd);
-    assm.push(asms);
-    assm.xor_(asmd, asmd);
-    assm.mov(asms, asmd);
-    assm.inc(asms);
-    assm.xor_(asmd, (int64_t)k1);
-    assm.xor_(asmd, (int64_t)k1);
-    assm.cmp(asms, (int64_t)fake_bound);
-    assm.pop(asms);
-    assm.pop(asmd);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    asmjit::x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmd);
+    a.push(asms);
+    a.xor_(asmd, asmd);
+    a.mov(asms, asmd);
+    a.inc(asms);
+    a.xor_(asmd, (int64_t)k1);
+    a.xor_(asmd, (int64_t)k1);
+    a.cmp(asms, (int64_t)fake_bound);
+    a.pop(asms);
+    a.pop(asmd);
+    a.popfq();
+    const uint8_t* sb  = ch.textSection()->buffer().data();
+    const size_t   ssz = ch.textSection()->buffer().size();
+    if (ssz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
     auto insert_pos = func_iter->instructions.end();
@@ -1569,22 +1595,20 @@ bool obfuscator::inject_fake_control_dependence(
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
     int32_t k1 = (int32_t)(rand() % 0x10000);
-    assm.pushfq();
-    assm.push(asmrd);
-    assm.mov(asmrd, asms);
-    assm.add(asmrd, (int64_t)k1);
-    assm.test(asmrd, asmrd);
-    assm.pop(asmrd);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    asmjit::x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd);
+    a.mov(asmrd, asms);
+    a.add(asmrd, (int64_t)k1);
+    a.test(asmrd, asmrd);
+    a.pop(asmrd);
+    a.popfq();
+    const uint8_t* sb  = ch.textSection()->buffer().data();
+    const size_t   ssz = ch.textSection()->buffer().size();
+    if (ssz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -1614,26 +1638,24 @@ bool obfuscator::manipulate_register_pressure(
     if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq())
         return false;
     int32_t k1 = (int32_t)(rand() % 0x10000);
-    assm.pushfq();
-    assm.push(asmrd1);
-    assm.push(asmrd2);
-    assm.mov(asmrd1, asms);
-    assm.mov(asmrd2, asms);
-    assm.add(asmrd1, (int64_t)k1);
-    assm.sub(asmrd2, (int64_t)k1);
-    assm.xor_(asmrd1, asmrd2);
-    assm.pop(asmrd2);
-    assm.pop(asmrd1);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    asmjit::x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd1);
+    a.push(asmrd2);
+    a.mov(asmrd1, asms);
+    a.mov(asmrd2, asms);
+    a.add(asmrd1, (int64_t)k1);
+    a.sub(asmrd2, (int64_t)k1);
+    a.xor_(asmrd1, asmrd2);
+    a.pop(asmrd2);
+    a.pop(asmrd1);
+    a.popfq();
+    const uint8_t* sb  = ch.textSection()->buffer().data();
+    const size_t   ssz = ch.textSection()->buffer().size();
+    if (ssz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -1680,53 +1702,25 @@ bool obfuscator::inject_fake_dependency(
         return false;
     int32_t k1 = (int32_t)(rand() % 0x400000);
     int32_t k2 = (int32_t)(rand() % 0x400000);
-    assm.pushfq();
-    assm.push(asmrd);
-    assm.mov(asmrd, asms);
-    assm.add(asmrd, (int64_t)k1);
-    assm.xor_(asmrd, (int64_t)k2);
-    assm.sub(asmrd, (int64_t)k1);
-    assm.or_(asmrd, (int64_t)k2);
-    assm.pop(asmrd);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    asmjit::x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd);
+    a.mov(asmrd, asms);
+    a.add(asmrd, (int64_t)k1);
+    a.xor_(asmrd, (int64_t)k2);
+    a.sub(asmrd, (int64_t)k1);
+    a.or_(asmrd, (int64_t)k2);
+    a.pop(asmrd);
+    a.popfq();
+    const uint8_t* sb  = ch.textSection()->buffer().data();
+    const size_t   ssz = ch.textSection()->buffer().size();
+    if (ssz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
-}
-vector<obfuscator::instruction_t> obfuscator::from_jit(uint8_t* code, uint32_t size) {
-    vector<instruction_t> result;
-    if (!code || size == 0)
-        return result;
-    uint32_t off = 0;
-    ZydisDisassembledInstruction zi = {};
-    while (off < size && ZYAN_SUCCESS(ZydisDisassembleIntel(
-            ZYDIS_MACHINE_MODE_LONG_64,
-            reinterpret_cast<ZyanU64>(code + off), 
-            code + off, 
-            size - off, 
-            &zi))) {
-        instruction_t instr;
-        instr.inst_id = instruction_id++;
-        instr.func_id = -1;
-        instr.is_first_instruction = (off == 0);
-        instr.runtime_address = reinterpret_cast<uint64_t>(code + off);
-        instr.relocated_address = reinterpret_cast<uint64_t>(code + off);
-        instr.zyinstr = zi;
-        instr.raw_bytes.resize(zi.info.length);
-        memcpy(instr.raw_bytes.data(), code + off, zi.info.length);
-        result.push_back(move(instr));
-        off += zi.info.length;
-    }
-    return result;
 }

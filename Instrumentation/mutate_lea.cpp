@@ -12,16 +12,16 @@ bool obfuscator::mangle_lea(vector<obfuscator::function_t>::iterator& function, 
 			uniform_int_distribution<uint32_t>distribution(INT32_MAX / 2, INT32_MAX);
 			auto rand_add_val = distribution(generator);
 			instruction->location_of_data += rand_add_val;
-			assm.lea(x86_reg, x86::ptr(x86_reg, -static_cast<int32_t>(rand_add_val)));
-			void* fn;
-			auto err = rt.add(&fn, &code);
-			auto jitinstructions = this->disassemble_blob((uint8_t*)fn, code.codeSize());
+			asmjit::CodeHolder ch; ch.init(rt.environment());
+			x86::Assembler a(&ch);
+			a.lea(x86_reg, x86::ptr(x86_reg, -static_cast<int32_t>(rand_add_val)));
+			const uint8_t* sb = ch.textSection()->buffer().data();
+			size_t ssz = ch.textSection()->buffer().size();
+			if (ssz == 0) return false;
+			auto jitinstructions = this->disassemble_blob(sb, (uint32_t)ssz);
 			for (auto jit : jitinstructions) {
 				instruction = function->instructions.insert(instruction + 1, jit);
 			}
-			code.reset();
-			code.init(rt.environment());
-			code.attach(&this->assm);	rt.release(fn);
 			break;
 		}
 	}

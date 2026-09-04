@@ -70,25 +70,22 @@ bool obfuscator::inject_code_integrity_check(
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
     uint32_t magic = (uint32_t)(rand() ^ (rd * 0x9E3779B9));
-    assm.pushfq();
-    assm.push(asmrd);
-    assm.push(asms);
-    assm.mov(asmrd, asms);
-    assm.xor_(asmrd, (int64_t)magic);
-    assm.mov(asms, asmrd);
-    assm.xor_(asms, (int64_t)magic ^ 0x12345678);
-    assm.pop(asms);
-    assm.pop(asmrd);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd);
+    a.push(asms);
+    a.mov(asmrd, asms);
+    a.xor_(asmrd, (int64_t)magic);
+    a.mov(asms, asmrd);
+    a.xor_(asms, (int64_t)magic ^ 0x12345678);
+    a.pop(asms);
+    a.pop(asmrd);
+    a.popfq();
+    size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -122,25 +119,22 @@ bool obfuscator::insert_timing_check(
     if (!asms.isGpq())
         return false;
     uint32_t magic = (uint32_t)(rand() ^ (rd * 0x9E3779B9));
-    assm.pushfq();
-    assm.push(asmrd);
-    assm.push(asms);
-    assm.mov(asmrd, asms);
-    assm.xor_(asmrd, (int64_t)magic);
-    assm.mov(asms, asmrd);
-    assm.xor_(asms, (int64_t)magic ^ 0x12345678);
-    assm.pop(asms);
-    assm.pop(asmrd);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd);
+    a.push(asms);
+    a.mov(asmrd, asms);
+    a.xor_(asmrd, (int64_t)magic);
+    a.mov(asms, asmrd);
+    a.xor_(asms, (int64_t)magic ^ 0x12345678);
+    a.pop(asms);
+    a.pop(asmrd);
+    a.popfq();
+    size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -164,22 +158,19 @@ bool obfuscator::insert_stack_canary(
     if (!asmrd.isGpq())
         return false;
     int32_t canary = (int32_t)(rand() ^ 0xDEADBEEF);
-    assm.pushfq();
-    assm.push(asmrd);
-    assm.mov(asmrd, (int64_t)canary);
-    assm.xor_(asmrd, (int64_t)canary);
-    assm.add(asmrd, (int64_t)canary);
-    assm.pop(asmrd);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd);
+    a.mov(asmrd, (int64_t)canary);
+    a.xor_(asmrd, (int64_t)canary);
+    a.add(asmrd, (int64_t)canary);
+    a.pop(asmrd);
+    a.popfq();
+    size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -214,26 +205,23 @@ bool obfuscator::insert_control_flow_guard(
         return false;
     int32_t k1 = (int32_t)(rand() % 0xFFFF + 1);
     int32_t k2 = (int32_t)(rand() % 0xFFFF + 1);
-    assm.pushfq();
-    assm.push(asmrd1);
-    assm.push(asmrd2);
-    assm.mov(asmrd1, asms);
-    assm.mov(asmrd2, asms);
-    assm.add(asmrd1, (int64_t)k1);
-    assm.sub(asmrd2, (int64_t)k2);
-    assm.xor_(asmrd1, asmrd2);
-    assm.pop(asmrd2);
-    assm.pop(asmrd1);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd1);
+    a.push(asmrd2);
+    a.mov(asmrd1, asms);
+    a.mov(asmrd2, asms);
+    a.add(asmrd1, (int64_t)k1);
+    a.sub(asmrd2, (int64_t)k2);
+    a.xor_(asmrd1, asmrd2);
+    a.pop(asmrd2);
+    a.pop(asmrd1);
+    a.popfq();
+    size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -257,27 +245,18 @@ bool obfuscator::insert_anti_patch_trap(
     if (!asmrd.isGpq())
         return false;
     uint32_t trap_val = (uint32_t)(rand() | 0x80000000);
-    assm.pushfq();
-    assm.push(asmrd);
-    assm.mov(asmrd, (int64_t)trap_val);
-    assm.test(asmrd, asmrd);
-    assm.pop(asmrd);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    if (sz == 0 || sz > 100) {
-        code.reset();
-        code.init(rt.environment());
-        code.attach(&this->assm);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd);
+    a.mov(asmrd, (int64_t)trap_val);
+    a.test(asmrd, asmrd);
+    a.pop(asmrd);
+    a.popfq();
+    size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0 || sz > 100)
         return false;
-    }
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
-        return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -301,22 +280,19 @@ bool obfuscator::insert_data_corruption_trap(
     if (!asmrd.isGpq())
         return false;
     uint64_t corrupt_val = ((uint64_t)rand() << 32) | rand();
-    assm.pushfq();
-    assm.push(asmrd);
-    assm.mov(asmrd, (int64_t)corrupt_val);
-    assm.not_(asmrd);
-    assm.inc(asmrd);
-    assm.pop(asmrd);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd);
+    a.mov(asmrd, (int64_t)corrupt_val);
+    a.not_(asmrd);
+    a.inc(asmrd);
+    a.pop(asmrd);
+    a.popfq();
+    size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -352,29 +328,26 @@ bool obfuscator::insert_dead_code_anti_analysis(
     int32_t k1 = (int32_t)(rand() % 0x3FFFFF + 1);
     int32_t k2 = (int32_t)(rand() % 0x3FFFFF + 1);
     uint8_t rot = (uint8_t)(rand() % 62 + 1);
-    assm.pushfq();
-    assm.push(asmrd1);
-    assm.push(asmrd2);
-    assm.mov(asmrd1, asms);
-    assm.mov(asmrd2, asms);
-    assm.add(asmrd1, (int64_t)k1);
-    assm.ror(asmrd1, rot);
-    assm.xor_(asmrd1, (int64_t)k2);
-    assm.add(asmrd2, (int64_t)k2);
-    assm.rol(asmrd2, rot);
-    assm.xor_(asmrd2, (int64_t)k1);
-    assm.pop(asmrd2);
-    assm.pop(asmrd1);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd1);
+    a.push(asmrd2);
+    a.mov(asmrd1, asms);
+    a.mov(asmrd2, asms);
+    a.add(asmrd1, (int64_t)k1);
+    a.ror(asmrd1, rot);
+    a.xor_(asmrd1, (int64_t)k2);
+    a.add(asmrd2, (int64_t)k2);
+    a.rol(asmrd2, rot);
+    a.xor_(asmrd2, (int64_t)k1);
+    a.pop(asmrd2);
+    a.pop(asmrd1);
+    a.popfq();
+    size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0)
         return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
@@ -404,33 +377,24 @@ bool obfuscator::insert_branch_predictor_poison(
         return false;
     int32_t k1 = (int32_t)(rand() % 0xFFFF + 1);
     int32_t k2 = (int32_t)(rand() % 0xFFFF + 1);
-    assm.pushfq();
-    assm.push(asmrd1);
-    assm.push(asmrd2);
-    assm.mov(asmrd1, asms);
-    assm.mov(asmrd2, asms);
-    assm.add(asmrd1, (int64_t)k1);
-    assm.sub(asmrd2, (int64_t)k2);
-    assm.xor_(asmrd1, asmrd2);
-    assm.xor_(asmrd2, (int64_t)k1);
-    assm.pop(asmrd2);
-    assm.pop(asmrd1);
-    assm.popfq();
-    uint32_t sz = (uint32_t)code.codeSize();
-    if (sz == 0 || sz > 200) {
-        code.reset();
-        code.init(rt.environment());
-        code.attach(&this->assm);
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    a.pushfq();
+    a.push(asmrd1);
+    a.push(asmrd2);
+    a.mov(asmrd1, asms);
+    a.mov(asmrd2, asms);
+    a.add(asmrd1, (int64_t)k1);
+    a.sub(asmrd2, (int64_t)k2);
+    a.xor_(asmrd1, asmrd2);
+    a.xor_(asmrd2, (int64_t)k1);
+    a.pop(asmrd2);
+    a.pop(asmrd1);
+    a.popfq();
+    size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0 || sz > 200)
         return false;
-    }
-    void* fn = nullptr;
-    auto err = rt.add(&fn, &code);
-    code.reset();
-    code.init(rt.environment());
-    code.attach(&this->assm);
-    if (err != asmjit::kErrorOk || !fn)
-        return false;
-    auto jit = this->disassemble_blob((uint8_t*)fn, sz);
+    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());

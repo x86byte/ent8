@@ -19,25 +19,51 @@ bool obfuscator::insert_polynomial_opaque(
         return false;
     if (!asmrd.isGpq() || !asms.isGpq() || !asmrl.isGpq())
         return false;
-    int64_t k1 = (int64_t)(rand() % 0xFFFF + 1);
-    int64_t k2 = (int64_t)(rand() % 0xFFFF + 1);
+
+    // Input-dependent number-theoretic opaque predicates seeded from runtime RSP
+    // (cannot be constant-folded by IDA/Ghidra/Binary Ninja):
+    //   v0: x*(x + 1) is always even -> ((x*(x+1)) & 1) == 0
+    //   v1: (2k+1)^2 - 1 is always divisible by 8 -> (((x|1)^2 - 1) & 7) == 0
+    //   v2: Collberg-Thomborson quadratic non-residue mod 8:
+    //       (7*x^2 - 1 - y^2) & 7 != 0 for ALL runtime integers x, y
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
+    asmjit::Label ok_lbl = a.newLabel();
+    const uint32_t variant = (uint32_t)rand() % 3u;
+
     a.pushfq();
     a.push(asmrd);
     a.push(asms);
     a.push(asmrl);
-    a.mov(asmrd, k1);
-    a.mov(asms, k2);
-    a.imul(asmrd, asmrd);
-    a.imul(asms, asms);
-    a.sub(asmrd, asms);
-    a.mov(asms, k1);
-    a.mov(asmrl, k2);
-    a.imul(asms, asms);
-    a.imul(asmrl, asmrl);
-    a.sub(asms, asmrl);
-    a.cmp(asmrd, asms);
+    if (variant == 0u) {
+        a.mov(asmrd, x86::rsp);
+        a.lea(asms, x86::ptr(asmrd, 1));
+        a.imul(asmrd, asms);
+        a.test(asmrd, 1);
+        a.jz(ok_lbl);
+        a.ud2();
+    } else if (variant == 1u) {
+        a.mov(asmrd, x86::rsp);
+        a.or_(asmrd, 1);
+        a.imul(asmrd, asmrd);
+        a.sub(asmrd, 1);
+        a.test(asmrd, 7);
+        a.jz(ok_lbl);
+        a.ud2();
+    } else {
+        a.mov(asmrd, x86::rsp);
+        a.mov(asms, asmrd);
+        a.shr(asms, 3);
+        a.imul(asmrd, asmrd);
+        a.imul(asmrd, asmrd, 7);
+        a.sub(asmrd, 1);
+        a.imul(asms, asms);
+        a.sub(asmrd, asms);
+        a.test(asmrd, 7);
+        a.jnz(ok_lbl);
+        a.ud2();
+    }
+    a.bind(ok_lbl);
     a.pop(asmrl);
     a.pop(asms);
     a.pop(asmrd);
@@ -48,6 +74,33 @@ bool obfuscator::insert_polynomial_opaque(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    // Resolve internal short branches inside the blob by exact byte offset so
+    // CFF, branch widening, and block shuffling preserve exact targets.
+    {
+        vector<uint32_t> offs(jit.size(), 0u);
+        uint32_t cur_off = 0u;
+        for (size_t i = 0; i < jit.size(); ++i) {
+            offs[i] = cur_off;
+            cur_off += jit[i].zyinstr.info.length;
+        }
+        for (size_t i = 0; i < jit.size(); ++i) {
+            if (!jit[i].isjmpcall || !jit[i].has_relative)
+                continue;
+            int64_t rel = 0;
+            if (jit[i].relative.size == 8)
+                rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+            else if (jit[i].relative.size == 32)
+                rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+            int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
+            for (size_t j = 0; j < jit.size(); ++j) {
+                if ((int64_t)offs[j] == target_off) {
+                    jit[i].relative.target_func_id = func->func_id;
+                    jit[i].relative.target_inst_id = jit[j].inst_id;
+                    break;
+                }
+            }
+        }
+    }
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;
@@ -97,6 +150,33 @@ bool obfuscator::insert_xor_chain_opaque(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    // Resolve internal short branches inside the blob by exact byte offset so
+    // CFF, branch widening, and block shuffling preserve exact targets.
+    {
+        vector<uint32_t> offs(jit.size(), 0u);
+        uint32_t cur_off = 0u;
+        for (size_t i = 0; i < jit.size(); ++i) {
+            offs[i] = cur_off;
+            cur_off += jit[i].zyinstr.info.length;
+        }
+        for (size_t i = 0; i < jit.size(); ++i) {
+            if (!jit[i].isjmpcall || !jit[i].has_relative)
+                continue;
+            int64_t rel = 0;
+            if (jit[i].relative.size == 8)
+                rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+            else if (jit[i].relative.size == 32)
+                rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+            int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
+            for (size_t j = 0; j < jit.size(); ++j) {
+                if ((int64_t)offs[j] == target_off) {
+                    jit[i].relative.target_func_id = func->func_id;
+                    jit[i].relative.target_inst_id = jit[j].inst_id;
+                    break;
+                }
+            }
+        }
+    }
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;
@@ -140,6 +220,33 @@ bool obfuscator::insert_division_opaque(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    // Resolve internal short branches inside the blob by exact byte offset so
+    // CFF, branch widening, and block shuffling preserve exact targets.
+    {
+        vector<uint32_t> offs(jit.size(), 0u);
+        uint32_t cur_off = 0u;
+        for (size_t i = 0; i < jit.size(); ++i) {
+            offs[i] = cur_off;
+            cur_off += jit[i].zyinstr.info.length;
+        }
+        for (size_t i = 0; i < jit.size(); ++i) {
+            if (!jit[i].isjmpcall || !jit[i].has_relative)
+                continue;
+            int64_t rel = 0;
+            if (jit[i].relative.size == 8)
+                rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+            else if (jit[i].relative.size == 32)
+                rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+            int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
+            for (size_t j = 0; j < jit.size(); ++j) {
+                if ((int64_t)offs[j] == target_off) {
+                    jit[i].relative.target_func_id = func->func_id;
+                    jit[i].relative.target_inst_id = jit[j].inst_id;
+                    break;
+                }
+            }
+        }
+    }
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;
@@ -184,6 +291,33 @@ bool obfuscator::insert_rotate_opaque(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    // Resolve internal short branches inside the blob by exact byte offset so
+    // CFF, branch widening, and block shuffling preserve exact targets.
+    {
+        vector<uint32_t> offs(jit.size(), 0u);
+        uint32_t cur_off = 0u;
+        for (size_t i = 0; i < jit.size(); ++i) {
+            offs[i] = cur_off;
+            cur_off += jit[i].zyinstr.info.length;
+        }
+        for (size_t i = 0; i < jit.size(); ++i) {
+            if (!jit[i].isjmpcall || !jit[i].has_relative)
+                continue;
+            int64_t rel = 0;
+            if (jit[i].relative.size == 8)
+                rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+            else if (jit[i].relative.size == 32)
+                rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+            int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
+            for (size_t j = 0; j < jit.size(); ++j) {
+                if ((int64_t)offs[j] == target_off) {
+                    jit[i].relative.target_func_id = func->func_id;
+                    jit[i].relative.target_inst_id = jit[j].inst_id;
+                    break;
+                }
+            }
+        }
+    }
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;
@@ -251,6 +385,33 @@ bool obfuscator::insert_opaque_predicate(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    // Resolve internal short branches inside the blob by exact byte offset so
+    // CFF, branch widening, and block shuffling preserve exact targets.
+    {
+        vector<uint32_t> offs(jit.size(), 0u);
+        uint32_t cur_off = 0u;
+        for (size_t i = 0; i < jit.size(); ++i) {
+            offs[i] = cur_off;
+            cur_off += jit[i].zyinstr.info.length;
+        }
+        for (size_t i = 0; i < jit.size(); ++i) {
+            if (!jit[i].isjmpcall || !jit[i].has_relative)
+                continue;
+            int64_t rel = 0;
+            if (jit[i].relative.size == 8)
+                rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+            else if (jit[i].relative.size == 32)
+                rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+            int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
+            for (size_t j = 0; j < jit.size(); ++j) {
+                if ((int64_t)offs[j] == target_off) {
+                    jit[i].relative.target_func_id = func->func_id;
+                    jit[i].relative.target_inst_id = jit[j].inst_id;
+                    break;
+                }
+            }
+        }
+    }
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;

@@ -1,75 +1,68 @@
-# ent8 - x64 PE Obfuscator
+# ent8
 
-ent8 is a static x64 PE binary obfuscator that applies multiple layers of code transformation to hinder reverse engineering.
+**ent8** is a static x64 Windows PE binary protection framework developed to protect native **C++** and **Rust** software against reverse engineering and tampering.
 
-## Features
+It operates directly at the binary-to-binary level (`.exe`, `.dll`, `.sys`), reconstructing control flow and dataflow semantics before applying layered algebraic, structural, and anti-disassembly transformations while preserving Windows x64 unwinding and execution behavior.
 
-- **Control flow flattening** — reorders basic blocks with a dispatcher
-- **MBA expression substitution** — replaces arithmetic ops with polynomial equivalents
-- **Instruction mutation** — substitutes `mov`, `add`, `sub`, `xor`, `and`, `or`, `lea` with functionally equivalent but obfuscated forms
-- **Opaque predicates** — inserts always-taken/never-taken branches with division, polynomial, xor-chain, and rotate variants
-- **Anti-analysis** — junk code injection, register confusion, fake control flow / call graphs, garbage splice, instruction interleaving
-- **Anti-disassembly** — call/branch noise, code integrity snippets, timing checks, stack canary fragments, control-flow guard fragments, anti-patch traps, data corruption traps, dead-code anti-analysis, branch predictor poison
-- **Basic block shuffling** & **branch widening**
-- **Loop obfuscation** — injects opaque loop structures
-- **Fake induction variables** & **register pressure manipulation**
-- **Entry point encryption** — original EP encrypted with time-derived key
+## Capabilities
 
-## Requirements
+| Layer | Techniques |
+| --- | --- |
+| Control Flow | CFG-aware Control Flow Flattening with randomized 32-bit XOR-masked state tokens, basic block shuffling, branch widening (`rel8` to `rel32`) |
+| Algebraic & Data | 11-variant flag-safe Mixed Boolean-Arithmetic (MBA) rewrites (`ADD`, `SUB`, `XOR`, `AND`, `OR`), 3-variant invertible constant encoding (affine XOR-add, modular-inverse multiplicative bijection mod 2^32, rotate-XOR-add), RIP-relative LEA mangling, flag-preserving stack expansion |
+| Opaque Predicates | Runtime input-dependent number-theoretic invariants (`x(x+1) mod 2 == 0`, `(2k+1)^2 - 1 mod 8 == 0`, Collberg-Thomborson quadratic non-residue mod 8), division, XOR-chain, and rotate predicates |
+| Anti-Disassembly | `0xFF` jump-over-trap mangling, multi-byte NOP/jump-trap splicing, register confusion, fake call graphs, memory fences, layered PE entry-point encryption |
+| PE & Unwind Safety | Full PDB symbol analysis with automatic PDB-less `.pdata` fallback, MSVC + LLVM (`jmp reg`) jump-table detection, `.pdata` / `UNWIND_INFO` preservation for C++ `try`/`catch` and Rust `panic::catch_unwind`, Rust stdlib vs. user-crate separation |
 
-- Windows 10/11 x64
-- Visual Studio 2022+ (MSVC with C++20)
-- CMake 3.20+
-- Internet connection (first build only - FetchContent downloads dependencies)
+## Building
 
-## Build
+Requirements: Windows 10/11 x64, Visual Studio 2022+ (MSVC C++20), CMake 3.20+.
 
-```bash
-git clone --recursive https://github.com/x86byte/ent8.git
+```sh
+git clone https://github.com/x86byte/ent8.git
 cd ent8
-cmake -B build
-cmake --build build --config Release
+cmake -S . -B build -A x64
+cmake --build build --config Release --parallel
 ```
 
-All dependencies (Zydis, Zycore, AsmJit, raw_pdb) are fetched automatically via CMake FetchContent.
-
-Output: `build\bin\Release\ent8.exe`
+All dependencies (`Zydis`, `Zycore`, `AsmJit`, `raw_pdb`) are fetched automatically via CMake `FetchContent`. Output binary: `build\bin\Release\ent8.exe`.
 
 ## Usage
 
-```bash
-ent8.exe <target.exe|target.dll|target.sys>
+### C / C++ Developers (MSVC)
+
+Compile with PDB debug symbols for full symbol coverage (or run directly on a stripped PE using the `.pdata` fallback):
+
+```sh
+cl /std:c++20 /EHsc /Zi /O2 /Gy /MD app.cpp /Fe:app.exe /link /DEBUG:FULL /OPT:REF /OPT:ICF
+ent8.exe app.exe
+# Output: app.obf.exe
 ```
 
-A matching `.pdb` file must exist alongside the target binary.
+### Rust Developers (MSVC Target)
+
+Compile with the `x86_64-pc-windows-msvc` target and debug info enabled (`rustc -g -O` or `debug = true` in `Cargo.toml`):
+
+```sh
+rustc -g -O --edition 2021 --target x86_64-pc-windows-msvc app.rs -o app.exe
+ent8.exe app.exe
+# Output: app.obf.exe
+```
+
+`ent8` automatically detects Rust binaries, separates statically-linked runtime/stdlib internals (`core::`, `alloc::`, `std::`, `gimli::`, `addr2line::`, etc.) from user crate code, handles LLVM indirect jump tables, and preserves unwinding metadata.
 
 ## Documentation
 
-- [Obfuscation Features](doc/features.md) - complete list of all transforms
-- [Architecture](doc/architecture.md) - pipeline overview and internal design
-- [FAQ](doc/faq.md) - common questions
+- [Features](doc/features.md) — transform catalog and implementation details
+- [Architecture](doc/architecture.md) — analysis and binary rewriting pipeline
+- [Languages](doc/languages.md) — C/C++, Rust, and multi-language compatibility
+- [FAQ](doc/faq.md) — common questions and troubleshooting
+- [Security Policy](SECURITY.md) & [Maintainers](MAINTAINERS.md)
 
-## Project Structure
+## Testing and Acknowledgments
 
-| Directory | Contents |
-|-----------|----------|
-| `_MAIN/` | Entry point `ent8_main.cpp` |
-| `Core/` | `ent8_engine` - orchestration and obfuscator class |
-| `Instrumentation/` | All transform implementations (anti-analysis, flattening, mutation, opaque, etc.) |
-| `Materialization/` | CFG builder, SSA form, loop/call/crypto detection, semantic bridge |
-| `PE/` | PE parser, writer, and type definitions |
-| `Utils/` | PDB symbol parser, macros, utilities |
-| `doc/` | Documentation |
+Verified against C++20 and Rust benchmark applications (`tests/bench_taskmgr_cpp.cpp`, `tests/bench_taskmgr_rs.rs`, DLL harness) as well as real-world Windows PE, SEH, and CoreMark binaries from **[aftermathlabs/bintests](https://github.com/aftermathlabs/bintests)**. Thanks to AftermathLabs for maintaining an open Windows PE binary rewriting test suite for the community.
 
-## How It Works
+## License
 
-1. Parse the input PE and map its code section
-2. Load PDB debug symbols for function boundaries and register analysis
-3. Run semantic analysis (SSA form, CFG reconstruction, loop/call/crypto detection)
-4. Insert opaque predicates at merge points
-5. Flatten control flow through state-machine dispatcher
-6. Per-instruction mutation loop: data obfuscation, junk injection, anti-disasm
-7. Fake call graph / induction variable pass
-8. Branch widening and basic block shuffle
-9. VM code patching, trampolines, .pdata emission
-10. Entry point encryption and PE output
+Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)**. See [LICENSE](LICENSE) for the full terms.

@@ -47,16 +47,47 @@ bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function, 
 				break;
 			}
 			case 32: {
-				uint32_t c = (uint32_t)rand();
-				uint32_t m = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
-				if (!m) m = 0x9E3779B9u;
-				if (!c) c = 0x85EBCA6Bu;
 				uint32_t orig = *reinterpret_cast<uint32_t*>(imm_ptr);
-				*reinterpret_cast<uint32_t*>(imm_ptr) = (uint32_t)((orig + c) ^ m);
-				a.pushfq();
-				a.xor_(usingregister, m);
-				a.sub(usingregister, c);
-				a.popfq();
+				uint32_t variant = (uint32_t)rand() % 3u;
+				if (variant == 0u) {
+					// Variant 0: Affine XOR-Add: enc = (orig + c) ^ m -> xor m; sub c
+					uint32_t c = (uint32_t)rand();
+					uint32_t m = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
+					if (!m) m = 0x9E3779B9u;
+					if (!c) c = 0x85EBCA6Bu;
+					*reinterpret_cast<uint32_t*>(imm_ptr) = (uint32_t)((orig + c) ^ m);
+					a.pushfq();
+					a.xor_(usingregister, m);
+					a.sub(usingregister, c);
+					a.popfq();
+				} else if (variant == 1u) {
+					// Variant 1: Modular-inverse multiplicative affine bijection mod 2^32:
+					// enc = orig * a + b (a odd); decode: sub b; imul a_inv
+					uint32_t a_mul = (((uint32_t)rand() << 16) ^ (uint32_t)rand()) | 1u;
+					if (a_mul == 1u) a_mul = 0x9E3779B1u;
+					uint32_t a_inv = 1u;
+					for (int k = 0; k < 5; ++k) a_inv *= 2u - a_mul * a_inv;
+					uint32_t b_add = (((uint32_t)rand() << 16) ^ (uint32_t)rand()) | 1u;
+					*reinterpret_cast<uint32_t*>(imm_ptr) = (uint32_t)(orig * a_mul + b_add);
+					a.pushfq();
+					a.sub(usingregister, b_add);
+					a.imul(usingregister.r32(), usingregister.r32(), (int32_t)a_inv);
+					a.popfq();
+				} else {
+					// Variant 2: Rotate-XOR-Add bijection:
+					// enc = rotr32(orig ^ m, s) + c; decode: sub c; rol s; xor m
+					uint32_t m = (((uint32_t)rand() << 16) ^ (uint32_t)rand()) | 1u;
+					uint32_t c = (((uint32_t)rand() << 16) ^ (uint32_t)rand()) | 1u;
+					uint8_t  s = (uint8_t)((rand() % 31) + 1);
+					uint32_t x = orig ^ m;
+					uint32_t r = (x >> s) | (x << (32u - s));
+					*reinterpret_cast<uint32_t*>(imm_ptr) = (uint32_t)(r + c);
+					a.pushfq();
+					a.sub(usingregister, c);
+					a.rol(usingregister.r32(), s);
+					a.xor_(usingregister, m);
+					a.popfq();
+				}
 				break;
 			}
 			case 64: {

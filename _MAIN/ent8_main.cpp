@@ -61,7 +61,7 @@ int main(int argc, char* argv[]) {
     println("  ent8 - Bin2Bin Windows Software Protection v1.0.0");
     println("");
     println("  Copyright (c) 2026 x86byte");
-    println("  License: MIT Open Source");
+    println("  License: GNU AGPLv3");
     println("=================================================================\n");
     if (argc < 2) {
         println("Usage: ent8.exe <target.exe|target.dll|target.sys>");

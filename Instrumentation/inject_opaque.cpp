@@ -1,6 +1,43 @@
 #include "../Core/ent8_engine.hpp"
 #include "../Materialization/semantic_bridge.hpp"
 using namespace std;
+
+static void resolve_internal_branches(
+    vector<obfuscator::instruction_t>& jit,
+    int func_id)
+{
+    vector<uint32_t> offs(jit.size(), 0u);
+    uint32_t cur_off = 0u;
+    for (size_t i = 0; i < jit.size(); ++i) {
+        offs[i] = cur_off;
+        cur_off += jit[i].zyinstr.info.length;
+    }
+    for (size_t i = 0; i < jit.size(); ++i) {
+        if (!jit[i].isjmpcall || !jit[i].has_relative)
+            continue;
+        int64_t rel = 0;
+        if (jit[i].relative.size == 8)
+            rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+        else if (jit[i].relative.size == 32)
+            rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+        int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
+        for (size_t j = 0; j < jit.size(); ++j) {
+            if ((int64_t)offs[j] == target_off) {
+                jit[i].relative.target_func_id = func_id;
+                jit[i].relative.target_inst_id = jit[j].inst_id;
+                break;
+            }
+        }
+    }
+}
+
+static uint32_t modinv32_op(uint32_t m) {
+    uint32_t inv = 1u;
+    for (int i = 0; i < 5; ++i)
+        inv *= (2u - m * inv);
+    return inv;
+}
+
 bool obfuscator::insert_polynomial_opaque(
     vector<obfuscator::function_t>::iterator& func,
     vector<obfuscator::instruction_t>::iterator& instruction,
@@ -9,27 +46,25 @@ bool obfuscator::insert_polynomial_opaque(
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.size() < 3)
         return false;
-    ZydisRegister rd = dead_list[0];
-    ZydisRegister rs = dead_list[1];
-    ZydisRegister rl = dead_list[2];
-    auto asmrd = resolve_reg(rd);
-    auto asms = resolve_reg(rs);
-    auto asmrl = resolve_reg(rl);
+    auto asmrd = resolve_reg(dead_list[0]);
+    auto asms  = resolve_reg(dead_list[1]);
+    auto asmrl = resolve_reg(dead_list[2]);
     if (!asmrd.isValid() || !asms.isValid() || !asmrl.isValid())
         return false;
     if (!asmrd.isGpq() || !asms.isGpq() || !asmrl.isGpq())
         return false;
 
-    // Input-dependent number-theoretic opaque predicates seeded from runtime RSP
-    // (cannot be constant-folded by IDA/Ghidra/Binary Ninja):
-    //   v0: x*(x + 1) is always even -> ((x*(x+1)) & 1) == 0
-    //   v1: (2k+1)^2 - 1 is always divisible by 8 -> (((x|1)^2 - 1) & 7) == 0
-    //   v2: Collberg-Thomborson quadratic non-residue mod 8:
-    //       (7*x^2 - 1 - y^2) & 7 != 0 for ALL runtime integers x, y
+    // 6 runtime RSP-seeded number-theoretic and bitwise invariants (non-foldable):
+    //   v0: (x*(x+1)) & 1 == 0                      (consecutive product parity)
+    //   v1: (((x|1)^2 - 1) & 7) == 0                (odd square mod 8)
+    //   v2: ((7*x^2 - 1) - y^2) & 7 != 0            (Collberg-Thomborson QNR mod 8)
+    //   v3: (x^2 & 2) == 0                          (square mod 4 in {0,1}, never 2 or 3)
+    //   v4: ((x^2 + y^2) & 3) != 3                  (sum of two squares never 3 mod 4)
+    //   v5: ((x | y) - (x ^ y) - (x & y)) == 0      (64-bit bitwise-arithmetic identity)
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
-    const uint32_t variant = (uint32_t)rand() % 3u;
+    const uint32_t variant = (uint32_t)rand() % 6u;
 
     a.pushfq();
     a.push(asmrd);
@@ -50,7 +85,7 @@ bool obfuscator::insert_polynomial_opaque(
         a.test(asmrd, 7);
         a.jz(ok_lbl);
         a.ud2();
-    } else {
+    } else if (variant == 2u) {
         a.mov(asmrd, x86::rsp);
         a.mov(asms, asmrd);
         a.shr(asms, 3);
@@ -62,84 +97,97 @@ bool obfuscator::insert_polynomial_opaque(
         a.test(asmrd, 7);
         a.jnz(ok_lbl);
         a.ud2();
+    } else if (variant == 3u) {
+        a.mov(asmrd, x86::rsp);
+        a.ror(asmrd, (uint8_t)(1 + (rand() % 15)));
+        a.imul(asmrd, asmrd);
+        a.test(asmrd, 2);
+        a.jz(ok_lbl);
+        a.ud2();
+    } else if (variant == 4u) {
+        a.mov(asmrd, x86::rsp);
+        a.mov(asms, asmrd);
+        a.shr(asms, (uint8_t)(2 + (rand() % 12)));
+        a.imul(asmrd, asmrd);
+        a.imul(asms, asms);
+        a.add(asmrd, asms);
+        a.and_(asmrd, 3);
+        a.cmp(asmrd, 3);
+        a.jne(ok_lbl);
+        a.ud2();
+    } else {
+        uint32_t k = (uint32_t)rand() | 0x5A3C1235u;
+        a.mov(asmrd, x86::rsp);
+        a.mov(asms, asmrd);
+        a.ror(asms, (uint8_t)(3 + (rand() % 23)));
+        a.xor_(asms, (int32_t)k);
+        // asmrl = (x | y) - (x ^ y) - (x & y) == 0
+        a.mov(asmrl, asmrd);
+        a.or_(asmrl, asms);
+        a.xor_(asmrd, asms);
+        a.sub(asmrl, asmrd);
+        // recover x = (x^y)^y, then x & y
+        a.xor_(asmrd, asms);
+        a.and_(asmrd, asms);
+        a.sub(asmrl, asmrd);
+        a.test(asmrl, asmrl);
+        a.jz(ok_lbl);
+        a.ud2();
     }
     a.bind(ok_lbl);
     a.pop(asmrl);
     a.pop(asms);
     a.pop(asmrd);
     a.popfq();
+
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0)
         return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
-    // Resolve internal short branches inside the blob by exact byte offset so
-    // CFF, branch widening, and block shuffling preserve exact targets.
-    {
-        vector<uint32_t> offs(jit.size(), 0u);
-        uint32_t cur_off = 0u;
-        for (size_t i = 0; i < jit.size(); ++i) {
-            offs[i] = cur_off;
-            cur_off += jit[i].zyinstr.info.length;
-        }
-        for (size_t i = 0; i < jit.size(); ++i) {
-            if (!jit[i].isjmpcall || !jit[i].has_relative)
-                continue;
-            int64_t rel = 0;
-            if (jit[i].relative.size == 8)
-                rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-            else if (jit[i].relative.size == 32)
-                rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-            int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
-            for (size_t j = 0; j < jit.size(); ++j) {
-                if ((int64_t)offs[j] == target_off) {
-                    jit[i].relative.target_func_id = func->func_id;
-                    jit[i].relative.target_inst_id = jit[j].inst_id;
-                    break;
-                }
-            }
-        }
-    }
+    resolve_internal_branches(jit, func->func_id);
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;
 }
+
 bool obfuscator::insert_xor_chain_opaque(
     vector<obfuscator::function_t>::iterator& func,
     vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty() || dead_list.size() < 3)
+    if (dead_list.size() < 3)
         return false;
-    ZydisRegister rd = dead_list[0];
-    ZydisRegister rs = dead_list[1];
-    ZydisRegister rtt = dead_list[2];
-    auto asmrd = resolve_reg(rd);
-    auto asms = resolve_reg(rs);
-    auto asmrt = resolve_reg(rtt);
+    auto asmrd = resolve_reg(dead_list[0]);
+    auto asms  = resolve_reg(dead_list[1]);
+    auto asmrt = resolve_reg(dead_list[2]);
     if (!asmrd.isValid() || !asms.isValid() || !asmrt.isValid())
         return false;
     if (!asmrd.isGpq() || !asms.isGpq() || !asmrt.isGpq())
         return false;
-    uint64_t k1 = ((uint64_t)rand() << 32) | rand();
-    uint64_t k2 = ((uint64_t)rand() << 32) | rand();
-    uint64_t k3 = ((uint64_t)rand() << 32) | rand();
+    uint32_t k1 = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
+    uint32_t k2 = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
+    asmjit::Label ok_lbl = a.newLabel();
     a.pushfq();
     a.push(asmrd);
     a.push(asms);
     a.push(asmrt);
-    a.mov(asmrd, (int64_t)k1);
-    a.mov(asms, (int64_t)k2);
-    a.mov(asmrt, (int64_t)k3);
-    a.xor_(asmrd, asms);
+    // Runtime RSP-seeded canceling XOR/ADD chain with real conditional branch
+    a.mov(asmrd, x86::rsp);
+    a.mov(asms, asmrd);
+    a.mov(asmrt, (int32_t)k1);
     a.xor_(asmrd, asmrt);
-    a.xor_(asmrd, (int64_t)(k1 ^ k2 ^ k3));
-    a.test(asmrd, asmrd);
-    a.cmp(asmrd, 0);
+    a.add(asmrd, (int32_t)k2);
+    a.sub(asmrd, (int32_t)k2);
+    a.xor_(asmrd, asmrt);
+    a.cmp(asmrd, asms);
+    a.je(ok_lbl);
+    a.ud2();
+    a.bind(ok_lbl);
     a.pop(asmrt);
     a.pop(asms);
     a.pop(asmrd);
@@ -150,49 +198,22 @@ bool obfuscator::insert_xor_chain_opaque(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
-    // Resolve internal short branches inside the blob by exact byte offset so
-    // CFF, branch widening, and block shuffling preserve exact targets.
-    {
-        vector<uint32_t> offs(jit.size(), 0u);
-        uint32_t cur_off = 0u;
-        for (size_t i = 0; i < jit.size(); ++i) {
-            offs[i] = cur_off;
-            cur_off += jit[i].zyinstr.info.length;
-        }
-        for (size_t i = 0; i < jit.size(); ++i) {
-            if (!jit[i].isjmpcall || !jit[i].has_relative)
-                continue;
-            int64_t rel = 0;
-            if (jit[i].relative.size == 8)
-                rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-            else if (jit[i].relative.size == 32)
-                rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-            int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
-            for (size_t j = 0; j < jit.size(); ++j) {
-                if ((int64_t)offs[j] == target_off) {
-                    jit[i].relative.target_func_id = func->func_id;
-                    jit[i].relative.target_inst_id = jit[j].inst_id;
-                    break;
-                }
-            }
-        }
-    }
+    resolve_internal_branches(jit, func->func_id);
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;
 }
+
 bool obfuscator::insert_division_opaque(
     vector<obfuscator::function_t>::iterator& func,
     vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty() || dead_list.size() < 2)
+    if (dead_list.size() < 2)
         return false;
-    ZydisRegister rd = dead_list[0];
-    ZydisRegister rs = dead_list[1];
-    auto asmrd = resolve_reg(rd);
-    auto asms = resolve_reg(rs);
+    auto asmrd = resolve_reg(dead_list[0]);
+    auto asms  = resolve_reg(dead_list[1]);
     if (!asmrd.isValid() || !asms.isValid())
         return false;
     if (!asmrd.isGpq() || !asms.isGpq())
@@ -220,68 +241,45 @@ bool obfuscator::insert_division_opaque(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
-    // Resolve internal short branches inside the blob by exact byte offset so
-    // CFF, branch widening, and block shuffling preserve exact targets.
-    {
-        vector<uint32_t> offs(jit.size(), 0u);
-        uint32_t cur_off = 0u;
-        for (size_t i = 0; i < jit.size(); ++i) {
-            offs[i] = cur_off;
-            cur_off += jit[i].zyinstr.info.length;
-        }
-        for (size_t i = 0; i < jit.size(); ++i) {
-            if (!jit[i].isjmpcall || !jit[i].has_relative)
-                continue;
-            int64_t rel = 0;
-            if (jit[i].relative.size == 8)
-                rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-            else if (jit[i].relative.size == 32)
-                rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-            int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
-            for (size_t j = 0; j < jit.size(); ++j) {
-                if ((int64_t)offs[j] == target_off) {
-                    jit[i].relative.target_func_id = func->func_id;
-                    jit[i].relative.target_inst_id = jit[j].inst_id;
-                    break;
-                }
-            }
-        }
-    }
+    resolve_internal_branches(jit, func->func_id);
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;
 }
+
 bool obfuscator::insert_rotate_opaque(
     vector<obfuscator::function_t>::iterator& func,
     vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty() || dead_list.size() < 2)
+    if (dead_list.size() < 2)
         return false;
-    ZydisRegister rd = dead_list[0];
-    ZydisRegister rs = dead_list[1];
-    auto asmrd = resolve_reg(rd);
-    auto asms = resolve_reg(rs);
+    auto asmrd = resolve_reg(dead_list[0]);
+    auto asms  = resolve_reg(dead_list[1]);
     if (!asmrd.isValid() || !asms.isValid())
         return false;
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
-    uint8_t rot1 = (uint8_t)(rand() % 32 + 1);
-    uint8_t rot2 = (uint8_t)(rand() % 32 + 1);
+    uint8_t rot1 = (uint8_t)(1 + (rand() % 31));
+    uint32_t k = ((uint32_t)rand() << 16) ^ (uint32_t)rand() | 1u;
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
+    asmjit::Label ok_lbl = a.newLabel();
     a.pushfq();
     a.push(asmrd);
     a.push(asms);
-    a.mov(asmrd, (int64_t)0x123456789ABCDEF0);
-    a.mov(asms, (int64_t)0xFEDCBA9876543210);
+    // Runtime RSP-seeded mirrored rotate + XOR bijection
+    a.mov(asmrd, x86::rsp);
+    a.mov(asms, asmrd);
     a.ror(asmrd, rot1);
-    a.rol(asms, rot2);
-    a.xor_(asmrd, asms);
-    a.ror(asmrd, rot1);
-    a.rol(asms, rot2);
+    a.xor_(asmrd, (int32_t)k);
+    a.xor_(asmrd, (int32_t)k);
+    a.rol(asmrd, rot1);
     a.cmp(asmrd, asms);
+    a.je(ok_lbl);
+    a.ud2();
+    a.bind(ok_lbl);
     a.pop(asms);
     a.pop(asmrd);
     a.popfq();
@@ -291,91 +289,62 @@ bool obfuscator::insert_rotate_opaque(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
-    // Resolve internal short branches inside the blob by exact byte offset so
-    // CFF, branch widening, and block shuffling preserve exact targets.
-    {
-        vector<uint32_t> offs(jit.size(), 0u);
-        uint32_t cur_off = 0u;
-        for (size_t i = 0; i < jit.size(); ++i) {
-            offs[i] = cur_off;
-            cur_off += jit[i].zyinstr.info.length;
-        }
-        for (size_t i = 0; i < jit.size(); ++i) {
-            if (!jit[i].isjmpcall || !jit[i].has_relative)
-                continue;
-            int64_t rel = 0;
-            if (jit[i].relative.size == 8)
-                rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-            else if (jit[i].relative.size == 32)
-                rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-            int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
-            for (size_t j = 0; j < jit.size(); ++j) {
-                if ((int64_t)offs[j] == target_off) {
-                    jit[i].relative.target_func_id = func->func_id;
-                    jit[i].relative.target_inst_id = jit[j].inst_id;
-                    break;
-                }
-            }
-        }
-    }
+    resolve_internal_branches(jit, func->func_id);
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;
 }
+
 bool obfuscator::insert_advanced_opaque(
     vector<obfuscator::function_t>::iterator& func,
     vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
-    int choice = rand() % 3;
+    int choice = rand() % 4;
     switch (choice) {
-        case 0: return insert_polynomial_opaque(func, instruction, info);
-        case 1: return insert_xor_chain_opaque(func, instruction, info);
-        case 2: return insert_rotate_opaque(func, instruction, info);
+        case 0:
+        case 1: return insert_polynomial_opaque(func, instruction, info);
+        case 2: return insert_xor_chain_opaque(func, instruction, info);
+        case 3: return insert_rotate_opaque(func, instruction, info);
     }
     return false;
 }
+
 bool obfuscator::insert_opaque_predicate(
     vector<obfuscator::function_t>::iterator& func,
     vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty())
+    if (dead_list.size() < 2)
         return false;
-    ZydisRegister rd = dead_list[0];
-    ZydisRegister rs = info.live_in.first64(true);
-    if (rs == ZYDIS_REGISTER_NONE) rs = dead_list.size()
-        > 1 ? dead_list[1] : dead_list[0];
-    if (rs == ZYDIS_REGISTER_NONE)
-        return false;
-    if (rd == rs) {
-        for (auto r : info.live_in.all64(true)) {
-            if (r != rd) { rs = r; break; }
-        }
-        if (rs == rd)
-            return false;
-    }
-    if (rd == rs)
-        return false;
-    auto asmrd = resolve_reg(rd);
-    auto asms = resolve_reg(rs);
+    auto asmrd = resolve_reg(dead_list[0]);
+    auto asms  = resolve_reg(dead_list[1]);
     if (!asmrd.isValid() || !asms.isValid())
         return false;
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
-    int32_t magic1 = (int32_t)(rand() % 0x3FFFFF + 1);
-    int32_t magic2 = (int32_t)(rand() % 0x3FFFFF + 1);
+    uint32_t m = (((uint32_t)rand() << 16) ^ (uint32_t)rand()) | 1u;
+    if (m == 1u) m = 0x9E3779B1u;
+    uint32_t m_inv = modinv32_op(m);
+    uint32_t c = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
+    asmjit::Label ok_lbl = a.newLabel();
     a.pushfq();
     a.push(asmrd);
     a.push(asms);
-    a.mov(asmrd, (int64_t)magic1);
-    a.mov(asms, (int64_t)magic2);
-    a.add(asmrd, asms);
-    a.sub(asmrd, asms);
-    a.cmp(asmrd, (int64_t)magic1);
+    // Runtime RSP-seeded 32-bit modular-inverse affine round-trip predicate
+    a.mov(asmrd.r32(), x86::esp);
+    a.mov(asms.r32(), asmrd.r32());
+    a.imul(asmrd.r32(), asmrd.r32(), (int32_t)m);
+    a.add(asmrd.r32(), (int32_t)c);
+    a.sub(asmrd.r32(), (int32_t)c);
+    a.imul(asmrd.r32(), asmrd.r32(), (int32_t)m_inv);
+    a.cmp(asmrd.r32(), asms.r32());
+    a.je(ok_lbl);
+    a.ud2();
+    a.bind(ok_lbl);
     a.pop(asms);
     a.pop(asmrd);
     a.popfq();
@@ -385,33 +354,7 @@ bool obfuscator::insert_opaque_predicate(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
-    // Resolve internal short branches inside the blob by exact byte offset so
-    // CFF, branch widening, and block shuffling preserve exact targets.
-    {
-        vector<uint32_t> offs(jit.size(), 0u);
-        uint32_t cur_off = 0u;
-        for (size_t i = 0; i < jit.size(); ++i) {
-            offs[i] = cur_off;
-            cur_off += jit[i].zyinstr.info.length;
-        }
-        for (size_t i = 0; i < jit.size(); ++i) {
-            if (!jit[i].isjmpcall || !jit[i].has_relative)
-                continue;
-            int64_t rel = 0;
-            if (jit[i].relative.size == 8)
-                rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-            else if (jit[i].relative.size == 32)
-                rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-            int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
-            for (size_t j = 0; j < jit.size(); ++j) {
-                if ((int64_t)offs[j] == target_off) {
-                    jit[i].relative.target_func_id = func->func_id;
-                    jit[i].relative.target_inst_id = jit[j].inst_id;
-                    break;
-                }
-            }
-        }
-    }
+    resolve_internal_branches(jit, func->func_id);
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;

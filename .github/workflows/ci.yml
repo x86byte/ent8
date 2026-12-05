@@ -64,11 +64,11 @@ jobs:
           if errorlevel 1 exit /b 1
           build\bin\Release\ent8.exe ci_work\hello.exe
           if errorlevel 1 exit /b 1
-          if not exist ci_work\hello.ent.exe (
-            echo [ERROR] Expected ci_work\hello.ent.exe was not produced
+          if not exist ci_work\hello.ent8.exe (
+            echo [ERROR] Expected ci_work\hello.ent8.exe was not produced
             exit /b 1
           )
-          ci_work\hello.ent.exe > ci_work\obf.txt
+          ci_work\hello.ent8.exe > ci_work\obf.txt
           if errorlevel 1 exit /b 1
           fc /b ci_work\baseline.txt ci_work\obf.txt
           if errorlevel 1 (
@@ -81,7 +81,7 @@ jobs:
           if errorlevel 1 exit /b 1
           build\bin\Release\ent8.exe ci_work\taskmgr_cpp.exe
           if errorlevel 1 exit /b 1
-          ci_work\taskmgr_cpp.ent.exe > ci_work\taskmgr_obf.txt
+          ci_work\taskmgr_cpp.ent8.exe > ci_work\taskmgr_obf.txt
           if errorlevel 1 exit /b 1
           fc /b ci_work\taskmgr_base.txt ci_work\taskmgr_obf.txt
           if errorlevel 1 (
@@ -96,11 +96,24 @@ jobs:
           if errorlevel 1 exit /b 1
           build\bin\Release\ent8.exe ci_work\bench_dll_cpp.dll
           if errorlevel 1 exit /b 1
-          ci_work\bench_dll_host.exe ci_work\bench_dll_cpp.ent.dll > ci_work\dll_obf.txt
+          ci_work\bench_dll_host.exe ci_work\bench_dll_cpp.ent8.dll > ci_work\dll_obf.txt
           if errorlevel 1 exit /b 1
           fc /b ci_work\dll_base.txt ci_work\dll_obf.txt
           if errorlevel 1 (
             echo [ERROR] Obfuscated C++ DLL output did not match baseline
+            exit /b 1
+          )
+          cl /nologo /std:c++20 /EHsc /Zi /O2 /Gy /MD tests\bench_realworld_cpp.cpp /Fe:ci_work\realworld_cpp.exe /Fo:ci_work\realworld_cpp.obj /Fd:ci_work\realworld_cpp.pdb /link /DEBUG:FULL /OPT:REF /OPT:ICF /PDB:ci_work\realworld_cpp.pdb
+          if errorlevel 1 exit /b 1
+          ci_work\realworld_cpp.exe > ci_work\rw_base.txt
+          if errorlevel 1 exit /b 1
+          build\bin\Release\ent8.exe ci_work\realworld_cpp.exe
+          if errorlevel 1 exit /b 1
+          ci_work\realworld_cpp.ent8.exe > ci_work\rw_obf.txt
+          if errorlevel 1 exit /b 1
+          fc /b ci_work\rw_base.txt ci_work\rw_obf.txt
+          if errorlevel 1 (
+            echo [ERROR] Obfuscated C++ Real-World benchmark output did not match baseline
             exit /b 1
           )
 

@@ -6,6 +6,7 @@
 #include <set>
 #include <chrono>
 #include <algorithm>
+#include <random>
 #include <string>
 #include <intrin.h>
 #include <eh.h>
@@ -913,6 +914,85 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
     }
     dbg_log("[dbg] emit_textx_pdata: added %u .textx entries (NULL UNWIND_INFO)\n",
            textx_count);
+    // Emit standalone realistic decoy x64 functions at the tail of .textx and
+    // register valid .pdata RUNTIME_FUNCTION entries so static disassemblers
+    // (IDA/Ghidra/Binary Ninja) discover convincing cross-calling decoy bodies.
+    {
+        mt19937 decoy_rng(random_device{}());
+        uint32_t cursor = (total_size_used + 15u) & ~15u;
+        uint32_t sec_limit = sec_code->SizeOfRawData;
+        vector<uint32_t> decoy_rvas;
+        constexpr int kNumDecoys = 24;
+        int emitted_decoys = 0;
+        for (int di = 0; di < kNumDecoys; ++di) {
+            asmjit::CodeHolder ch;
+            ch.init(rt.environment());
+            x86::Assembler a(&ch);
+            asmjit::Label loop_lbl = a.newLabel();
+            asmjit::Label alt_lbl  = a.newLabel();
+            asmjit::Label done_lbl = a.newLabel();
+
+            uint32_t k1 = decoy_rng() | 1u;
+            uint32_t k2 = decoy_rng();
+            uint8_t  r1 = (uint8_t)(1u + (decoy_rng() % 31u));
+            uint32_t iters = 8u + (decoy_rng() % 25u);
+
+            a.push(x86::rbp);
+            a.mov(x86::rbp, x86::rsp);
+            a.sub(x86::rsp, 0x30);
+            a.mov(x86::rax, x86::rcx);
+            a.xor_(x86::rax, (int32_t)k2);
+            a.mov(x86::r10d, (int32_t)iters);
+            a.bind(loop_lbl);
+            a.test(x86::r10d, x86::r10d);
+            a.jz(done_lbl);
+            a.mov(x86::r11, x86::rax);
+            a.ror(x86::r11, r1);
+            a.imul(x86::eax, x86::eax, (int32_t)k1);
+            a.test(x86::r10d, 1);
+            a.jz(alt_lbl);
+            a.xor_(x86::rax, x86::r11);
+            a.add(x86::rax, x86::rdx);
+            a.jmp(done_lbl);
+            a.bind(alt_lbl);
+            a.sub(x86::rax, x86::r11);
+            a.xor_(x86::rax, (int32_t)(k1 ^ k2));
+            a.dec(x86::r10d);
+            a.jnz(loop_lbl);
+            a.bind(done_lbl);
+            if (!decoy_rvas.empty() && (di % 3 == 2)) {
+                // Emit a real relative CALL to an earlier decoy function
+                uint32_t cur_rva  = sec_code->VirtualAddress + cursor;
+                uint32_t call_off = (uint32_t)ch.textSection()->buffer().size();
+                uint32_t tgt_rva  = decoy_rvas[decoy_rng() % decoy_rvas.size()];
+                int32_t  rel32    = (int32_t)(tgt_rva - (cur_rva + call_off + 5u));
+                uint8_t  call_ins[5] = { 0xE8, 0, 0, 0, 0 };
+                memcpy(call_ins + 1, &rel32, 4);
+                a.embed(call_ins, 5);
+            }
+            a.add(x86::rsp, 0x30);
+            a.pop(x86::rbp);
+            a.ret();
+
+            const auto& cbuf = ch.textSection()->buffer();
+            uint32_t fsz = (uint32_t)cbuf.size();
+            if (fsz == 0 || cursor + fsz > sec_limit)
+                break;
+            uint32_t begin_rva = sec_code->VirtualAddress + cursor;
+            uint32_t end_rva   = begin_rva + fsz;
+            if (end_rva > buf_size)
+                break;
+            memcpy(buf + begin_rva, cbuf.data(), fsz);
+            entries.push_back({ begin_rva, end_rva, null_unwind_rva });
+            decoy_rvas.push_back(begin_rva);
+            cursor = (cursor + fsz + 15u) & ~15u;
+            ++emitted_decoys;
+        }
+        if (cursor > total_size_used)
+            total_size_used = cursor;
+        dbg_log("[dbg] emit_textx_pdata: emitted %d standalone decoy functions\n",
+                emitted_decoys);
+    }
     sort(entries.begin(), entries.end(),
               [](const PdataEntry& a, const PdataEntry& b) {
                   return a.begin_rva < b.begin_rva;

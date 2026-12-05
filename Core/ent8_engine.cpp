@@ -134,6 +134,10 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     auto*    fh      = &nt->FileHeader;
 
     const uint32_t orig_ep = opt->AddressOfEntryPoint;
+    if (orig_ep == 0) {
+        dbg_log("[dbg] AddressOfEntryPoint is 0 (/NOENTRY image) — skipping entry trampoline\n");
+        return;
+    }
 
     /* ---- Multi-layer coupled key schedule (derived from DISTINCT PE fields) -- */
     const uint32_t k1 = _rotl(opt->SizeOfStackCommit, 7);      // key-schedule seed A
@@ -656,13 +660,15 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
     {
         auto* fh  = &nt_hdr->FileHeader;
         auto* opt = &nt_hdr->OptionalHeader;
+        const bool is_dll = (fh->Characteristics & IMAGE_FILE_DLL) != 0;
         fh->Characteristics &= ~(uint16_t)0x1000u;
-        constexpr uint16_t kClearDll =
+        uint16_t kClearDll =
             0x0080u
           | 0x4000u
-          | 0x0200u
-          | 0x0040u
-          | 0x0020u;
+          | 0x0200u;
+        if (!is_dll) {
+            kClearDll |= 0x0040u | 0x0020u;
+        }
         opt->DllCharacteristics &= ~kClearDll;
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_SECURITY) {
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress = 0;
@@ -677,8 +683,56 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size            = 0;
         }
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
-            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress = 0;
-            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size            = 0;
+            if (!is_dll) {
+                opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress = 0;
+                opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size            = 0;
+            } else {
+                // Keep .reloc live for DLLs so LoadLibrary can relocate the image
+                // to any base address, but neutralize entries pointing into
+                // relocated/poisoned .text function bodies.
+                auto* txt_sec = pe->section(".text");
+                uint32_t rel_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
+                uint32_t rel_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+                auto*    buf     = pe->buffer()->data();
+                uint32_t bsz     = (uint32_t)pe->buffer()->size();
+                if (txt_sec && rel_rva && rel_sz && rel_rva + rel_sz <= bsz) {
+                    vector<pair<uint32_t, uint32_t>> poisoned;
+                    for (const auto& fn : functions) {
+                        if (fn.has_jumptables || fn.offset == (uint32_t)-1 || fn.instructions.empty())
+                            continue;
+                        uint32_t s = txt_sec->VirtualAddress + fn.offset;
+                        uint32_t e = s + fn.size;
+                        poisoned.emplace_back(s, e);
+                    }
+                    uint32_t pos = 0;
+                    int neutralized = 0;
+                    while (pos + sizeof(IMAGE_BASE_RELOCATION) <= rel_sz) {
+                        auto* blk = reinterpret_cast<IMAGE_BASE_RELOCATION*>(buf + rel_rva + pos);
+                        if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
+                            pos + blk->SizeOfBlock > rel_sz)
+                            break;
+                        uint32_t count = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
+                        auto* entries = reinterpret_cast<uint16_t*>(blk + 1);
+                        for (uint32_t ei = 0; ei < count; ++ei) {
+                            uint16_t val = entries[ei];
+                            uint16_t typ = val >> 12;
+                            if (typ == IMAGE_REL_BASED_ABSOLUTE)
+                                continue;
+                            uint32_t rva = blk->VirtualAddress + (val & 0x0FFFu);
+                            for (const auto& pr : poisoned) {
+                                if (rva >= pr.first && rva < pr.second) {
+                                    entries[ei] = 0; // IMAGE_REL_BASED_ABSOLUTE (no-op)
+                                    ++neutralized;
+                                    break;
+                                }
+                            }
+                        }
+                        pos += blk->SizeOfBlock;
+                    }
+                    dbg_log("[dbg] DLL .reloc preserved (%d poisoned .text entries neutralized)\n",
+                            neutralized);
+                }
+            }
         }
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
             uint32_t lc_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;

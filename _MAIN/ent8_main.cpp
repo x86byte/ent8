@@ -113,7 +113,7 @@ int main(int argc, char* argv[]) {
         obf.run(sec_code, sec_keys, sec_stub, true);
         auto ext      = filesystem::path(binary_path).extension().string();
         auto stem     = filesystem::path(binary_path).replace_extension().string();
-        auto out_path = stem + ".obf" + ext;
+        auto out_path = stem + ".ent" + ext;
         dbg_log(MSG_DBG "saving output PE to '%s' (obfuscated_size=%u bytes)...\n",
                 out_path.c_str(), obf.get_added_size());
         fflush(stdout);

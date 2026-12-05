@@ -2,7 +2,7 @@
 
 ## What does ent8 do?
 
-ent8 is a Bin2Bin protection engine for 64-bit Windows PE binaries (`.exe`, `.dll`, `.sys`). It transforms compiled x64 machine code directly without requiring source code changes and writes `<name>.obf.<ext>` alongside the input file.
+ent8 is a Bin2Bin obfuscator for 64-bit Windows PE binaries (`.exe`, `.dll`, `.sys`). It transforms compiled x64 machine code directly without requiring source code changes and writes `<name>.ent.<ext>` alongside the input file.
 
 ## What architectures and formats are supported?
 

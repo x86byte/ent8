@@ -6,7 +6,7 @@ ent8 applies layered binary-to-binary transforms across control flow, algebraic 
 
 ### Control Flow Flattening (`Instrumentation/ctrl_flatten.cpp`)
 
-Splits each function into CFG-aware basic blocks, shuffles their order with a `random_device`-seeded `mt19937`, and routes transitions through a central dispatcher. Each block receives a unique random 32-bit state token masked by a per-function XOR key (`xor disp_reg, mask` at the dispatcher entry), eliminating sequential `0, 1, 2...` state constants.
+Splits each function into CFG-aware basic blocks, shuffles their order with a `random_device`-seeded `mt19937`, and routes transitions through a central dispatcher protected by an overlapping anti-disassembly desync header. Each block receives a unique random 32-bit state token encoded with a per-function 4-stage bijective ARX and odd-multiply cipher (`encode(t) = ((rotl32(t, r) ^ k1) * m) ^ k2`, decoded at the dispatcher via `xor k2; imul m_inv; xor k1; ror r`), mixed with shuffled decoy dispatcher cases that target random real blocks with unused tokens and terminated by a `ud2` sentinel.
 
 ### Basic Block Shuffling (`Instrumentation/block_shuffle.cpp`)
 
@@ -59,7 +59,7 @@ Encodes immediate operands of `mov reg, imm` using randomized invertible bijecti
 
 ## Anti-Disassembly and Anti-Analysis
 
-- `Instrumentation/anti_disasm.cpp`: injects short jump-over-trap blobs (`CC`, `F1`, `0F 0B`, `EB FE`, fake calls) after `0xFF` opcodes and splices multi-byte NOPs and control-flow noise.
+- `Instrumentation/anti_disasm.cpp`: emits atomic, flag-neutral and stack-neutral recursive-descent anti-disassembly gadgets, including complementary conditional-branch overlapping-instruction desyncs (`jcc`/`jncc` over rogue `0xE8`, `0xE9`, `0x68`, `0x48 0xB8`, `0x0F 0x84`, `0xFF 0x25`, `0x81 0xEC`, and `0xC2 0x10` prefixes), dual-stage nested desync pyramids, mid-instruction overlapping jumps, fake stack-frame corruption traps to break decompiler stack-pointer analysis, fake call/IAT desyncs, and multi-byte segment-prefixed NOPs.
 - `Instrumentation/anti_analysis.cpp`: injects register-confusion chains, polymorphic filler, and fake call-graph stubs using dead registers.
 - `Instrumentation/instr_interleave.cpp`: interleaves flag-preserving register operations before `mov` instructions (wrapped in `pushfq`/`popfq`, excluding `RSP`).
 - `Instrumentation/junk_fragments.cpp` and `Instrumentation/inject_dead.cpp`: injects dead-register computations, integrity-check decoys, and serializing fences (`SFENCE`, `LFENCE`, `MFENCE`).

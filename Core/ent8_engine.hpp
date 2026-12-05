@@ -150,6 +150,7 @@ private:
      bool mba_mutate_or(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
      bool mba_mutate_add(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
      bool mba_mutate_sub(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
+     bool mba_mutate_imul(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
      bool inject_dead_code(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction, const InstrInfo& ii);
     bool obfuscate_loop_instr(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction, const InstrInfo& ii);
     bool insert_opaque_predicate(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction, const InstrInfo& ii);

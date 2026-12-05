@@ -1437,6 +1437,11 @@ int cnt_fns_done    = 0;
                 && OBF_GATE(2))
                 if (mba_mutate_or(func, ins))
                     ++cnt_mba_ops;
+            if (func->mutateobf
+                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_IMUL
+                && OBF_GATE(2))
+                if (mba_mutate_imul(func, ins))
+                    ++cnt_mba_ops;
             // NEW transforms (disabled for testing)
             if (func->antidisassembly && OBF_GATE(8))
                 if (splice_junk(func, ins))

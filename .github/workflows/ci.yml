@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.config }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [Release, Debug]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+
+      - name: Build ent8 (${{ matrix.config }})
+        shell: pwsh
+        run: |
+          cmake --build build --config ${{ matrix.config }} --parallel
+
+      - name: Verify ent8 CLI banner
+        shell: pwsh
+        run: |
+          $exe = "build\bin\${{ matrix.config }}\ent8.exe"
+          if (-not (Test-Path $exe)) {
+            throw "Missing built binary: $exe"
+          }
+          & $exe
+
+      - name: End-to-end smoke test (hello.cpp)
+        if: matrix.config == 'Release'
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%i"
+          if not defined VSDIR (
+            echo [ERROR] Could not locate Visual Studio installation via vswhere
+            exit /b 1
+          )
+          call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" amd64
+          if errorlevel 1 exit /b 1
+          mkdir ci_work
+          cl /Zi /O2 /Gy /MT tests\hello.cpp /Fe:ci_work\hello.exe /Fo:ci_work\hello.obj /Fd:ci_work\hello.pdb /link /DEBUG:FULL /OPT:REF /OPT:ICF /PDB:ci_work\hello.pdb
+          if errorlevel 1 exit /b 1
+          ci_work\hello.exe > ci_work\baseline.txt
+          if errorlevel 1 exit /b 1
+          build\bin\Release\ent8.exe ci_work\hello.exe
+          if errorlevel 1 exit /b 1
+          if not exist ci_work\hello.obf.exe (
+            echo [ERROR] Expected ci_work\hello.obf.exe was not produced
+            exit /b 1
+          )
+          ci_work\hello.obf.exe > ci_work\obf.txt
+          if errorlevel 1 exit /b 1
+          fc /b ci_work\baseline.txt ci_work\obf.txt
+          if errorlevel 1 (
+            echo [ERROR] Obfuscated output did not match baseline
+            exit /b 1
+          )
+
+      - name: Upload Release artifact
+        if: matrix.config == 'Release' && github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ent8-windows-x64-release
+          path: build/bin/Release/ent8.exe
+          retention-days: 7

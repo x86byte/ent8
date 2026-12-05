@@ -1,0 +1,17 @@
+# Default owner for all files in the repository
+* @x86byte
+
+# Core and binary transformation components
+/_MAIN/ @x86byte
+/Core/ @x86byte
+/PE/ @x86byte
+/Materialization/ @x86byte
+/Instrumentation/ @x86byte
+/Utils/ @x86byte
+
+# Build, CI, security, and repository governance
+/CMakeLists.txt @x86byte
+/CMakePresets.json @x86byte
+/.github/ @x86byte
+/SECURITY.md @x86byte
+/MAINTAINERS.md @x86byte

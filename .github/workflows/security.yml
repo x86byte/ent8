@@ -1,0 +1,80 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  supply-chain-and-hygiene:
+    name: Dependency Pinning & Secret Hygiene
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify CMake FetchContent dependencies are pinned
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -En 'GIT_TAG[[:space:]]+(main|master|HEAD|latest)\b' CMakeLists.txt; then
+            echo "ERROR: Unpinned floating GIT_TAG found in CMakeLists.txt"
+            exit 1
+          fi
+          echo "All FetchContent GIT_TAG entries are pinned."
+
+      - name: Scan tracked files for accidental secrets or private keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          PATTERNS='(-----BEGIN (RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}|AKIA[0-9A-Z]{16})'
+          if git grep -En "$PATTERNS" -- ':!.github/workflows/security.yml'; then
+            echo "ERROR: Potential secret or private key material detected in tracked files"
+            exit 1
+          fi
+          echo "No secret patterns detected."
+
+      - name: Verify governance and security files exist
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in SECURITY.md MAINTAINERS.md .github/CODEOWNERS .github/PULL_REQUEST_TEMPLATE.md; do
+            test -s "$f" || { echo "ERROR: Missing or empty $f"; exit 1; }
+          done
+          echo "Governance files verified."
+
+  static-analysis:
+    name: C++ Static Analysis (cppcheck)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install cppcheck
+        run: sudo apt-get update && sudo apt-get install -y cppcheck
+
+      - name: Run cppcheck on source tree
+        run: |
+          cppcheck \
+            --enable=warning,performance,portability \
+            --inconclusive \
+            --std=c++20 \
+            --suppress=missingIncludeSystem \
+            --suppress=missingInclude \
+            --suppress=unmatchedSuppression \
+            --inline-suppr \
+            --error-exitcode=0 \
+            _MAIN Core PE Materialization Instrumentation Utils

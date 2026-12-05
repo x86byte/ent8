@@ -19,12 +19,12 @@ Output: `my_program.obf.exe`
 
 ### Rust
 
-**Status: Partially supported — known stability issues**
+**Status: Supported (MSVC target)**
 
 Compile with the MSVC target and debug info:
 
 ```bash
-rustc -g my_program.rs -o my_program.exe --edition 2021 --target x86_64-pc-windows-msvc
+rustc -g -O my_program.rs -o my_program.exe --edition 2021 --target x86_64-pc-windows-msvc
 ```
 
 Or with Cargo (in `Cargo.toml`):
@@ -41,26 +41,9 @@ ent8.exe target\release\my_program.exe
 
 Rust with the MSVC target produces PDB files natively via `rustc -g`. The GNU target (`x86_64-pc-windows-gnu`) uses DWARF debug info which is not supported by ent8.
 
-**Be careful — Rust is not C/C++.**
+Because Rust statically links `core`/`alloc`/`std` into the executable, a Rust binary contains many more functions than a dynamically-linked C++ binary, including LLVM PC-relative jump tables (`lea + movsxd + add + jmp reg`) and unwinding metadata. `ent8` automatically detects LLVM indirect jump tables, preserves exception-handler functions and original `UNWIND_INFO` for relocated `.textx` frames, and enables safe transform gating for large/complex Rust functions.
 
-Rust binaries can crash after obfuscation. This does not happen with C/C++ binaries — the exact same algorithm written in C with MSVC obfuscates and runs correctly every time. The reason is simple: Rust is not C/C++.
-
-When you write C/C++, the compiler calls `printf` or `std::cout` for output. Those live inside `msvcrt.dll` and `vcruntime140.dll` — system DLLs that are **imported**, not embedded. ent8 never touches them. The formatting code stays intact, the binary works.
-
-Rust does not work this way. Rust statically links its entire standard library into your binary. Every `println!`, every `format!`, every `Display` impl for every type — it is all baked into your `.exe`. A simple `println!("{}", my_float)` pulls in hundreds of formatting functions from `core::fmt` and `core::flt2dec` — complex library code with hundreds of basic blocks, deep loops, and intricate control flow. ent8 sees 400+ functions in a basic Rust binary (vs 5-50 in a typical C++ binary) and obfuscates all of them. It does not know which functions are yours and which are library internals. It treats them all the same.
-
-**What this means in practice:**
-- C/C++ binary: ~10-50 user functions + CRT in DLL = safe, only your code gets obfuscated
-- Rust binary: ~10-50 user functions + **400+ stdlib functions in the same binary** = library code gets obfuscated too, and some of it breaks
-
-**What works:** Integer formatting, string operations, loops, math, heap allocation, all basic logic — tested and verified.
-
-**What breaks:** Float formatting via `Display` for `f32`/`f64`. The `core::fmt` internals are complex LLVM-generated code that ent8's transforms (especially opaque predicates and control flow flattening) can corrupt due to differences between MSVC and LLVM code generation patterns. This persists even with `-C panic=abort`, proving it is not about unwinding or exceptions.
-
-**If you need to protect Rust code, be careful:**
-1. Test every binary after obfuscation — do not assume it works
-2. Avoid `Display`/`Debug` formatting for floats — cast to integers first
-3. Or compile the critical parts in C/C++ instead and link them into your Rust project
+Verified on Rust MSVC (`rustc 1.100.1`): integer math/hashing, `Vec`/`BTreeMap`/`HashMap`/`String`, multi-arm `match` jump tables, `f64` math and `Display` float formatting (`println!("{:.6}")`), `-C panic=abort`, and `std::panic::catch_unwind`.
 
 ### C# / .NET
 
@@ -130,7 +113,7 @@ ent8.exe my_program.exe
 | Language | PDB Support | ent8 Status | Notes |
 |----------|-------------|-------------|-------|
 | C / C++ (MSVC) | Native | Fully supported | Primary target — tested and verified |
-| Rust (MSVC) | Native | Partial | Float formatting crashes — stdlib is static-linked and obfuscated |
+| Rust (MSVC) | Native | Supported | LLVM jump tables, float formatting, and `catch_unwind` verified |
 | Rust (GNU) | DWARF | Not supported | Use MSVC target instead |
 | C# / .NET | N/A | Not supported | IL bytecode, not native x64 |
 | Go | DWARF only | Partial | Needs external PDB generation |

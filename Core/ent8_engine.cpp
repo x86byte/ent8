@@ -223,8 +223,57 @@ bool obfuscator::resolve_va_to_instr(uint64_t va,
 }
 void obfuscator::mark_dispatch_tables() {
     const uint64_t image_base = (uint64_t)pe->buffer()->data();
+    auto* txt = pe->section(".text");
+    auto* opt = &pe->nt()->OptionalHeader;
+    const uint32_t buf_size = (uint32_t)pe->buffer()->size();
+
+    // Collect RVAs of functions whose original .pdata UNWIND_INFO carries an
+    // exception or termination handler (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER).
+    // Relocating such functions without rewriting compiler-specific EH tables
+    // (C++ FuncInfo / TryBlockMap / IPtoStateMap) corrupts try/catch unwinding.
+    unordered_set<uint32_t> eh_func_rvas;
+    if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+        const uint32_t pdata_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
+        const uint32_t pdata_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+        if (pdata_rva && pdata_sz) {
+            const uint32_t n = pdata_sz / 12u;
+            for (uint32_t i = 0; i < n; ++i) {
+                if (pdata_rva + i * 12u + 12u > buf_size)
+                    break;
+                auto* e = reinterpret_cast<const uint32_t*>(pe->buffer()->data() + pdata_rva + i * 12u);
+                uint32_t begin_rva  = e[0];
+                uint32_t unwind_rva = e[2] & ~1u;
+                if (begin_rva == 0 || unwind_rva == 0 || unwind_rva + 4u > buf_size)
+                    continue;
+                uint8_t flags = pe->buffer()->data()[unwind_rva] >> 3;
+                if (flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER))
+                    eh_func_rvas.insert(begin_rva);
+            }
+        }
+    }
+
     for (auto& fn : functions) {
+        if (txt && eh_func_rvas.count(txt->VirtualAddress + fn.offset)) {
+            fn.has_jumptables = true;
+            continue;
+        }
         for (const auto& ins : fn.instructions) {
+            // Detect LLVM / Rust / Clang / MSVC indirect jump tables:
+            //   - jmp reg  (e.g. LLVM lea rbx,[table]; movsxd rdx,[rbx+idx*4]; add rdx,rbx; jmp rdx)
+            //   - jmp [base + idx*scale + disp] (any non-RIP-relative memory jmp)
+            if (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP &&
+                ins.zyinstr.info.operand_count_visible >= 1) {
+                const auto& op0 = ins.zyinstr.operands[0];
+                if (op0.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                    fn.has_jumptables = true;
+                    break;
+                }
+                if (op0.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                    op0.mem.base != ZYDIS_REGISTER_RIP) {
+                    fn.has_jumptables = true;
+                    break;
+                }
+            }
             if (!ins.has_relative || ins.isjmpcall || ins.relative.size != 32)
                 continue;
             uint64_t ea = ins.runtime_address
@@ -726,7 +775,12 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
     }
     dbg_log("[dbg] emit_textx_pdata: loaded %zu original .pdata entries\n",
            orig_unwind.size());
-    uint32_t null_unwind_rva = sec_stub->VirtualAddress + 40;
+    // Reserve the first 256 bytes of .rsdata for the entry decryptor stub
+    // (inject_entry_trampoline writes ~60 bytes at offset 0) so null_unwind_rva
+    // and the merged .pdata table never collide with stub code.
+    constexpr uint32_t kNullUnwindOffset = 256u;
+    constexpr uint32_t kPdataOffset      = 264u;
+    uint32_t null_unwind_rva = sec_stub->VirtualAddress + kNullUnwindOffset;
     if (null_unwind_rva + 4 > buf_size) {
         println("[warn] emit_textx_pdata: no space for null UNWIND_INFO — skipped");
         return;
@@ -774,7 +828,13 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
                            + (uint32_t)last_i.zyinstr.info.length;
         if (begin_rva < sec_code->VirtualAddress ||
             end_rva   > sec_code->VirtualAddress + sec_code->SizeOfRawData) continue;
-        entries.push_back({begin_rva, end_rva, null_unwind_rva});
+        uint32_t unwind_rva = null_unwind_rva;
+        if (txt) {
+            auto uit = orig_unwind.find(txt->VirtualAddress + fn.offset);
+            if (uit != orig_unwind.end() && uit->second != 0)
+                unwind_rva = uit->second;
+        }
+        entries.push_back({begin_rva, end_rva, unwind_rva});
         ++textx_count;
     }
     dbg_log("[dbg] emit_textx_pdata: added %u .textx entries (NULL UNWIND_INFO)\n",
@@ -783,9 +843,9 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
               [](const PdataEntry& a, const PdataEntry& b) {
                   return a.begin_rva < b.begin_rva;
               });
-    uint32_t pdata_rva = sec_stub->VirtualAddress + 48;
-    uint32_t max_cap   = (sec_stub->SizeOfRawData > 48)
-                       ? (sec_stub->SizeOfRawData - 48) / 12 : 0;
+    uint32_t pdata_rva = sec_stub->VirtualAddress + kPdataOffset;
+    uint32_t max_cap   = (sec_stub->SizeOfRawData > kPdataOffset)
+                       ? (sec_stub->SizeOfRawData - kPdataOffset) / 12 : 0;
     if (max_cap == 0) {
         println("[warn] emit_textx_pdata: no space in .rsdata — skipped");
         return;

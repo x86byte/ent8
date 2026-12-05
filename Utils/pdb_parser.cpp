@@ -25,18 +25,26 @@ struct codeviewInfo_t {
 };
 
 static string find_pdb_path(PeFile* pe) {
-    auto debug_directory = pe->nt()->OptionalHeader
-                              .DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG]
-                              .VirtualAddress;
-    if (debug_directory) {
-        for (auto* cur = reinterpret_cast<IMAGE_DEBUG_DIRECTORY*>(
-                             pe->raw_buffer()->data() + debug_directory);
-             cur->SizeOfData; ++cur)
-        {
-            if (cur->Type != IMAGE_DEBUG_TYPE_CODEVIEW)
+    const auto& dbg_dir = pe->nt()->OptionalHeader
+                              .DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+    const uint32_t debug_directory = dbg_dir.VirtualAddress;
+    const uint32_t debug_size      = dbg_dir.Size;
+    const size_t   img_size        = pe->buffer()->size();
+    const size_t   raw_size        = pe->raw_buffer()->size();
+    if (debug_directory && debug_size >= sizeof(IMAGE_DEBUG_DIRECTORY) &&
+        debug_directory + debug_size <= img_size) {
+        const size_t count = debug_size / sizeof(IMAGE_DEBUG_DIRECTORY);
+        const auto* dirs = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(
+            pe->buffer()->data() + debug_directory);
+        for (size_t i = 0; i < count; ++i) {
+            if (dirs[i].Type != IMAGE_DEBUG_TYPE_CODEVIEW)
                 continue;
-            auto* cv = reinterpret_cast<codeviewInfo_t*>(
-                           pe->raw_buffer()->data() + cur->PointerToRawData);
+            if (dirs[i].PointerToRawData == 0 ||
+                dirs[i].SizeOfData <= offsetof(codeviewInfo_t, PdbFileName) ||
+                static_cast<size_t>(dirs[i].PointerToRawData) + dirs[i].SizeOfData > raw_size)
+                continue;
+            const auto* cv = reinterpret_cast<const codeviewInfo_t*>(
+                pe->raw_buffer()->data() + dirs[i].PointerToRawData);
             if (filesystem::exists(cv->PdbFileName))
                 return cv->PdbFileName;
         }
@@ -89,6 +97,21 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
         const PDB::CoalescedMSFStream symbolRecordStream =
             dbiStream.CreateSymbolRecordStream(rawPdbFile);
 
+        // Resolve the 1-based section index of .text so symbols belonging to
+        // other sections are never treated as .text offsets.
+        uint16_t text_section_index = 1u;
+        {
+            auto* nt = pe_->nt();
+            auto* sh = IMAGE_FIRST_SECTION(nt);
+            for (uint16_t s = 0; s < nt->FileHeader.NumberOfSections; ++s) {
+                if (strncmp(reinterpret_cast<const char*>(sh[s].Name), ".text", 5) == 0 &&
+                    (sh[s].Name[5] == '\0' || sh[s].Name[5] == '$')) {
+                    text_section_index = static_cast<uint16_t>(s + 1u);
+                    break;
+                }
+            }
+        }
+
         unordered_set<uint32_t> seen_offsets;
 
         {
@@ -105,29 +128,34 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                 moduleSymbolStream.ForEachSymbol(
                     [&](const PDB::CodeView::DBI::Record* record) {
                         const char* name = nullptr;
+                        uint16_t segment = 0u;
                         uint32_t offset = 0u;
                         uint32_t size = 0u;
 
                         auto kind = record->header.kind;
                         if (kind == PDB::CodeView::DBI::SymbolRecordKind::S_LPROC32) {
-                            name   = record->data.S_LPROC32.name;
-                            offset = record->data.S_LPROC32.offset;
-                            size   = record->data.S_LPROC32.codeSize;
+                            name    = record->data.S_LPROC32.name;
+                            segment = record->data.S_LPROC32.section;
+                            offset  = record->data.S_LPROC32.offset;
+                            size    = record->data.S_LPROC32.codeSize;
                         } else if (kind == PDB::CodeView::DBI::SymbolRecordKind::S_GPROC32) {
-                            name   = record->data.S_GPROC32.name;
-                            offset = record->data.S_GPROC32.offset;
-                            size   = record->data.S_GPROC32.codeSize;
+                            name    = record->data.S_GPROC32.name;
+                            segment = record->data.S_GPROC32.section;
+                            offset  = record->data.S_GPROC32.offset;
+                            size    = record->data.S_GPROC32.codeSize;
                         } else if (kind == PDB::CodeView::DBI::SymbolRecordKind::S_LPROC32_ID) {
-                            name   = record->data.S_LPROC32_ID.name;
-                            offset = record->data.S_LPROC32_ID.offset;
-                            size   = record->data.S_LPROC32_ID.codeSize;
+                            name    = record->data.S_LPROC32_ID.name;
+                            segment = record->data.S_LPROC32_ID.section;
+                            offset  = record->data.S_LPROC32_ID.offset;
+                            size    = record->data.S_LPROC32_ID.codeSize;
                         } else if (kind == PDB::CodeView::DBI::SymbolRecordKind::S_GPROC32_ID) {
-                            name   = record->data.S_GPROC32_ID.name;
-                            offset = record->data.S_GPROC32_ID.offset;
-                            size   = record->data.S_GPROC32_ID.codeSize;
+                            name    = record->data.S_GPROC32_ID.name;
+                            segment = record->data.S_GPROC32_ID.section;
+                            offset  = record->data.S_GPROC32_ID.offset;
+                            size    = record->data.S_GPROC32_ID.codeSize;
                         }
 
-                        if (!name || offset == 0u)
+                        if (!name || segment != text_section_index || offset == 0u)
                             return;
 
                         if (seen_offsets.count(offset))
@@ -159,6 +187,8 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                      PDB_AS_UNDERLYING(PDB::CodeView::DBI::PublicSymbolFlags::Function)) == 0u)
                     continue;
 
+                if (record->data.S_PUB32.section != text_section_index)
+                    continue;
                 uint32_t offset = record->data.S_PUB32.offset;
                 if (offset == 0u)
                     continue;

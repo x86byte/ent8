@@ -59,6 +59,7 @@ ent8 automatically detects Rust binaries, separates statically-linked runtime an
 
 ## Documentation
 
+- [Architecture Diagram (MP4)](doc/ent8_pipeline.mp4)
 - [Features](doc/features.md)
 - [Architecture](doc/architecture.md)
 - [Language Support](doc/languages.md)

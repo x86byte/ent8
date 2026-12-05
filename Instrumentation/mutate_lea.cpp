@@ -9,7 +9,8 @@ bool obfuscator::mangle_lea(vector<obfuscator::function_t>::iterator& function, 
 		case 32:
 			random_device rd;
 			default_random_engine generator(rd());
-			uniform_int_distribution<uint32_t>distribution(INT32_MAX / 2, INT32_MAX);
+			// Keep displacement offset bounded so RIP-relative reloc cannot overflow int32_t
+			uniform_int_distribution<uint32_t> distribution(0x10000u, 0x0FFFFFFFu);
 			auto rand_add_val = distribution(generator);
 			instruction->location_of_data += rand_add_val;
 			asmjit::CodeHolder ch; ch.init(rt.environment());

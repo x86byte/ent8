@@ -25,7 +25,8 @@ bool obfuscator::mangle_push(
         return true;
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
-    a.sub(x86::rsp, 8);
+    // Use LEA to adjust RSP without clobbering RFLAGS (PUSH never modifies flags).
+    a.lea(x86::rsp, x86::ptr(x86::rsp, -8));
     a.mov(x86::ptr(x86::rsp), r);
     size_t _sz = ch.textSection()->buffer().size();
     if (_sz == 0) return true;
@@ -70,8 +71,9 @@ bool obfuscator::mangle_pop(
         return true;
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
+    // Use LEA to adjust RSP without clobbering RFLAGS (POP never modifies flags).
     a.mov(r, x86::ptr(x86::rsp));
-    a.add(x86::rsp, 8);
+    a.lea(x86::rsp, x86::ptr(x86::rsp, 8));
     size_t _sz = ch.textSection()->buffer().size();
     if (_sz == 0) return true;
     auto _jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)_sz);

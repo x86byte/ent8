@@ -149,8 +149,10 @@ bool obfuscator::mangle_not(
     uint32_t K = (uint32_t)rand();
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
+    a.pushfq();
     a.xor_(r0, (int32_t)K);
     a.xor_(r0, (int32_t)(K ^ 0xFFFFFFFFu));
+    a.popfq();
     size_t _sz = ch.textSection()->buffer().size();
     if (_sz == 0) return true;
     auto _jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)_sz);

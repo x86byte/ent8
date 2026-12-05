@@ -78,6 +78,7 @@ set(SOURCES
      Instrumentation/junk_fragments.cpp
      Instrumentation/anti_analysis.cpp
      Instrumentation/mba_obfuscate.cpp
+     Instrumentation/vm_virtualize.cpp
     Materialization/semantic_bridge.cpp
     Materialization/cfg_builder.cpp
     Materialization/ssa_form.cpp

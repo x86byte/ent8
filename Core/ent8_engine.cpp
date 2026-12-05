@@ -193,8 +193,20 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     const size_t    ssz = ch.textSection()->buffer().size();
     memcpy(buf + stub_rva, sb, ssz);
 
+    // Compute 32-bit FNV-1a integrity digest of the emitted .rsdata entry stub
+    // so .textx functions can verify the stub has not been patched in memory.
+    uint32_t stub_fnv = 0x811C9DC5u;
+    for (size_t i = 0; i < ssz; ++i) {
+        stub_fnv ^= sb[i];
+        stub_fnv *= 0x01000193u;
+    }
+    if (hidden_off + 8 <= sec_keys->SizeOfRawData) {
+        memcpy(buf + ndata_rva + hidden_off + 4, &stub_fnv, sizeof(stub_fnv));
+    }
+
     opt->AddressOfEntryPoint = stub_rva;
-    dbg_log("[dbg] layered entry: hidden_off=%u stub_size=%zu\n", hidden_off, ssz);
+    dbg_log("[dbg] layered entry: hidden_off=%u stub_size=%zu stub_fnv=0x%08X\n",
+            hidden_off, ssz, stub_fnv);
 }
 bool obfuscator::resolve_va_to_instr(uint64_t va,
                                      instruction_t** out_instr,
@@ -661,15 +673,13 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
     {
         auto* fh  = &nt_hdr->FileHeader;
         auto* opt = &nt_hdr->OptionalHeader;
-        const bool is_dll = (fh->Characteristics & IMAGE_FILE_DLL) != 0;
         fh->Characteristics &= ~(uint16_t)0x1000u;
-        uint16_t kClearDll =
+        // Preserve DYNAMIC_BASE (0x0040) and HIGH_ENTROPY_VA (0x0020) for full ASLR
+        // on both EXEs and DLLs; clear FORCE_INTEGRITY / NX_COMPAT-conflicts / NO_SEH.
+        constexpr uint16_t kClearDll =
             0x0080u
           | 0x4000u
           | 0x0200u;
-        if (!is_dll) {
-            kClearDll |= 0x0040u | 0x0020u;
-        }
         opt->DllCharacteristics &= ~kClearDll;
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_SECURITY) {
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress = 0;
@@ -684,55 +694,49 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size            = 0;
         }
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
-            if (!is_dll) {
-                opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress = 0;
-                opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size            = 0;
-            } else {
-                // Keep .reloc live for DLLs so LoadLibrary can relocate the image
-                // to any base address, but neutralize entries pointing into
-                // relocated/poisoned .text function bodies.
-                auto* txt_sec = pe->section(".text");
-                uint32_t rel_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
-                uint32_t rel_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
-                auto*    buf     = pe->buffer()->data();
-                uint32_t bsz     = (uint32_t)pe->buffer()->size();
-                if (txt_sec && rel_rva && rel_sz && rel_rva + rel_sz <= bsz) {
-                    vector<pair<uint32_t, uint32_t>> poisoned;
-                    for (const auto& fn : functions) {
-                        if (fn.has_jumptables || fn.offset == (uint32_t)-1 || fn.instructions.empty())
+            // Keep .reloc live for ASLR on both EXEs and DLLs, neutralizing only
+            // entries pointing into relocated/poisoned .text function bodies.
+            auto* txt_sec = pe->section(".text");
+            uint32_t rel_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
+            uint32_t rel_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+            auto*    buf     = pe->buffer()->data();
+            uint32_t bsz     = (uint32_t)pe->buffer()->size();
+            if (txt_sec && rel_rva && rel_sz && rel_rva + rel_sz <= bsz) {
+                vector<pair<uint32_t, uint32_t>> poisoned;
+                for (const auto& fn : functions) {
+                    if (fn.has_jumptables || fn.offset == (uint32_t)-1 || fn.instructions.empty())
+                        continue;
+                    uint32_t s = txt_sec->VirtualAddress + fn.offset;
+                    uint32_t e = s + fn.size;
+                    poisoned.emplace_back(s, e);
+                }
+                uint32_t pos = 0;
+                int neutralized = 0;
+                while (pos + sizeof(IMAGE_BASE_RELOCATION) <= rel_sz) {
+                    auto* blk = reinterpret_cast<IMAGE_BASE_RELOCATION*>(buf + rel_rva + pos);
+                    if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
+                        pos + blk->SizeOfBlock > rel_sz)
+                        break;
+                    uint32_t count = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
+                    auto* entries = reinterpret_cast<uint16_t*>(blk + 1);
+                    for (uint32_t ei = 0; ei < count; ++ei) {
+                        uint16_t val = entries[ei];
+                        uint16_t typ = val >> 12;
+                        if (typ == IMAGE_REL_BASED_ABSOLUTE)
                             continue;
-                        uint32_t s = txt_sec->VirtualAddress + fn.offset;
-                        uint32_t e = s + fn.size;
-                        poisoned.emplace_back(s, e);
-                    }
-                    uint32_t pos = 0;
-                    int neutralized = 0;
-                    while (pos + sizeof(IMAGE_BASE_RELOCATION) <= rel_sz) {
-                        auto* blk = reinterpret_cast<IMAGE_BASE_RELOCATION*>(buf + rel_rva + pos);
-                        if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
-                            pos + blk->SizeOfBlock > rel_sz)
-                            break;
-                        uint32_t count = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
-                        auto* entries = reinterpret_cast<uint16_t*>(blk + 1);
-                        for (uint32_t ei = 0; ei < count; ++ei) {
-                            uint16_t val = entries[ei];
-                            uint16_t typ = val >> 12;
-                            if (typ == IMAGE_REL_BASED_ABSOLUTE)
-                                continue;
-                            uint32_t rva = blk->VirtualAddress + (val & 0x0FFFu);
-                            for (const auto& pr : poisoned) {
-                                if (rva >= pr.first && rva < pr.second) {
-                                    entries[ei] = 0; // IMAGE_REL_BASED_ABSOLUTE (no-op)
-                                    ++neutralized;
-                                    break;
-                                }
+                        uint32_t rva = blk->VirtualAddress + (val & 0x0FFFu);
+                        for (const auto& pr : poisoned) {
+                            if (rva >= pr.first && rva < pr.second) {
+                                entries[ei] = 0; // IMAGE_REL_BASED_ABSOLUTE (no-op)
+                                ++neutralized;
+                                break;
                             }
                         }
-                        pos += blk->SizeOfBlock;
                     }
-                    dbg_log("[dbg] DLL .reloc preserved (%d poisoned .text entries neutralized)\n",
-                            neutralized);
+                    pos += blk->SizeOfBlock;
                 }
+                dbg_log("[dbg] ASLR .reloc preserved (%d poisoned .text entries neutralized)\n",
+                        neutralized);
             }
         }
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
@@ -1441,6 +1445,9 @@ int cnt_fns_done    = 0;
                 && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_IMUL
                 && OBF_GATE(2))
                 if (mba_mutate_imul(func, ins))
+                    ++cnt_mba_ops;
+            if (func->mutateobf && !complex_fn && OBF_GATE(25))
+                if (vm_virtualize_sequence(func, ins))
                     ++cnt_mba_ops;
             // NEW transforms (disabled for testing)
             if (func->antidisassembly && OBF_GATE(8))

@@ -5,16 +5,22 @@ static bool next_is_jcc(
     vector<obfuscator::instruction_t>::const_iterator it)
 {
     ++it;
-    while (it != instrs.end()) {
+    for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
         auto m = it->zyinstr.info.mnemonic;
-        if (m == ZYDIS_MNEMONIC_NOP) { ++it; continue; }
-        if (m >= ZYDIS_MNEMONIC_JB  && m <= ZYDIS_MNEMONIC_JZ)
-            return true;
-        if (m == ZYDIS_MNEMONIC_JCXZ || m == ZYDIS_MNEMONIC_JECXZ ||
-            m == ZYDIS_MNEMONIC_JRCXZ) return true;
-        return false;
+        if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST ||
+            m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
+            m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND ||
+            m == ZYDIS_MNEMONIC_OR  || m == ZYDIS_MNEMONIC_CALL ||
+            m == ZYDIS_MNEMONIC_RET)
+            return false;
+        if (m == ZYDIS_MNEMONIC_NOP || m == ZYDIS_MNEMONIC_MOV ||
+            m == ZYDIS_MNEMONIC_MOVZX || m == ZYDIS_MNEMONIC_MOVSX ||
+            m == ZYDIS_MNEMONIC_MOVSXD || m == ZYDIS_MNEMONIC_LEA ||
+            m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
+            continue;
+        return true;
     }
-    return false;
+    return true;
 }
 
 bool obfuscator::mangle_sub(

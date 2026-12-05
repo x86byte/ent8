@@ -191,12 +191,22 @@ bool obfuscator::vm_virtualize_sequence(
         return false;
     plain_bc.push_back(op_map[VM_HALT]);
 
-    // Encrypt bytecode with rolling XOR key.
+    // Encrypt bytecode with 8-bit bijective ARX + odd-multiply stream cipher:
+    //   enc[i] = (((plain[i] + salt) ^ key) * mul) & 0xFF
+    //   dec[i] = ((enc[i] * mul_inv) ^ key) - salt
     uint8_t key0 = (uint8_t)((rng() & 0xFFu) | 1u);
+    uint8_t salt = (uint8_t)((rng() & 0xFFu) | 0x13u);
+    uint8_t mul  = (uint8_t)((rng() & 0xFFu) | 1u);
+    if (mul == 1u) mul = 0xB5u;
+    uint8_t mul_inv = 1u;
+    for (int i = 0; i < 4; ++i)
+        mul_inv = (uint8_t)(mul_inv * (uint8_t)(2u - mul * mul_inv));
+
     uint8_t key = key0;
     vector<uint8_t> enc_bc(plain_bc.size());
     for (size_t i = 0; i < plain_bc.size(); ++i) {
-        enc_bc[i] = plain_bc[i] ^ key;
+        uint8_t v = (uint8_t)(((uint8_t)(plain_bc[i] + salt)) ^ key);
+        enc_bc[i] = (uint8_t)(v * mul);
         key = (uint8_t)(((key << 3) | (key >> 5)) ^ 0x5Au);
     }
 
@@ -236,7 +246,9 @@ bool obfuscator::vm_virtualize_sequence(
     auto next_byte = [&]() {
         a.movzx(x86::eax, x86::byte_ptr(x86::r12));
         a.inc(x86::r12);
+        a.imul(x86::eax, x86::eax, (int32_t)mul_inv);
         a.xor_(x86::al, x86::r13b);
+        a.sub(x86::al, salt);
         a.rol(x86::r13b, 3);
         a.xor_(x86::r13b, 0x5A);
     };

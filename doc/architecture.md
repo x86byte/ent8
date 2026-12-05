@@ -13,7 +13,7 @@ ent8 operates as a multi-stage Bin2Bin x64 PE rewriting pipeline. Each stage pre
 7. Instruction mutation loop (`Instrumentation/`): applies flag-safe MBA rewrites, 3-variant invertible constant encoding, RIP-relative LEA mangling, logic splitting, flag-preserving stack expansion, anti-disassembly traps, and dead-code injection.
 8. Branch widening and block shuffling (`Core/ent8_engine.cpp`, `Instrumentation/block_shuffle.cpp`): expands `rel8` jumps to `rel32`, resolves all internal and cross-function displacements, and shuffles physical block layout.
 9. Relocation and trampoline emission (`Core/ent8_engine.cpp`): writes transformed functions into `.textx`, patches RIP-relative data references, emits entry trampolines in `.text`, and wipes relocated original bodies.
-10. Unwind and entry-point emission (`Core/ent8_engine.cpp`): writes a merged sorted `.pdata` table into `.rsdata` past the entry stub region (preserving original `UNWIND_INFO` RVAs for relocated `.textx` frames), encrypts the original entry point into `.ndata`, installs the decryptor stub at `.rsdata+0`, recomputes the PE checksum, and writes `<name>.ent.<ext>`.
+10. Unwind and entry-point emission (`Core/ent8_engine.cpp`): writes a merged sorted `.pdata` table into `.rsdata` past the entry stub region (preserving original `UNWIND_INFO` RVAs for relocated `.textx` frames), encrypts the original entry point into `.ndata`, installs the decryptor stub at `.rsdata+0`, recomputes the PE checksum, and writes `<name>.ent8.<ext>`.
 
 ## PE Section Layout
 

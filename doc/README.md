@@ -1,6 +1,6 @@
 # ent8 Documentation
 
-ent8 is a Bin2Bin x64 Windows PE binary obfuscator. It accepts compiled 64-bit Windows executables, DLLs, and kernel drivers (`.exe`, `.dll`, `.sys`), analyzes function boundaries from PDB symbols or PE `.pdata` metadata, and writes a protected output binary (`<name>.ent.<ext>`).
+ent8 is a Bin2Bin x64 Windows PE binary obfuscator. It accepts compiled 64-bit Windows executables, DLLs, and kernel drivers (`.exe`, `.dll`, `.sys`), analyzes function boundaries from PDB symbols or PE `.pdata` metadata, and writes a protected output binary (`<name>.ent8.<ext>`).
 
 ## Contents
 

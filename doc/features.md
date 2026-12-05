@@ -6,11 +6,11 @@ ent8 applies layered binary-to-binary transforms across control flow, algebraic 
 
 ### Control Flow Flattening (`Instrumentation/ctrl_flatten.cpp`)
 
-Splits each function into CFG-aware basic blocks, shuffles their order with a `random_device`-seeded `mt19937`, and routes transitions through a central dispatcher protected by an overlapping anti-disassembly desync header. Each block receives a unique random 32-bit state token encoded with a per-function 4-stage bijective ARX and odd-multiply cipher (`encode(t) = ((rotl32(t, r) ^ k1) * m) ^ k2`, decoded at the dispatcher via `xor k2; imul m_inv; xor k1; ror r`), mixed with shuffled decoy dispatcher cases that target random real blocks with unused tokens and terminated by a `ud2` sentinel.
+Splits each function into CFG-aware basic blocks, shuffles their order with a `random_device`-seeded `mt19937`, and routes transitions through a central dispatcher protected by an overlapping anti-disassembly desync header. Each block receives a unique random 32-bit state token encoded with a per-function 4-stage bijective ARX and odd-multiply cipher (`encode(t) = ((rotl32(t, r) ^ k1) * m) ^ k2`, decoded at the dispatcher via `xor k2; imul m_inv; xor k1; ror r`), mixed with shuffled decoy dispatcher cases that route into synthetic fake basic blocks looping back to the dispatcher, and terminated by a `ud2` sentinel.
 
 ### Basic Block Shuffling (`Instrumentation/block_shuffle.cpp`)
 
-Reorders independent basic-block chains in physical memory on every run after branch widening, producing distinct binary layouts per build.
+Reorders independent basic-block chains in physical memory on every run using a `random_device`-seeded `mt19937` after branch widening, and inserts unreachable overlapping-opcode dead barriers after unconditional `JMP`/`RET`/`UD2` chain terminators to break linear-sweep and function-boundary heuristics.
 
 ### Branch Widening (`Core/ent8_engine.cpp`)
 
@@ -25,10 +25,13 @@ Seeded from live runtime `RSP` rather than foldable constants so static constant
 - Consecutive product parity: `(x * (x + 1)) & 1 == 0`.
 - Odd square modulo 8: `(((x | 1)^2 - 1) & 7) == 0`.
 - Collberg-Thomborson quadratic non-residue modulo 8: `((7*x^2 - 1) - y^2) & 7 != 0`.
+- Quadratic residue modulo 4: `(x^2 & 2) == 0`.
+- Sum of two squares modulo 4: `((x^2 + y^2) & 3) != 3`.
+- 64-bit bitwise-arithmetic identity: `((x | y) - (x ^ y) - (x & y)) == 0`.
 
-### Division, XOR-Chain, and Rotate Predicates (`Instrumentation/inject_opaque.cpp`)
+### Division, XOR-Chain, Rotate, and Modular-Inverse Predicates (`Instrumentation/inject_opaque.cpp`)
 
-Additional flag-preserving and register-preserving predicate sequences using guarded `idiv`, canceling XOR chains, and mirrored `rol`/`ror` comparisons on dead registers.
+Additional flag-preserving and register-preserving predicate sequences seeded from runtime `RSP`, including guarded `idiv`, canceling XOR/ADD chains, mirrored `ror`/`rol` bijections, and 32-bit odd modular-inverse round-trip checks (`x * m * m_inv == x mod 2^32`), each branching over a `ud2` trap.
 
 ## Algebraic and Data Obfuscation
 
@@ -63,4 +66,4 @@ Encodes immediate operands of `mov reg, imm` using randomized invertible bijecti
 - `Instrumentation/anti_analysis.cpp`: injects register-confusion chains, polymorphic filler, and fake call-graph stubs using dead registers.
 - `Instrumentation/instr_interleave.cpp`: interleaves flag-preserving register operations before `mov` instructions (wrapped in `pushfq`/`popfq`, excluding `RSP`).
 - `Instrumentation/junk_fragments.cpp` and `Instrumentation/inject_dead.cpp`: injects dead-register computations, integrity-check decoys, and serializing fences (`SFENCE`, `LFENCE`, `MFENCE`).
-- `Core/ent8_engine.cpp` (`inject_entry_trampoline`): encodes the original entry point with a multi-round key schedule derived from PE header fields into a scrambled offset in `.ndata`, and installs a runtime decryptor stub at `.rsdata+0`.
+- `Core/ent8_engine.cpp` (`inject_entry_trampoline` and `emit_textx_pdata`): encodes the original entry point with a multi-round key schedule derived from PE header fields into a scrambled offset in `.ndata`, installs a runtime decryptor stub at `.rsdata+0`, and emits 24 standalone cross-calling decoy x64 functions at the tail of `.textx` with valid `.pdata` `RUNTIME_FUNCTION` entries.

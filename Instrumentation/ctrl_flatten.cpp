@@ -220,24 +220,32 @@ bool obfuscator::flatten_control_flow(
     func->instructions.begin()->is_first_instruction = false;
 
     // Build dispatcher entries: all real blocks + 2..4 bogus decoy cases
-    // whose tokens are never produced at runtime, shuffled together.
+    // whose tokens are never produced at runtime. Half of the decoys route
+    // into synthetic fake basic blocks that execute realistic ALU/state work
+    // and loop back to the dispatcher, polluting decompiler CFGs.
     struct disp_entry_t {
         uint32_t token;
         int      target_inst_id;
+        int      fake_block_idx = -1;
     };
     vector<disp_entry_t> disp_entries;
     disp_entries.reserve(blocks.size() + 4);
     for (const auto& blk : blocks) {
         int tid = (blk.block_id == 0) ? new_id : blk.instructions.front().inst_id;
-        disp_entries.push_back({ state_tokens[blk.block_id], tid });
+        disp_entries.push_back({ state_tokens[blk.block_id], tid, -1 });
     }
     size_t num_decoys = min<size_t>(4, max<size_t>(2, blocks.size() / 2));
+    int fake_blocks_needed = 0;
     for (size_t di = 0; di < num_decoys; ++di) {
         uint32_t fake_tok = 0u;
         do { fake_tok = rng(); } while (fake_tok == 0u || !used_tokens.insert(fake_tok).second);
-        const auto& target_blk = blocks[rng() % blocks.size()];
-        int tid = (target_blk.block_id == 0) ? new_id : target_blk.instructions.front().inst_id;
-        disp_entries.push_back({ fake_tok, tid });
+        if ((di & 1u) == 0u) {
+            disp_entries.push_back({ fake_tok, -1, fake_blocks_needed++ });
+        } else {
+            const auto& target_blk = blocks[rng() % blocks.size()];
+            int tid = (target_blk.block_id == 0) ? new_id : target_blk.instructions.front().inst_id;
+            disp_entries.push_back({ fake_tok, tid, -1 });
+        }
     }
     shuffle(disp_entries.begin(), disp_entries.end(), rng);
 
@@ -303,10 +311,43 @@ bool obfuscator::flatten_control_flow(
     it = func->instructions.insert(it + 1, disp_trap);
     const size_t cases_end_idx = (size_t)(it - func->instructions.begin());
 
+    // Emit realistic synthetic fake basic blocks right after the trap sentinel
+    // and wire decoy dispatcher cases to jump into them. Never executed at runtime.
+    vector<int> fake_block_entry_ids;
+    fake_block_entry_ids.reserve(fake_blocks_needed);
+    for (int fi = 0; fi < fake_blocks_needed; ++fi) {
+        uint32_t c1 = rng() | 1u;
+        uint32_t c2 = rng();
+        uint8_t  r1 = (uint8_t)(1u + (rng() % 31u));
+        uint32_t next_fake_tok = state_tokens[rng() % blocks.size()];
+        instruction_t f0{}; f0.load(func->func_id, enc_push(disp_idx));
+        instruction_t f1{}; f1.load(func->func_id, { 0x66, 0x9C });
+        instruction_t f2{}; f2.load(func->func_id, enc_xor32(disp_idx, c2));
+        instruction_t f3{}; f3.load(func->func_id, enc_imul32(disp_idx, c1));
+        instruction_t f4{}; f4.load(func->func_id, enc_ror32(disp_idx, r1));
+        instruction_t f5{}; f5.load(func->func_id, enc_mov32(disp_idx, encode_state(next_fake_tok)));
+        instruction_t f6{}; f6.load(func->func_id, { 0xE9, 0x00, 0x00, 0x00, 0x00 });
+        f6.relative.target_func_id = func->func_id;
+        f6.relative.target_inst_id = dispatcher_entry_id;
+        fake_block_entry_ids.push_back(f0.inst_id);
+        it = func->instructions.insert(it + 1, { f0, f1, f2, f3, f4, f5, f6 });
+        it = it + 6;
+    }
+
+    // Patch dispatcher JNZs and wire decoy cases that target synthetic fake blocks.
+    size_t entry_cursor = 0;
     for (size_t idx = cases_start_idx; idx < cases_end_idx; ++idx) {
-        if (func->instructions[idx].zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JNZ) {
+        auto mn = func->instructions[idx].zyinstr.info.mnemonic;
+        if (mn == ZYDIS_MNEMONIC_JNZ) {
             func->instructions[idx].relative.target_func_id = func->func_id;
             func->instructions[idx].relative.target_inst_id = func->instructions[idx + 4].inst_id;
+        } else if (mn == ZYDIS_MNEMONIC_JMP && entry_cursor < disp_entries.size()) {
+            int fbi = disp_entries[entry_cursor].fake_block_idx;
+            if (fbi >= 0 && fbi < (int)fake_block_entry_ids.size()) {
+                func->instructions[idx].relative.target_func_id = func->func_id;
+                func->instructions[idx].relative.target_inst_id = fake_block_entry_ids[fbi];
+            }
+            ++entry_cursor;
         }
     }
 

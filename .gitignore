@@ -3,6 +3,9 @@ build/
 bin/
 
 # Generated obfuscated files
+*.ent8.exe
+*.ent8.dll
+*.ent8.sys
 *.ent.exe
 *.ent.dll
 *.ent.sys

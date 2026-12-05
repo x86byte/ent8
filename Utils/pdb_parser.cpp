@@ -53,13 +53,64 @@ static string find_pdb_path(PeFile* pe) {
     ppdb.replace_extension(".pdb");
     if (filesystem::exists(ppdb.string()))
         return ppdb.string();
-    throw runtime_error("Couldn't find PDB file. Tried: " + ppdb.string());
+    return "";
+}
+
+static vector<PdbReader::FuncInfo> enumerate_from_pdata(PeFile* pe) {
+    vector<PdbReader::FuncInfo> functions;
+    auto* txt = pe->section(".text");
+    if (!txt)
+        return functions;
+    auto* opt = &pe->nt()->OptionalHeader;
+    if (opt->NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+        return functions;
+    const uint32_t pdata_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
+    const uint32_t pdata_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+    const size_t   img_size  = pe->buffer()->size();
+    if (!pdata_rva || !pdata_sz || pdata_rva + pdata_sz > img_size)
+        return functions;
+
+    const uint32_t txt_start = txt->VirtualAddress;
+    const uint32_t txt_end   = txt->VirtualAddress + max(txt->Misc.VirtualSize, txt->SizeOfRawData);
+    const uint32_t n = pdata_sz / 12u;
+    unordered_set<uint32_t> seen_offsets;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto* e = reinterpret_cast<const uint32_t*>(pe->buffer()->data() + pdata_rva + i * 12u);
+        const uint32_t begin_rva = e[0];
+        const uint32_t end_rva   = e[1];
+        if (begin_rva < txt_start || end_rva <= begin_rva || end_rva > txt_end)
+            continue;
+        const uint32_t off = begin_rva - txt_start;
+        if (!seen_offsets.insert(off).second)
+            continue;
+        PdbReader::FuncInfo fn{};
+        fn.offset    = off;
+        fn.code_size = end_rva - begin_rva;
+        char name_buf[48];
+        snprintf(name_buf, sizeof(name_buf), "sub_%08X", begin_rva);
+        fn.name = name_buf;
+        functions.push_back(move(fn));
+    }
+    sort(functions.begin(), functions.end(),
+         [](const PdbReader::FuncInfo& a, const PdbReader::FuncInfo& b) {
+             return a.offset < b.offset;
+         });
+    return functions;
 }
 
 PdbReader::PdbReader(PeFile* pe) : pe_(pe) {}
 
 vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
     string pdb_path = find_pdb_path(pe_);
+    if (pdb_path.empty()) {
+        auto pdata_fns = enumerate_from_pdata(pe_);
+        if (!pdata_fns.empty()) {
+            printf("  [ent8] No PDB found — recovered %zu functions from PE .pdata\n",
+                   pdata_fns.size());
+            return pdata_fns;
+        }
+        throw runtime_error("Couldn't find PDB file and no .pdata functions available.");
+    }
 
     HANDLE hFile = CreateFileA(pdb_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                                nullptr, OPEN_EXISTING, 0, nullptr);

@@ -8,7 +8,7 @@ ent8 applies 40+ transforms across 7 categories. Each transform fires probabilis
 
 ### Control Flow Flattening (CFF)
 
-Splits each function into basic blocks (CFG-aware), randomly shuffles their physical order, and rewires execution through a dispatcher state variable. The dispatcher uses a push/pop + compare-and-jump pattern that makes the original control-flow structure unrecoverable.
+Splits each function into basic blocks (CFG-aware), shuffles their physical order using a `random_device`-seeded `mt19937`, and rewires execution through a dispatcher using unique random 32-bit opaque state tokens masked by a per-function XOR key (`enc_xor32` at dispatcher entry) so sequential `0, 1, 2...` constants never appear in the binary.
 
 - **File:** `Instrumentation/ctrl_flatten.cpp`
 - **Counter:** CFF applied
@@ -32,9 +32,12 @@ Inserts at merge points (control-flow joins). Uses the identity `magic1 + magic2
 
 - **File:** `Instrumentation/inject_opaque.cpp`
 
-### Polynomial Opaque
+### Polynomial & Number-Theoretic Opaque Predicates
 
-Exploits the algebraic identity `(k1^2 - k2^2) == (k1^2 - k2^2)` via `imul/sub/cmp` — always equal by construction.
+Uses runtime input-dependent invariants seeded from live `RSP` (preventing static constant folding by decompilers) with real conditional branches over `ud2` trap bytes:
+- `(x * (x + 1)) & 1 == 0` (consecutive product parity)
+- `(((x | 1)^2 - 1) & 7) == 0` (odd square mod 8)
+- `((7*x^2 - 1) - y^2) & 7 != 0` (Collberg-Thomborson quadratic non-residue mod 8)
 
 ### XOR Chain Opaque
 
@@ -60,7 +63,10 @@ Randomly selects among the polynomial, XOR chain, and rotate variants above.
 
 ### MOV Immediate Encoding
 
-Rewrites `mov reg,imm` with an encoded form: `_rotl(imm ^ xor_val, rot) + add_val`, then appends the inverse decode chain (`sub/ror/xor`) wrapped in `pushfq/popfq` to preserve flags. Hides constant values from pattern matching.
+Rewrites `mov reg, imm` using 3 randomized invertible algebraic bijections wrapped in `pushfq/popfq`:
+- Affine XOR-Add (`enc = (orig + c) ^ m`, decoded via `xor m; sub c`)
+- Modular-inverse multiplicative bijection mod 2^32 (`enc = orig * a + b` for random odd `a`, decoded via `sub b; imul a_inv`)
+- Rotate-XOR-Add bijection (`enc = rotr32(orig ^ m, s) + c`, decoded via `sub c; rol s; xor m`)
 
 - **File:** `Instrumentation/mutate_mov.cpp`
 - **Counter:** XOR manglings

@@ -221,6 +221,22 @@ bool obfuscator::resolve_va_to_instr(uint64_t va,
     }
     return false;
 }
+static bool is_rust_stdlib_symbol(const string& n) {
+    static const char* const kPrefixes[] = {
+        "core::", "alloc::", "std::", "panic_unwind::", "panic_abort::",
+        "gimli::", "addr2line::", "hashbrown::", "rustc_demangle::",
+        "object::", "miniz_oxide::", "memchr::", "adler2::",
+        "__rust_", "rust_eh_personality", "rust_begin_unwind",
+        "_ZN4core", "_ZN5alloc", "_ZN3std", "_ZN12panic_unwind",
+        "_ZN5gimli", "_ZN9addr2line", "_ZN9hashbrown", "_ZN14rustc_demangle"
+    };
+    for (const char* p : kPrefixes) {
+        if (n.find(p) != string::npos)
+            return true;
+    }
+    return false;
+}
+
 void obfuscator::mark_dispatch_tables() {
     const uint64_t image_base = (uint64_t)pe->buffer()->data();
     auto* txt = pe->section(".text");
@@ -253,6 +269,10 @@ void obfuscator::mark_dispatch_tables() {
     }
 
     for (auto& fn : functions) {
+        if (is_rust && is_rust_stdlib_symbol(fn.name)) {
+            fn.has_jumptables = true;
+            continue;
+        }
         if (txt && eh_func_rvas.count(txt->VirtualAddress + fn.offset)) {
             fn.has_jumptables = true;
             continue;

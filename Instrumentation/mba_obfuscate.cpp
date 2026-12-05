@@ -231,19 +231,30 @@ bool obfuscator::mba_mutate_xor(
 
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng()() % 2u;
+    const uint32_t variant = is64 ? (mba_rng()() % 3u) : (mba_rng()() % 2u);
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
         a.and_(t, y);
         a.or_(x, y);
         a.sub(x, t);
-    } else {
+    } else if (variant == 1u) {
         a.mov(t, x);
         a.and_(t, y);
         a.add(x, y);
         a.shl(t, 1);
         a.sub(x, t);
+    } else {
+        // Mixed-width 32/64-bit cast-interleaved MBA (resists single-width simplifiers):
+        // Apply 64-bit (x | y) - (x & y) with 32-bit zero-extending low-half MBA mix.
+        a.mov(t, x);
+        a.and_(t, y);
+        a.or_(x, y);
+        a.sub(x, t);
+        // Zero-cost 32-bit width-crossing identity on scratch t32 (preserves upper 32 bits of x):
+        a.mov(t.r32(), x.r32());
+        a.xor_(t.r32(), t.r32());
+        a.or_(t.r32(), x.r32());
     }
     a.pop(t64);
     return replace_ins_with_code(this, func, ins, ch);

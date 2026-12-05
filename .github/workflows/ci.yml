@@ -64,11 +64,11 @@ jobs:
           if errorlevel 1 exit /b 1
           build\bin\Release\ent8.exe ci_work\hello.exe
           if errorlevel 1 exit /b 1
-          if not exist ci_work\hello.obf.exe (
-            echo [ERROR] Expected ci_work\hello.obf.exe was not produced
+          if not exist ci_work\hello.ent.exe (
+            echo [ERROR] Expected ci_work\hello.ent.exe was not produced
             exit /b 1
           )
-          ci_work\hello.obf.exe > ci_work\obf.txt
+          ci_work\hello.ent.exe > ci_work\obf.txt
           if errorlevel 1 exit /b 1
           fc /b ci_work\baseline.txt ci_work\obf.txt
           if errorlevel 1 (
@@ -81,11 +81,26 @@ jobs:
           if errorlevel 1 exit /b 1
           build\bin\Release\ent8.exe ci_work\taskmgr_cpp.exe
           if errorlevel 1 exit /b 1
-          ci_work\taskmgr_cpp.obf.exe > ci_work\taskmgr_obf.txt
+          ci_work\taskmgr_cpp.ent.exe > ci_work\taskmgr_obf.txt
           if errorlevel 1 exit /b 1
           fc /b ci_work\taskmgr_base.txt ci_work\taskmgr_obf.txt
           if errorlevel 1 (
             echo [ERROR] Obfuscated C++ Task Manager output did not match baseline
+            exit /b 1
+          )
+          cl /nologo /LD /Zi /O2 /Gy /MD tests\bench_dll_cpp.cpp /Fe:ci_work\bench_dll_cpp.dll /Fo:ci_work\bench_dll_cpp.obj /Fd:ci_work\bench_dll_cpp.pdb /link /DEBUG:FULL /OPT:REF /OPT:ICF /PDB:ci_work\bench_dll_cpp.pdb
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /MD tests\bench_dll_host.cpp /Fe:ci_work\bench_dll_host.exe /Fo:ci_work\bench_dll_host.obj
+          if errorlevel 1 exit /b 1
+          ci_work\bench_dll_host.exe ci_work\bench_dll_cpp.dll > ci_work\dll_base.txt
+          if errorlevel 1 exit /b 1
+          build\bin\Release\ent8.exe ci_work\bench_dll_cpp.dll
+          if errorlevel 1 exit /b 1
+          ci_work\bench_dll_host.exe ci_work\bench_dll_cpp.ent.dll > ci_work\dll_obf.txt
+          if errorlevel 1 exit /b 1
+          fc /b ci_work\dll_base.txt ci_work\dll_obf.txt
+          if errorlevel 1 (
+            echo [ERROR] Obfuscated C++ DLL output did not match baseline
             exit /b 1
           )
 

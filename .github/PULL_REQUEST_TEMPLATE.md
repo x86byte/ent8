@@ -25,5 +25,5 @@ Describe how this change was built and tested:
 
 - [ ] Builds cleanly with CMake (`Release` and `Debug`) without new warnings
 - [ ] Transformed test binary executes with matching output and exit code
-- [ ] No hardcoded secrets, local paths, or unintended binary/log artifacts (`LOGS/`, `.pdb`, `.obf.exe`)
+- [ ] No hardcoded secrets, local paths, or unintended binary/log artifacts (`LOGS/`, `.pdb`, `.ent.exe`, `.ent.dll`, `.ent.sys`)
 - [ ] Documentation updated if behavior or CLI flags changed

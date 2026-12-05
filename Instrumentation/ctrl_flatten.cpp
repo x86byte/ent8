@@ -2,6 +2,7 @@
 #include "bb_driver.hpp"
 #include <random>
 #include <algorithm>
+#include <unordered_set>
 using namespace std;
 static bool is_jmp_conditional(ZydisDecodedInstruction instr) {
     auto m = instr.mnemonic;
@@ -30,6 +31,15 @@ static vector<uint8_t> enc_cmp32(int i, uint32_t v) {
         o.push_back(0x41);
     o.push_back(0x81);
     o.push_back((uint8_t)(0xF8 + (i & 7)));
+    o.push_back(v); o.push_back(v>>8); o.push_back(v>>16); o.push_back(v>>24);
+    return o;
+}
+static vector<uint8_t> enc_xor32(int i, uint32_t v) {
+    vector<uint8_t> o;
+    if (i >= 8)
+        o.push_back(0x41);
+    o.push_back(0x81);
+    o.push_back((uint8_t)(0xF0 + (i & 7)));
     o.push_back(v); o.push_back(v>>8); o.push_back(v>>16); o.push_back(v>>24);
     return o;
 }
@@ -135,7 +145,21 @@ bool obfuscator::flatten_control_flow(
                 disp_idx = idx;
         }
     }
-    auto rng = default_random_engine{};
+    mt19937 rng(random_device{}());
+    // Assign each basic block a unique non-zero 32-bit opaque state token and
+    // mask all state transitions with a per-function XOR key so sequential
+    // 0, 1, 2... dispatcher constants never appear in the binary.
+    uint32_t state_mask = rng();
+    if (state_mask == 0u) state_mask = 0xA5C35A3Cu;
+    vector<uint32_t> state_tokens(blocks.size(), 0u);
+    {
+        unordered_set<uint32_t> used_tokens;
+        for (size_t bi = 0; bi < blocks.size(); ++bi) {
+            uint32_t tok = 0u;
+            do { tok = rng(); } while (tok == 0u || !used_tokens.insert(tok).second);
+            state_tokens[bi] = tok;
+        }
+    }
     shuffle(blocks.begin(), blocks.end(), rng);
     int first_inst_id = func->instructions.begin()->inst_id;
     int new_id        = this->instruction_id++;
@@ -150,11 +174,16 @@ bool obfuscator::flatten_control_flow(
     push_f.load(func->func_id, { 0x66, 0x9C });
     it = func->instructions.insert(it + 1, push_f);
     instruction_t mov_disp_0{};
-    mov_disp_0.load(func->func_id, enc_mov32(disp_idx, 0));
+    mov_disp_0.load(func->func_id, enc_mov32(disp_idx, state_tokens[0] ^ state_mask));
     it = func->instructions.insert(it + 1, mov_disp_0);
+    // Dispatcher entry point: unmask the incoming state token
+    instruction_t xor_mask{};
+    xor_mask.load(func->func_id, enc_xor32(disp_idx, state_mask));
+    const int dispatcher_entry_id = xor_mask.inst_id;
+    it = func->instructions.insert(it + 1, xor_mask);
     for (auto cur = blocks.begin(); cur != blocks.end(); cur++) {
         instruction_t cmp_disp{};
-        cmp_disp.load(func->func_id, enc_cmp32(disp_idx, cur->block_id));
+        cmp_disp.load(func->func_id, enc_cmp32(disp_idx, state_tokens[cur->block_id]));
         uint8_t jne_ofs = 2 + (disp_idx < 8 ? 1 : 2) + 5;
         instruction_t jne{};
         jne.load(func->func_id, { 0x75, jne_ofs });
@@ -179,11 +208,20 @@ bool obfuscator::flatten_control_flow(
             inst->relative.target_inst_id = dst->inst_id;
         }
     }
-    for (auto cur = blocks.begin(); cur != blocks.end() - 1; cur++) {
+    for (auto cur = blocks.begin(); cur != blocks.end(); cur++) {
+        const int last_id = (cur->block_id == 0 && cur->instructions.size() == 1)
+                            ? new_id
+                            : cur->instructions.back().inst_id;
         auto last_instruction = find_if(
                 func->instructions.begin(), func->instructions.end(),
-                [&](obfuscator::instruction_t x){
-                    return x.inst_id == (cur->instructions.end()-1)->inst_id; });
+                [&](const obfuscator::instruction_t& x){
+                    return x.inst_id == last_id; });
+        if (last_instruction == func->instructions.end())
+            continue;
+        auto last_mnem = last_instruction->zyinstr.info.mnemonic;
+        if (last_mnem == ZYDIS_MNEMONIC_RET || last_mnem == ZYDIS_MNEMONIC_JMP ||
+            last_mnem == ZYDIS_MNEMONIC_UD2 || last_mnem == ZYDIS_MNEMONIC_INT3)
+            continue;
         auto next_block = find_if(blocks.begin(), blocks.end(),
                                        [&](const block_t b){ return b.block_id == cur->next_block; });
         if (next_block == blocks.end())
@@ -197,12 +235,11 @@ bool obfuscator::flatten_control_flow(
                 instruction_t pr{}; pr.load(func->func_id, enc_push(disp_idx));
                 instruction_t pf{}; pf.load(func->func_id, { 0x66, 0x9C });
                 instruction_t mv{}; mv.load(func->func_id,
-                                            enc_mov32(disp_idx, next_block->block_id));
+                                            enc_mov32(disp_idx, state_tokens[next_block->block_id] ^ state_mask));
                 instruction_t jm{}; jm.load(func->func_id,
                                             { 0xE9, 0x00, 0x00, 0x00, 0x00 });
                 jm.relative.target_func_id = func->func_id;
-                jm.relative.target_inst_id =
-                        (func->instructions.begin() + 3)->inst_id;
+                jm.relative.target_inst_id = dispatcher_entry_id;
                 last_instruction = func->instructions.insert(
                         last_instruction + 1, { pr, pf, mv, jm });
                 last_instruction = last_instruction + 3;
@@ -211,12 +248,11 @@ bool obfuscator::flatten_control_flow(
                 instruction_t pr{}; pr.load(func->func_id, enc_push(disp_idx));
                 instruction_t pf{}; pf.load(func->func_id, { 0x66, 0x9C });
                 instruction_t mv{}; mv.load(func->func_id,
-                                            enc_mov32(disp_idx, dst_block->block_id));
+                                            enc_mov32(disp_idx, state_tokens[dst_block->block_id] ^ state_mask));
                 instruction_t jm{}; jm.load(func->func_id,
                                             { 0xE9, 0x00, 0x00, 0x00, 0x00 });
                 jm.relative.target_func_id = func->func_id;
-                jm.relative.target_inst_id =
-                        (func->instructions.begin() + 3)->inst_id;
+                jm.relative.target_inst_id = dispatcher_entry_id;
                 last_instruction = func->instructions.insert(
                         last_instruction + 1, { pr, pf, mv, jm });
                 last_instruction = last_instruction + 3;
@@ -228,12 +264,11 @@ bool obfuscator::flatten_control_flow(
             instruction_t pr{}; pr.load(func->func_id, enc_push(disp_idx));
             instruction_t pf{}; pf.load(func->func_id, { 0x66, 0x9C });
             instruction_t mv{}; mv.load(func->func_id,
-                                        enc_mov32(disp_idx, next_block->block_id));
+                                        enc_mov32(disp_idx, state_tokens[next_block->block_id] ^ state_mask));
             instruction_t jm{}; jm.load(func->func_id,
                                         { 0xE9, 0x00, 0x00, 0x00, 0x00 });
             jm.relative.target_func_id = func->func_id;
-            jm.relative.target_inst_id =
-                    (func->instructions.begin() + 3)->inst_id;
+            jm.relative.target_inst_id = dispatcher_entry_id;
             auto iit = func->instructions.insert(
                     last_instruction + 1, { pr, pf, mv, jm });
             iit = iit + 3;

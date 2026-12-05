@@ -92,8 +92,15 @@ void PeImage::parse() {
     auto* fh       = reinterpret_cast<const IMAGE_FILE_HEADER*>(nt_raw + 4);
     auto* opt_magic= reinterpret_cast<const WORD*>(reinterpret_cast<const uint8_t*>(fh) + sizeof(IMAGE_FILE_HEADER));
     if (*opt_magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
-        throw Ent8Error("PeImage: not a PE32+ (x64) image — only x64 supported");
+        throw Ent8Error("PeImage: not a PE32+ (x64) image - only x64 supported");
     nt64_          = reinterpret_cast<const IMAGE_NT_HEADERS64*>(nt_raw);
+
+    const size_t opt_end = static_cast<size_t>(dos->e_lfanew) + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER)
+                         + nt64_->FileHeader.SizeOfOptionalHeader;
+    const size_t sec_end = opt_end + static_cast<size_t>(nt64_->FileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
+    if (opt_end > raw_size_ || sec_end > raw_size_ || sec_end < opt_end)
+        throw Ent8Error("PeImage: NT/section headers out of bounds");
+
     is_pe32plus_   = true;
     is_dll_        = (nt64_->FileHeader.Characteristics & IMAGE_FILE_DLL) != 0;
     image_base_    = nt64_->OptionalHeader.ImageBase;

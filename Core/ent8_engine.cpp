@@ -1400,15 +1400,15 @@ int cnt_fns_done    = 0;
                 && (complex_fn ? OBF_GATE(200) : OBF_GATE(50)))
                 if (inject_fake_control_dependence(func, ins, *ii))
                     ++cnt_fake_dep;
-            if (func->antidisassembly && OBF_GATE(20))
+            if (func->antidisassembly && OBF_GATE(10))
                 if (widen_cf_noise(func, ins))
                     ++cnt_widen;
             if (fa && func->mutateobf && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(80)))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(60)))
                 if (manipulate_register_pressure(func, ins, *ii))
                     ++cnt_reg_pressure;
             if (fa && func->mutateobf && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(30)))
+                && (complex_fn ? OBF_GATE(200) : OBF_GATE(20)))
                 if (insert_dead_code_anti_analysis(func, ins, *ii))
                     ++cnt_dead_aa;
             if (func->mutateobf
@@ -1446,11 +1446,11 @@ int cnt_fns_done    = 0;
                 && OBF_GATE(2))
                 if (mba_mutate_imul(func, ins))
                     ++cnt_mba_ops;
-            if (func->mutateobf && !complex_fn && OBF_GATE(25))
+            if (func->mutateobf && !complex_fn && OBF_GATE(15))
                 if (vm_virtualize_sequence(func, ins))
                     ++cnt_mba_ops;
-            // NEW transforms (disabled for testing)
-            if (func->antidisassembly && OBF_GATE(8))
+            // NEW transforms
+            if (func->antidisassembly && OBF_GATE(5))
                 if (splice_junk(func, ins))
                     ++cnt_junk_splice;
             if (func->antidisassembly && OBF_GATE(20))

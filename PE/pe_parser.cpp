@@ -4,12 +4,18 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cstring>
+#include <limits>
 using namespace std;
  uint32_t PeFile::align_up(uint32_t val, uint32_t alignment) {
     if (alignment == 0)
         return val;
-    uint32_t rem = val % alignment;
-    return rem ? val + (alignment - rem) : val;
+    const uint32_t rem = val % alignment;
+    if (rem == 0)
+        return val;
+    const uint32_t add = alignment - rem;
+    if (val > (numeric_limits<uint32_t>::max)() - add)
+        throw runtime_error("PeFile: integer overflow in align_up");
+    return val + add;
 }
 PeFile::PeFile(const string& path) : path_(path) {
     if (!filesystem::exists(path))
@@ -33,22 +39,34 @@ PeFile::PeFile(const string& path) : path_(path) {
         throw runtime_error("PeFile: not a valid PE (bad NT signature)");
     if (nt_raw->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64)
         throw runtime_error("PeFile: only AMD64 (x64) binaries are supported");
+
+    const size_t opt_hdr_off = (size_t)dos_raw->e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER);
+    const size_t opt_hdr_end = opt_hdr_off + nt_raw->FileHeader.SizeOfOptionalHeader;
+    if (opt_hdr_end > raw_.size() || opt_hdr_end < opt_hdr_off)
+        throw runtime_error("PeFile: optional header out of bounds");
+    const size_t sec_table_off = opt_hdr_end;
+    const size_t sec_table_bytes = (size_t)nt_raw->FileHeader.NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
+    if (sec_table_off + sec_table_bytes > raw_.size() || sec_table_off + sec_table_bytes < sec_table_off)
+        throw runtime_error("PeFile: section table out of bounds");
+
     uint32_t image_size = nt_raw->OptionalHeader.SizeOfImage;
     if (image_size == 0)
         throw runtime_error("PeFile: SizeOfImage is zero");
     buf_.assign(image_size, 0);
-    uint32_t hdr_bytes = min<uint32_t>(
-            nt_raw->OptionalHeader.SizeOfHeaders,
-            min<uint32_t>(0x1000u, (uint32_t)raw_.size()));
+    uint32_t hdr_bytes = nt_raw->OptionalHeader.SizeOfHeaders;
+    if (hdr_bytes > raw_.size()) hdr_bytes = (uint32_t)raw_.size();
+    if (hdr_bytes > image_size)  hdr_bytes = image_size;
     memcpy(buf_.data(), raw_.data(), hdr_bytes);
     auto* first_sec = IMAGE_FIRST_SECTION(nt_raw);
     for (int i = 0; i < nt_raw->FileHeader.NumberOfSections; ++i) {
         auto& s = first_sec[i];
-        if (s.SizeOfRawData == 0)
+        if (s.SizeOfRawData == 0 || s.PointerToRawData == 0)
             continue;
-        if (s.PointerToRawData + s.SizeOfRawData > (uint32_t)raw_.size())
+        const uint64_t raw_end = (uint64_t)s.PointerToRawData + (uint64_t)s.SizeOfRawData;
+        const uint64_t va_end  = (uint64_t)s.VirtualAddress + (uint64_t)s.SizeOfRawData;
+        if (raw_end > raw_.size() || va_end > image_size)
             continue;
-        if (s.VirtualAddress + s.SizeOfRawData > image_size)
+        if (s.VirtualAddress > image_size)
             continue;
         memcpy(buf_.data() + s.VirtualAddress,
                     raw_.data() + s.PointerToRawData,

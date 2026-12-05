@@ -2,6 +2,8 @@
 
 ent8 operates as a multi-stage Bin2Bin x64 PE rewriting pipeline. Each stage preserves x64 ABI invariants, stack alignment, and exception unwinding metadata.
 
+Visual overview: [Architecture Diagram (MP4)](ent8_pipeline.mp4)
+
 ## Pipeline Stages
 
 1. PE parsing (`PE/pe_parser.cpp`, `PE/ent8_pe.cpp`): maps headers, sections, imports, and existing `.pdata` exception directories into an image buffer.

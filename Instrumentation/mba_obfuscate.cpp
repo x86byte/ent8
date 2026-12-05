@@ -324,3 +324,52 @@ bool obfuscator::mba_mutate_or(
     a.pop(t64);
     return replace_ins_with_code(this, func, ins, ch);
 }
+
+
+// Algebraic & MBA-coupled obfuscation for 2-operand IMUL (dst *= src):
+//   v0: x * y = ((x + k) * y) - (k * y)
+//   v1: x * y = ((x ^ k) + 2*(x & k)) * y - (k * y)
+bool obfuscator::mba_mutate_imul(
+    vector<function_t>::iterator& func,
+    vector<instruction_t>::iterator& ins)
+{
+    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+        return false;
+    if (ins->zyinstr.info.operand_count_visible != 2)
+        return false;
+    x86::Gp x, y;
+    bool is64 = false;
+    if (!extract_reg_reg(*ins, x, y, is64))
+        return false;
+    x86::Gp t64 = pick_scratch_gp64(x, y);
+    if (!t64.isValid())
+        return false;
+    x86::Gp t = as_width(t64, is64);
+    int32_t k = (int32_t)((mba_rng()() & 0x7FFFu) | 0x135u);
+
+    asmjit::CodeHolder ch; ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    const uint32_t variant = mba_rng()() % 2u;
+    a.push(t64);
+    if (variant == 0u) {
+        // ((x + k) * y) - (k * y)
+        a.mov(t, y);
+        a.imul(t, t, k);
+        a.add(x, k);
+        a.imul(x, y);
+        a.sub(x, t);
+    } else {
+        // ((x ^ k) + 2*(x & k)) * y - (k * y)
+        a.mov(t, x);
+        a.and_(t, k);
+        a.shl(t, 1);
+        a.xor_(x, k);
+        a.add(x, t);
+        a.imul(x, y);
+        a.mov(t, y);
+        a.imul(t, t, k);
+        a.sub(x, t);
+    }
+    a.pop(t64);
+    return replace_ins_with_code(this, func, ins, ch);
+}

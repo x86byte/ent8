@@ -17,19 +17,18 @@ bool obfuscator::interleave_instructions(
         op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
     ZydisRegister dst = op0.reg.value;
     auto asmdst = resolve_reg(dst);
-    if (!asmdst.isValid())
+    if (!asmdst.isValid() || !asmdst.isGpq() || asmdst.id() == x86::rsp.id())
         return false;
-    if (!asmdst.isGpq())
-        return false;
-    int32_t magic = (int32_t)(rand() % 0x10000);
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
-    (void)magic;
+    // Preserve RFLAGS: MOV never modifies flags and often sits between CMP/TEST and Jcc.
+    a.pushfq();
     a.push(asmdst);
     a.pop(asmdst);
     a.mov(asmdst, asmdst);
     a.add(asmdst, (int32_t)0);
     a.sub(asmdst, (int32_t)0);
+    a.popfq();
     const uint8_t* sb  = ch.textSection()->buffer().data();
     const size_t   ssz = ch.textSection()->buffer().size();
     if (ssz == 0)

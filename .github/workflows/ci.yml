@@ -116,6 +116,43 @@ jobs:
             echo [ERROR] Obfuscated C++ Real-World benchmark output did not match baseline
             exit /b 1
           )
+          where rustc >nul 2>nul
+          if not errorlevel 1 (
+            rustc -O -g tests\bench_taskmgr_rs.rs -o ci_work\taskmgr_rs.exe
+            if errorlevel 1 exit /b 1
+            ci_work\taskmgr_rs.exe > ci_work\rs_base.txt 2>nul
+            if errorlevel 1 exit /b 1
+            build\bin\Release\ent8.exe ci_work\taskmgr_rs.exe
+            if errorlevel 1 exit /b 1
+            ci_work\taskmgr_rs.ent8.exe > ci_work\rs_obf.txt 2>nul
+            if errorlevel 1 exit /b 1
+            fc /b ci_work\rs_base.txt ci_work\rs_obf.txt
+            if errorlevel 1 (
+              echo [ERROR] Obfuscated Rust Task Manager output did not match baseline
+              exit /b 1
+            )
+            rustc --crate-type=cdylib -O -g tests\bench_dll_rs.rs -o ci_work\bench_dll_rs.dll
+            if errorlevel 1 exit /b 1
+            ci_work\bench_dll_host.exe ci_work\bench_dll_rs.dll > ci_work\rs_dll_base.txt
+            if errorlevel 1 exit /b 1
+            build\bin\Release\ent8.exe ci_work\bench_dll_rs.dll
+            if errorlevel 1 exit /b 1
+            ci_work\bench_dll_host.exe ci_work\bench_dll_rs.ent8.dll > ci_work\rs_dll_obf.txt
+            if errorlevel 1 exit /b 1
+            fc /b ci_work\rs_dll_base.txt ci_work\rs_dll_obf.txt
+            if errorlevel 1 (
+              echo [ERROR] Obfuscated Rust DLL output did not match baseline
+              exit /b 1
+            )
+          )
+          if exist C:\Windows\System32\cmd.exe (
+            copy /y C:\Windows\System32\cmd.exe ci_work\cmd.exe >nul
+            build\bin\Release\ent8.exe ci_work\cmd.exe
+            if not exist ci_work\cmd.ent8.exe (
+              echo [ERROR] Failed to protect PDB-less system binary cmd.exe
+              exit /b 1
+            )
+          )
 
       - name: Upload Release artifact
         if: matrix.config == 'Release' && github.event_name == 'push'

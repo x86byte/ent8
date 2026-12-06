@@ -127,12 +127,6 @@ private:
     void emit_trampolines(PIMAGE_SECTION_HEADER sec);
     void emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_pdata);
     void run_semantic_scan();
-    void remove_jumptables();
-    bool analyze_functions();
-    void relocate(PIMAGE_SECTION_HEADER sec);
-    bool apply_relocations(PIMAGE_SECTION_HEADER sec);
-    void compile(PIMAGE_SECTION_HEADER sec);
-    void add_custom_entry(PIMAGE_SECTION_HEADER sec);
     bool flatten_control_flow(vector<function_t>::iterator& func_iter);
     bool mangle_lea(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
     bool mangle_ff(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);

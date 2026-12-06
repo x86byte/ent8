@@ -91,16 +91,27 @@ int main(int argc, char* argv[]) {
         pe.compact_section(
                 ".ndata", PE_NDATA_SIZE,
                 IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_INITIALIZED_DATA);
+        if (pe.section(".ndata") == nullptr)
+            throw runtime_error("Failed to create .ndata section");
         pe.adjacent_section(
                 ".rsdata", rsdata_sz,
                 IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE,
                 pe.section(".ndata"));
+        if (pe.section(".rsdata") == nullptr)
+            throw runtime_error("Failed to create .rsdata section");
         pe.append_section(
                 ".textx", PE_TEXTX_SIZE,
                 IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE);
+        if (pe.section(".textx") == nullptr)
+            throw runtime_error("Failed to create .textx section");
         auto* sec_keys = pe.section(".ndata");
         auto* sec_stub = pe.section(".rsdata");
         auto* sec_code = pe.section(".textx");
+        if (sec_keys == nullptr || sec_stub == nullptr || sec_code == nullptr)
+            throw runtime_error("One or more required sections are missing");
+
+        if (functions.empty())
+            throw runtime_error("No functions available to protect (PDB missing and no .pdata entries)");
         println(MSG_INFO "Sections created:");
         println("    .ndata  RVA=0x%08X  size=4KB       (compact, key store)",
                 sec_keys->VirtualAddress);
@@ -121,14 +132,19 @@ int main(int argc, char* argv[]) {
         dbg_log(MSG_DBG "pe.save() complete.\n"); fflush(stdout);
         {
             ifstream fin(out_path, ios::binary | ios::ate);
-            if (fin.is_open()) {
-                auto fsz = (size_t)fin.tellg();
-                fin.seekg(0);
-                vector<uint8_t> fbuf(fsz);
-                fin.read((char*)fbuf.data(), (streamsize)fsz);
-                fin.close();
-                auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(fbuf.data());
-                if (dos->e_magic == IMAGE_DOS_SIGNATURE && fsz > (size_t)dos->e_lfanew + 4) {
+            if (!fin.is_open())
+                throw runtime_error("Saved output file could not be opened: " + out_path);
+            auto fsz = (size_t)fin.tellg();
+            if (fsz == 0)
+                throw runtime_error("Saved output file is empty: " + out_path);
+            fin.seekg(0);
+            vector<uint8_t> fbuf(fsz);
+            fin.read((char*)fbuf.data(), (streamsize)fsz);
+            fin.close();
+            if ((size_t)fin.gcount() != fsz)
+                throw runtime_error("Saved output file was only partially read: " + out_path);
+            auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(fbuf.data());
+            if (dos->e_magic == IMAGE_DOS_SIGNATURE && fsz > (size_t)dos->e_lfanew + 4) {
                     auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(fbuf.data() + dos->e_lfanew);
                     if (nt->Signature == IMAGE_NT_SIGNATURE) {
                         nt->OptionalHeader.CheckSum = 0;
@@ -162,7 +178,6 @@ int main(int argc, char* argv[]) {
                                 ck, fsz);
                     }
                 }
-            }
         }
         println(MSG_SUCCESS "Output : %s", out_path.c_str());
     }

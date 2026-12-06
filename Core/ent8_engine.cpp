@@ -1368,27 +1368,27 @@ int cnt_fns_done    = 0;
                 if (mangle_or(func, ins))
                     ++cnt_or;
             if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(40)))
+                && (complex_fn ? OBF_GATE(120) : OBF_GATE(12)))
                 if (inject_code_integrity_check(func, ins, *ii))
                     ++cnt_integrity;
             if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(60)))
+                && (complex_fn ? OBF_GATE(150) : OBF_GATE(18)))
                 if (insert_timing_check(func, ins, *ii))
                     ++cnt_timing;
             if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(50)))
+                && (complex_fn ? OBF_GATE(140) : OBF_GATE(15)))
                 if (insert_stack_canary(func, ins, *ii))
                     ++cnt_canary;
             if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(70)))
+                && (complex_fn ? OBF_GATE(150) : OBF_GATE(18)))
                 if (insert_control_flow_guard(func, ins, *ii))
                     ++cnt_cfi;
             if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(80)))
+                && (complex_fn ? OBF_GATE(160) : OBF_GATE(20)))
                 if (insert_anti_patch_trap(func, ins, *ii))
                     ++cnt_anti_patch;
             if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(90)))
+                && (complex_fn ? OBF_GATE(160) : OBF_GATE(22)))
                 if (insert_data_corruption_trap(func, ins, *ii))
                     ++cnt_data_corrupt;
 

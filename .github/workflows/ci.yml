@@ -153,14 +153,6 @@ jobs:
               exit /b 1
             )
           )
-          if exist C:\Windows\System32\ntoskrnl.exe (
-            copy /y C:\Windows\System32\ntoskrnl.exe ci_work\ntoskrnl.exe >nul
-            build\bin\Release\ent8.exe ci_work\ntoskrnl.exe
-            if not exist ci_work\ntoskrnl.ent8.exe (
-              echo [ERROR] Failed to protect PDB-less ntoskrnl.exe
-              exit /b 1
-            )
-          )
 
       - name: Upload Release artifact
         if: matrix.config == 'Release' && github.event_name == 'push'

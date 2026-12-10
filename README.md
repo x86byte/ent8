@@ -76,4 +76,7 @@ ent8 is verified across C++ and Rust x64 executables and DLLs (both with PDB sym
 
 ## License
 
+<img width="2048" height="2048" alt="e8_logo" src="https://github.com/user-attachments/assets/a1c68bf8-8ba7-4b87-a9f3-d207e5879e76" />
+
+
 GNU Affero General Public License v3.0 (AGPL-3.0). See [LICENSE](LICENSE).

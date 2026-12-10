@@ -2,6 +2,9 @@
 
 ent8 is a Bin2Bin obfuscator for 64-bit Windows PE software protection (`.exe`, `.dll`, `.sys`), targeting C++, Rust, and Windows kernel/system binaries including `ntoskrnl` and kernel-mode drivers.
 
+<img width="2720" height="1530" alt="Gemini_Generated_Image_344cel344cel344c" src="https://github.com/user-attachments/assets/b260fdef-db20-4861-89ae-a1dc05662d23" />
+
+
 It operates directly on compiled x64 PE binaries without source code modifications, intermediate representations, or compiler plugins. ent8 reconstructs per-function control flow and dataflow semantics, applies layered binary protections, and writes a standalone protected binary (`<name>.ent8.<ext>`) while preserving Windows x64 exception unwinding, DLL base relocations, and runtime behavior.
 
 ## Protections

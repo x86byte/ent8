@@ -637,6 +637,8 @@ bool obfuscator::vm_virtualize_sequence(
         if (mode == 0)      a.add(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
         else if (mode == 1) a.sub(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
         else                a.xor_(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+        a.pushfq();
+        a.pop(x86::qword_ptr(x86::r14, 128));
         a.jmp(loop_lbl);
     };
     emit_ri32(h_lbl[VM_ADD_RI32], 0);

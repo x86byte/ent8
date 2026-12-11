@@ -123,8 +123,8 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
             break;
         }
     }
-    if (is_rust)
-        println("\n  [ent8] Rust binary detected — enabling safe transform mode for complex functions");
+    // if (is_rust)
+    //     println("\n  [ent8] Rust binary detected — enabling safe transform mode for complex functions");
 }
 void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                                          PIMAGE_SECTION_HEADER sec_stub)
@@ -1089,11 +1089,11 @@ void obfuscator::run_semantic_scan() {
         fn_stats.push_back({ fn.name,
                              (uint64_t)sec->VirtualAddress + fn.offset,
                              nb, fa.total_instrs, callees, fa.crypto_count });
-        println("  [ent8] %-40s  intensity=%d  bb=%-4d  loops=%d  merges=%d  consts=%d%s",
-               fn.name.c_str(),
-               fa.profile.intensity, nb,
-               fa.loop_count, fa.merge_count, fa.crypto_count,
-               fa.profile.is_crypto_func ? "  [CRYPTO]" : "");
+        // println("  [ent8] %-40s  intensity=%d  bb=%-4d  loops=%d  merges=%d  consts=%d%s",
+        //        fn.name.c_str(),
+        //        fa.profile.intensity, nb,
+        //        fa.loop_count, fa.merge_count, fa.crypto_count,
+        //        fa.profile.is_crypto_func ? "  [CRYPTO]" : "");
         func_analyses[fn.func_id] = move(fa);
         ++n_ok;
     }
@@ -1127,8 +1127,8 @@ void obfuscator::run_semantic_scan() {
                fs.blocks, fs.instrs, fs.callees, fs.consts);
     }
     println("");
-    println("[ent8] Analyzed %d / %d functions (%d crypto, %d skipped)",
-           n_ok, (int)functions.size(), n_crypto, n_skip);
+    // println("[ent8] Analyzed %d / %d functions (%d crypto, %d skipped)",
+    //        n_ok, (int)functions.size(), n_crypto, n_skip);
 }
 void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
                      PIMAGE_SECTION_HEADER sec_keys,

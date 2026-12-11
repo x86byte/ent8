@@ -196,6 +196,14 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         a.jz(dbg_ok);
         a.ud2();
         a.bind(dbg_ok);
+
+        asmjit::Label ngf_ok = a.newLabel();
+        a.mov(x86::r10, peb_mem);                                    // PEB
+        a.mov(x86::r10d, x86::dword_ptr(x86::r10, 0xBC));            // NtGlobalFlag
+        a.and_(x86::r10d, 0x70);
+        a.jz(ngf_ok);
+        a.ud2();
+        a.bind(ngf_ok);
     }
     a.add(x86::rax, x86::r11);            // rax = image_base + ep
     a.jmp(x86::rax);

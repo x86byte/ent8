@@ -226,6 +226,71 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     opt->AddressOfEntryPoint = stub_rva;
     dbg_log("[dbg] layered entry: hidden_off=%u stub_size=%zu stub_fnv=0x%08X\n",
             hidden_off, ssz, stub_fnv);
+
+    // Emit position-independent PEB + Export Table FNV-1a API resolver into .rsdata
+    // (after the entry stub, before kNullUnwindOffset=256) so runtime checks can resolve
+    // kernel32/ntdll APIs dynamically without static .idata entries.
+    const uint32_t resolver_rva = stub_rva + (uint32_t)((ssz + 15) & ~15ull);
+    if (resolver_rva + 96 <= sec_stub->VirtualAddress + 256) {
+        asmjit::CodeHolder rch;
+        rch.init(rt.environment());
+        asmjit::x86::Assembler ra(&rch);
+        // uint64_t ent8_resolve_api(uint32_t fnv_hash_in_ecx)
+        // Walks PEB -> Ldr -> InMemoryOrderModuleList -> 3rd entry (kernel32.dll) -> ExportDir
+        asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
+        peb_m.setSegment(x86::gs);
+        ra.mov(x86::rax, peb_m);
+        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18)); // Ldr
+        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x20)); // InMemoryOrderModuleList.Flink (exe)
+        ra.mov(x86::rax, x86::qword_ptr(x86::rax));       // ntdll.dll
+        ra.mov(x86::rax, x86::qword_ptr(x86::rax));       // kernel32.dll
+        ra.mov(x86::r8,  x86::qword_ptr(x86::rax, 0x20)); // DllBase
+        ra.mov(x86::edx, x86::dword_ptr(x86::r8,  0x3C)); // e_lfanew
+        ra.add(x86::rdx, x86::r8);                        // IMAGE_NT_HEADERS64
+        ra.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88)); // ExportDir RVA
+        ra.add(x86::rdx, x86::r8);                        // IMAGE_EXPORT_DIRECTORY
+        ra.mov(x86::r9d, x86::dword_ptr(x86::rdx, 0x18)); // NumberOfNames
+        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20));// AddressOfNames RVA
+        ra.add(x86::r10, x86::r8);
+        asmjit::Label loop_n = ra.newLabel(), not_found = ra.newLabel(), hash_l = ra.newLabel(), hash_done = ra.newLabel();
+        ra.bind(loop_n);
+        ra.test(x86::r9d, x86::r9d);
+        ra.jz(not_found);
+        ra.dec(x86::r9d);
+        ra.mov(x86::r11d, x86::dword_ptr(x86::r10, x86::r9, 2));
+        ra.add(x86::r11, x86::r8);                        // name ptr
+        ra.mov(x86::eax, 0x811C9DC5u);                    // FNV-1a basis
+        ra.bind(hash_l);
+        ra.movzx(x86::esi, x86::byte_ptr(x86::r11));
+        ra.test(x86::esi, x86::esi);
+        ra.jz(hash_done);
+        ra.xor_(x86::eax, x86::esi);
+        ra.imul(x86::eax, x86::eax, 0x01000193u);
+        ra.inc(x86::r11);
+        ra.jmp(hash_l);
+        ra.bind(hash_done);
+        ra.cmp(x86::eax, x86::ecx);
+        ra.jne(loop_n);
+        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x24));// AddressOfNameOrdinals
+        ra.add(x86::r10, x86::r8);
+        ra.movzx(x86::r9d, x86::word_ptr(x86::r10, x86::r9, 1));
+        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C));// AddressOfFunctions
+        ra.add(x86::r10, x86::r8);
+        ra.mov(x86::eax, x86::dword_ptr(x86::r10, x86::r9, 2));
+        ra.add(x86::rax, x86::r8);
+        ra.ret();
+        ra.bind(not_found);
+        ra.xor_(x86::eax, x86::eax);
+        ra.ret();
+        const uint8_t* rb = rch.textSection()->buffer().data();
+        const size_t   rsz = rch.textSection()->buffer().size();
+        if (resolver_rva + rsz <= sec_stub->VirtualAddress + 256) {
+            memcpy(buf + resolver_rva, rb, rsz);
+            if (hidden_off + 12 <= sec_keys->SizeOfRawData) {
+                memcpy(buf + ndata_rva + hidden_off + 8, &resolver_rva, sizeof(resolver_rva));
+            }
+        }
+    }
 }
 bool obfuscator::resolve_va_to_instr(uint64_t va,
                                      instruction_t** out_instr,
@@ -1466,7 +1531,7 @@ int cnt_fns_done    = 0;
                 && OBF_GATE(2))
                 if (mba_mutate_imul(func, ins))
                     ++cnt_mba_ops;
-            if (func->mutateobf && !complex_fn && OBF_GATE(15))
+            if (func->mutateobf && !complex_fn && !func->is_virtualized && OBF_GATE(15))
                 if (vm_virtualize_sequence(func, ins))
                     ++cnt_vm_ops;
             // NEW transforms
@@ -1490,6 +1555,13 @@ int cnt_fns_done    = 0;
                 if (insert_branch_predictor_poison(func, ins, *ii))
                     ++cnt_branch_poison;
         }
+        }
+        if (func->mutateobf && !complex_fn &&
+            (func->name == "main" || func->name == "wmain" ||
+             func->name == "WinMain" || func->name == "wWinMain" ||
+             func->name == "DllMain" || func->name.rfind("ent8_vm_", 0) == 0)) {
+            if (vm_virtualize_function(func))
+                ++cnt_vm_ops;
         }
         if (fa && func->mutateobf && !complex_fn) {
             if (inject_fake_call_graph(func))

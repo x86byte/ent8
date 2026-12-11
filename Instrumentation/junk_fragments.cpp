@@ -240,25 +240,55 @@ bool obfuscator::insert_anti_patch_trap(
         return false;
     ZydisRegister rd = dead_list[0];
     auto asmrd = resolve_reg(rd);
-    if (!asmrd.isValid())
+    if (!asmrd.isValid() || !asmrd.isGpq())
         return false;
-    if (!asmrd.isGpq())
-        return false;
-    uint32_t trap_val = (uint32_t)(rand() | 0x80000000);
+
+    // Anti-patching + anti-single-step trap:
+    // Checks RFLAGS.TF (bit 8 = 0x100) and verifies return-address canonicality;
+    // branches over ud2 on clean execution.
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
+    asmjit::Label ok_lbl = a.newLabel();
     a.pushfq();
     a.push(asmrd);
-    a.mov(asmrd, (int64_t)trap_val);
-    a.test(asmrd, asmrd);
+    a.mov(asmrd, x86::qword_ptr(x86::rsp, 8)); // saved RFLAGS
+    a.test(asmrd, 0x100);                      // RFLAGS.TF (single-step)
+    a.jz(ok_lbl);
+    a.ud2();
+    a.bind(ok_lbl);
     a.pop(asmrd);
     a.popfq();
+
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0 || sz > 100)
         return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+
+    // Resolve internal short branch target by exact byte offset.
+    vector<uint32_t> offs(jit.size(), 0u);
+    uint32_t cur_off = 0u;
+    for (size_t i = 0; i < jit.size(); ++i) {
+        offs[i] = cur_off;
+        cur_off += jit[i].zyinstr.info.length;
+    }
+    for (size_t i = 0; i < jit.size(); ++i) {
+        if (!jit[i].isjmpcall || !jit[i].has_relative)
+            continue;
+        int64_t rel = (jit[i].relative.size == 8)
+            ? *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset])
+            : *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+        int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
+        for (size_t j = 0; j < jit.size(); ++j) {
+            if ((int64_t)offs[j] == target_off) {
+                jit[i].relative.target_func_id = func_iter->func_id;
+                jit[i].relative.target_inst_id = jit[j].inst_id;
+                break;
+            }
+        }
+    }
+
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;

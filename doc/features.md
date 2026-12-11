@@ -58,6 +58,20 @@ Encodes immediate operands of `mov reg, imm` using randomized invertible bijecti
 - `Instrumentation/mutate_lea.cpp`: shifts 32-bit RIP-relative LEA targets by a bounded random offset (`[0x10000, 0x0FFFFFFF]`) and emits a compensating `lea reg, [reg - offset]`.
 - `Instrumentation/mutate_logic.cpp`: splits `xor`/`and`/`or` immediate operands into chained operations under conservative flag liveness checks.
 - `Instrumentation/mutate_sub.cpp` and `Instrumentation/mutate_add.cpp`: rewrites `sub`, `add`, `neg`, `not`, `inc`, and `dec` while preserving `RFLAGS` semantics (`pushfq`/`popfq` around `not` rewrites).
+
+## Static Surface Hiding and Virtualization
+
+### String Encryption at Rest (`Core/ent8_engine.cpp`)
+
+Scans `.rdata` for `LEA [rip + disp32]`-referenced ASCII strings, encrypts them in-place on disk with per-string keys using a 32-bit ARX and odd-multiply stream cipher (`rol32(key ^ (i * 0x9E3779B1), 7) * 0x85EBCA6B`), and stores the string metadata table in `.ndata` encrypted with a per-build rolling key (`rol32(tbl_key ^ (idx * 0x9E3779B1), 11) * 0xC2B2AE35`). The layered entry stub decodes the metadata and decrypts `.rdata` strings in-place at load time before transferring control to the original entry point.
+
+### Import Obfuscation and PEB API Resolution (`Core/ent8_engine.cpp`)
+
+Hides sensitive `KERNEL32.dll` imports in `.idata` by zeroing their `IMAGE_IMPORT_BY_NAME` strings on disk, redirecting their `OriginalFirstThunk` entries to a harmless `KERNEL32.dll` import, and storing the `(iat_rva, fnv_hash)` table in `.ndata` encrypted with the per-build ARX and odd-multiply rolling key. At load time, the entry stub invokes a position-independent `PEB -> Ldr -> InMemoryOrderModuleList -> kernel32.dll -> IMAGE_EXPORT_DIRECTORY` FNV-1a walker to populate the hidden IAT slots dynamically.
+
+### Code Virtualization (`Instrumentation/vm_virtualize.cpp`, `Core/ent8_engine.cpp`)
+
+Translates native x64 instruction sequences into randomized per-site 256-slot bytecode encrypted with an 8-bit ARX and odd-multiply stream cipher, executed by a register-based VM with MBA-obfuscated handlers and accurate `vflags` preservation. Targeted critical functions (`main`, `wmain`, `WinMain`, `wWinMain`, `DllMain`, and `ent8_vm_*`-prefixed functions) are virtualized across all eligible sequences without random gating.
 - `Instrumentation/mutate_stack.cpp`: expands `push reg` to `lea rsp, [rsp - 8]; mov [rsp], reg` and `pop reg` to `mov reg, [rsp]; lea rsp, [rsp + 8]` without clobbering `RFLAGS`.
 
 ## Anti-Disassembly and Anti-Analysis

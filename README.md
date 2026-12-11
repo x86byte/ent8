@@ -74,6 +74,11 @@ ent8 automatically detects Rust binaries, separates statically-linked runtime an
 
 ent8 is verified across C++ and Rust x64 executables and DLLs (both with PDB symbols and stripped PDB-less binaries) as well as real-world Windows PE and SEH test binaries from [aftermathlabs/bintests](https://github.com/aftermathlabs/bintests). Thanks to AftermathLabs for maintaining an open Windows PE binary rewriting test suite.
 
+Thanks also to the maintainers of the open-source libraries powering ent8:
+- [zyantific/zydis](https://github.com/zyantific/zydis) for x86-64 disassembly and instruction decoding.
+- [asmjit/asmjit](https://github.com/asmjit/asmjit) for x86-64 machine code generation.
+- [MolecularMatters/raw_pdb](https://github.com/MolecularMatters/raw_pdb) for PDB symbol parsing.
+
 ## License
 
 <img width="2048" height="2048" alt="e8_logo" src="https://github.com/user-attachments/assets/a1c68bf8-8ba7-4b87-a9f3-d207e5879e76" />

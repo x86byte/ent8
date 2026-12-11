@@ -1458,7 +1458,7 @@ int cnt_fns_done    = 0;
                 && OBF_GATE(2))
                 if (mba_mutate_imul(func, ins))
                     ++cnt_mba_ops;
-            if (func->mutateobf && !complex_fn && OBF_GATE(6))
+            if (func->mutateobf && !complex_fn && OBF_GATE(15))
                 if (vm_virtualize_sequence(func, ins))
                     ++cnt_vm_ops;
             // NEW transforms

@@ -520,6 +520,8 @@ bool obfuscator::vm_virtualize_sequence(
     a.bind(h_lbl[VM_ADD32_RR]);
     decode_dst_src();
     a.add(x86::eax, x86::dword_ptr(x86::r14, x86::rcx, 3));
+    a.pushfq();
+    a.pop(x86::qword_ptr(x86::r14, 128));
     a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
     a.jmp(loop_lbl);
 
@@ -540,6 +542,8 @@ bool obfuscator::vm_virtualize_sequence(
     decode_dst_src();
     a.mov(x86::edx, x86::dword_ptr(x86::r14, x86::rcx, 3));
     a.sub(x86::edx, x86::eax);
+    a.pushfq();
+    a.pop(x86::qword_ptr(x86::r14, 128));
     a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rdx);
     a.jmp(loop_lbl);
 
@@ -557,28 +561,38 @@ bool obfuscator::vm_virtualize_sequence(
     a.bind(h_lbl[VM_XOR32_RR]);
     decode_dst_src();
     a.xor_(x86::eax, x86::dword_ptr(x86::r14, x86::rcx, 3));
+    a.pushfq();
+    a.pop(x86::qword_ptr(x86::r14, 128));
     a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
     a.jmp(loop_lbl);
 
     a.bind(h_lbl[VM_AND_RR]);
     decode_dst_src();
     a.and_(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+    a.pushfq();
+    a.pop(x86::qword_ptr(x86::r14, 128));
     a.jmp(loop_lbl);
 
     a.bind(h_lbl[VM_AND32_RR]);
     decode_dst_src();
     a.and_(x86::eax, x86::dword_ptr(x86::r14, x86::rcx, 3));
+    a.pushfq();
+    a.pop(x86::qword_ptr(x86::r14, 128));
     a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
     a.jmp(loop_lbl);
 
     a.bind(h_lbl[VM_OR_RR]);
     decode_dst_src();
     a.or_(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+    a.pushfq();
+    a.pop(x86::qword_ptr(x86::r14, 128));
     a.jmp(loop_lbl);
 
     a.bind(h_lbl[VM_OR32_RR]);
     decode_dst_src();
     a.or_(x86::eax, x86::dword_ptr(x86::r14, x86::rcx, 3));
+    a.pushfq();
+    a.pop(x86::qword_ptr(x86::r14, 128));
     a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
     a.jmp(loop_lbl);
 

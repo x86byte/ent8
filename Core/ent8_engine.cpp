@@ -493,7 +493,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     // (after the entry stub, before kNullUnwindOffset=256) so runtime checks can resolve
     // kernel32/ntdll APIs dynamically without static .idata entries.
     const uint32_t resolver_rva = stub_rva + (uint32_t)((ssz + 15) & ~15ull);
-    if (resolver_rva + 96 <= sec_stub->VirtualAddress + 256) {
+    if (resolver_rva + 96 <= sec_stub->VirtualAddress + 1024) {
         asmjit::CodeHolder rch;
         rch.init(rt.environment());
         asmjit::x86::Assembler ra(&rch);
@@ -546,7 +546,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         ra.ret();
         const uint8_t* rb = rch.textSection()->buffer().data();
         const size_t   rsz = rch.textSection()->buffer().size();
-        if (resolver_rva + rsz <= sec_stub->VirtualAddress + 256) {
+        if (resolver_rva + rsz <= sec_stub->VirtualAddress + 1024) {
             memcpy(buf + resolver_rva, rb, rsz);
             if (hidden_off + 12 <= sec_keys->SizeOfRawData) {
                 memcpy(buf + ndata_rva + hidden_off + 8, &resolver_rva, sizeof(resolver_rva));
@@ -1203,8 +1203,8 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
     // Reserve the first 256 bytes of .rsdata for the entry decryptor stub
     // (inject_entry_trampoline writes ~60 bytes at offset 0) so null_unwind_rva
     // and the merged .pdata table never collide with stub code.
-    constexpr uint32_t kNullUnwindOffset = 256u;
-    constexpr uint32_t kPdataOffset      = 264u;
+    constexpr uint32_t kNullUnwindOffset = 1024u;
+    constexpr uint32_t kPdataOffset      = 1032u;
     uint32_t null_unwind_rva = sec_stub->VirtualAddress + kNullUnwindOffset;
     if (null_unwind_rva + 4 > buf_size) {
         println("[warn] emit_textx_pdata: no space for null UNWIND_INFO — skipped");

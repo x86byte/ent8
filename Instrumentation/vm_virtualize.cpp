@@ -53,6 +53,15 @@ enum VmOpKind : size_t {
     VM_CMP64_RI32,
     VM_TEST64_RR,
     VM_TEST64_RI32,
+    VM_XCHG_RR,
+    VM_BSWAP64,
+    VM_BSWAP32,
+    VM_CDQE,
+    VM_MOVSXD_RR,
+    VM_AND_RI32,
+    VM_OR_RI32,
+    VM_CMOVZ_RR,
+    VM_CMOVNZ_RR,
     VM_HALT,
     VM_OP_COUNT
 };
@@ -116,13 +125,28 @@ static bool encode_vm_insn(
     const auto& zy = ins.zyinstr;
     auto mn = zy.info.mnemonic;
 
-    if (zy.info.operand_count_visible == 1) {
+        if (zy.info.operand_count_visible == 0) {
+            if (mn == ZYDIS_MNEMONIC_CDQE) {
+                bc.push_back(op_map[VM_CDQE]);
+                return true;
+            }
+            return false;
+        }
+
+        if (zy.info.operand_count_visible == 1) {
         const auto& op0 = zy.operands[0];
         if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER)
             return false;
         bool is32 = false;
         int dst = zyreg_to_vm_idx(op0.reg.value, is32);
-        if (dst < 0 || dst == 4 || is32)
+        if (dst < 0 || dst == 4)
+            return false;
+        if (mn == ZYDIS_MNEMONIC_BSWAP) {
+            bc.push_back(op_map[is32 ? VM_BSWAP32 : VM_BSWAP64]);
+            bc.push_back((uint8_t)dst);
+            return true;
+        }
+        if (is32)
             return false;
         VmOpKind kind = VM_OP_COUNT;
         if      (mn == ZYDIS_MNEMONIC_INC) kind = VM_INC_R;
@@ -238,19 +262,30 @@ static bool encode_vm_insn(
     if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER) {
         bool s32 = false;
         int src = zyreg_to_vm_idx(op1.reg.value, s32);
-        if (src < 0 || src == 4 || d32 != s32)
+        if (src < 0 || src == 4)
+            return false;
+        if (!d32 && s32 && mn == ZYDIS_MNEMONIC_MOVSXD) {
+            bc.push_back(op_map[VM_MOVSXD_RR]);
+            bc.push_back((uint8_t)dst);
+            bc.push_back((uint8_t)src);
+            return true;
+        }
+        if (d32 != s32)
             return false;
         VmOpKind kind = VM_OP_COUNT;
         if (!d32) {
-            if      (mn == ZYDIS_MNEMONIC_MOV)  kind = VM_MOV_RR;
-            else if (mn == ZYDIS_MNEMONIC_ADD)  kind = VM_ADD_RR;
-            else if (mn == ZYDIS_MNEMONIC_SUB)  kind = VM_SUB_RR;
-            else if (mn == ZYDIS_MNEMONIC_XOR)  kind = VM_XOR_RR;
-            else if (mn == ZYDIS_MNEMONIC_AND)  kind = VM_AND_RR;
-            else if (mn == ZYDIS_MNEMONIC_OR)   kind = VM_OR_RR;
-            else if (mn == ZYDIS_MNEMONIC_IMUL) kind = VM_IMUL_RR;
-            else if (mn == ZYDIS_MNEMONIC_CMP)  kind = VM_CMP64_RR;
-            else if (mn == ZYDIS_MNEMONIC_TEST) kind = VM_TEST64_RR;
+            if      (mn == ZYDIS_MNEMONIC_MOV)    kind = VM_MOV_RR;
+            else if (mn == ZYDIS_MNEMONIC_ADD)    kind = VM_ADD_RR;
+            else if (mn == ZYDIS_MNEMONIC_SUB)    kind = VM_SUB_RR;
+            else if (mn == ZYDIS_MNEMONIC_XOR)    kind = VM_XOR_RR;
+            else if (mn == ZYDIS_MNEMONIC_AND)    kind = VM_AND_RR;
+            else if (mn == ZYDIS_MNEMONIC_OR)     kind = VM_OR_RR;
+            else if (mn == ZYDIS_MNEMONIC_IMUL)   kind = VM_IMUL_RR;
+            else if (mn == ZYDIS_MNEMONIC_CMP)    kind = VM_CMP64_RR;
+            else if (mn == ZYDIS_MNEMONIC_TEST)   kind = VM_TEST64_RR;
+            else if (mn == ZYDIS_MNEMONIC_XCHG)   kind = VM_XCHG_RR;
+            else if (mn == ZYDIS_MNEMONIC_CMOVZ)  kind = VM_CMOVZ_RR;
+            else if (mn == ZYDIS_MNEMONIC_CMOVNZ) kind = VM_CMOVNZ_RR;
             else return false;
         } else {
             if      (mn == ZYDIS_MNEMONIC_MOV) kind = VM_MOV32_RR;
@@ -302,6 +337,8 @@ static bool encode_vm_insn(
             if      (mn == ZYDIS_MNEMONIC_ADD)  kind = VM_ADD_RI32;
             else if (mn == ZYDIS_MNEMONIC_SUB)  kind = VM_SUB_RI32;
             else if (mn == ZYDIS_MNEMONIC_XOR)  kind = VM_XOR_RI32;
+            else if (mn == ZYDIS_MNEMONIC_AND)  kind = VM_AND_RI32;
+            else if (mn == ZYDIS_MNEMONIC_OR)   kind = VM_OR_RI32;
             else if (mn == ZYDIS_MNEMONIC_CMP)  kind = VM_CMP64_RI32;
             else if (mn == ZYDIS_MNEMONIC_TEST) kind = VM_TEST64_RI32;
             else return false;
@@ -739,6 +776,82 @@ bool obfuscator::vm_virtualize_sequence(
     a.test(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
     a.pushfq();
     a.pop(x86::qword_ptr(x86::r14, 128));
+    a.jmp(loop_lbl);
+
+    // --- Extended 64-bit / 32-bit / Flag-Conditional Handlers ---
+    a.bind(h_lbl[VM_XCHG_RR]);
+    decode_dst_src();
+    a.mov(x86::r15, x86::qword_ptr(x86::r14, x86::rcx, 3));
+    a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+    a.mov(x86::qword_ptr(x86::r14, x86::rdx, 3), x86::r15);
+    a.jmp(loop_lbl);
+
+    a.bind(h_lbl[VM_BSWAP64]);
+    next_byte();
+    a.movzx(x86::ecx, x86::al);
+    a.mov(x86::rax, x86::qword_ptr(x86::r14, x86::rcx, 3));
+    a.bswap(x86::rax);
+    a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+    a.jmp(loop_lbl);
+
+    a.bind(h_lbl[VM_BSWAP32]);
+    next_byte();
+    a.movzx(x86::ecx, x86::al);
+    a.mov(x86::eax, x86::dword_ptr(x86::r14, x86::rcx, 3));
+    a.bswap(x86::eax);
+    a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+    a.jmp(loop_lbl);
+
+    a.bind(h_lbl[VM_CDQE]);
+    a.movsxd(x86::rax, x86::dword_ptr(x86::r14, 0));
+    a.mov(x86::qword_ptr(x86::r14, 0), x86::rax);
+    a.jmp(loop_lbl);
+
+    a.bind(h_lbl[VM_MOVSXD_RR]);
+    next_byte();
+    a.movzx(x86::ecx, x86::al);
+    next_byte();
+    a.movzx(x86::edx, x86::al);
+    a.movsxd(x86::rax, x86::dword_ptr(x86::r14, x86::rdx, 3));
+    a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+    a.jmp(loop_lbl);
+
+    a.bind(h_lbl[VM_AND_RI32]);
+    next_byte();
+    a.movzx(x86::ecx, x86::al);
+    read_imm32_to_rax();
+    a.and_(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+    a.jmp(loop_lbl);
+
+    a.bind(h_lbl[VM_OR_RI32]);
+    next_byte();
+    a.movzx(x86::ecx, x86::al);
+    read_imm32_to_rax();
+    a.or_(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+    a.jmp(loop_lbl);
+
+    a.bind(h_lbl[VM_CMOVZ_RR]);
+    decode_dst_src();
+    a.push(x86::qword_ptr(x86::r14, 128));
+    a.popfq();
+    {
+        asmjit::Label skip_cz = a.newLabel();
+        a.jnz(skip_cz);
+        a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+        a.bind(skip_cz);
+    }
+    a.jmp(loop_lbl);
+
+    a.bind(h_lbl[VM_CMOVNZ_RR]);
+    decode_dst_src();
+    a.push(x86::qword_ptr(x86::r14, 128));
+    a.popfq();
+    {
+        asmjit::Label skip_cnz = a.newLabel();
+        a.jz(skip_cnz);
+        a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+        a.bind(skip_cnz);
+    }
     a.jmp(loop_lbl);
 
     // --- Exit VM ---

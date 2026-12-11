@@ -169,13 +169,29 @@ static vector<uint8_t> gadget_fake_call_desync() {
     };
 }
 
+// 6. Decompiler frame-pointer & stack-alignment breaker:
+//    Complementary Jcc jumps over an unreachable frame-teardown + bogus stack
+//    adjustment + rogue 0x48 0xB8 prefix, triggering sp-analysis failure.
+static vector<uint8_t> gadget_decompiler_sp_break() {
+    auto [c1, nc1] = pick_jcc_pair();
+    return {
+        c1, 0x0D, nc1, 0x0B,
+        0x48, 0x89, 0xEC,       // mov rsp, rbp
+        0x5D,                   // pop rbp
+        0x48, 0x83, 0xEC, 0x78, // sub rsp, 0x78
+        0xC3,                   // ret
+        0x48, 0xB8              // rogue movabs rax, imm64 prefix
+    };
+}
+
 static vector<uint8_t> pick_aggressive_gadget() {
-    switch (rand() % 5) {
+    switch (rand() % 6) {
     case 0: return gadget_jcc_overlap();
     case 1: return gadget_nested_pyramid();
     case 2: return gadget_mid_insn_overlap();
     case 3: return gadget_fake_stack_corrupt();
     case 4: return gadget_fake_call_desync();
+    case 5: return gadget_decompiler_sp_break();
     default: return gadget_jcc_overlap();
     }
 }

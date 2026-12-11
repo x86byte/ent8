@@ -30,7 +30,7 @@
 #define LOG_WARN(fmt, ...)       printf(MSG_WARN fmt, ##__VA_ARGS__)
 #define LOG_ERROR(fmt, ...)      printf(MSG_ERROR fmt, ##__VA_ARGS__)
 #define LOG_FATAL(fmt, ...)      fprintf(stderr, MSG_ERR_FATAL fmt, ##__VA_ARGS__)
-#define LOG_DBG(fmt, ...)        dbg_log(MSG_DBG fmt, ##__VA_ARGS__)
+#define LOG_DBG(fmt, ...)        ((void)0)
 
 // ── Obfuscation probability gates ──────────────────────────────────
 //  OBF_GATE(n) → true with 1/n probability   (rand() % n == 0)

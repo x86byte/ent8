@@ -6,10 +6,11 @@
 #include <cstdarg>
 #include <cstdio>
 static inline void dbg_log(const char* fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    vprintf(fmt, args);
-    va_end(args);
+    (void)fmt;
+    // va_list args;
+    // va_start(args, fmt);
+    // vprintf(fmt, args);
+    // va_end(args);
 }
 #include "../Utils/pdb_parser.hpp"
 #include "../Materialization/semantic_bridge.hpp"

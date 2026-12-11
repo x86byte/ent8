@@ -193,10 +193,18 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                 "IsDebuggerPresent", "CheckRemoteDebuggerPresent", "GetProcAddress",
                 "LoadLibraryA", "LoadLibraryW", "LoadLibraryExA", "LoadLibraryExW",
                 "VirtualProtect", "VirtualAlloc", "VirtualFree",
-                "OutputDebugStringA", "OutputDebugStringW"
+                "OutputDebugStringA", "OutputDebugStringW",
+                "GetModuleHandleA", "GetModuleHandleW",
+                "GetModuleFileNameA", "GetModuleFileNameW",
+                "CreateFileA", "CreateFileW", "ReadFile", "WriteFile", "CloseHandle",
+                "GetCommandLineA", "GetCommandLineW",
+                "GetEnvironmentVariableA", "GetEnvironmentVariableW",
+                "QueryPerformanceCounter", "GetTickCount64",
+                "GetCurrentProcessId", "Sleep", "TerminateProcess"
             };
-            for (size_t i = 0; ilt[i] != 0 && hidden_iats.size() < 32; ++i) {
+            for (size_t i = 0; ilt[i] != 0 && hidden_iats.size() < 64; ++i) {
                 if (ilt[i] & IMAGE_ORDINAL_FLAG64) continue;
+                if (ilt[i] == dummy_ilt) continue;
                 uint32_t ibn_rva = (uint32_t)ilt[i];
                 char* fn = reinterpret_cast<char*>(buf + ibn_rva + 2);
                 bool match = false;
@@ -257,8 +265,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                     }
                     if (!ok || slen < 8 || slen > 96 || rva + slen >= rd_end || buf[rva + slen] != 0) continue;
                     uint32_t skey = ((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u;
-                    for (uint32_t j = 0; j <= slen; ++j)
-                        buf[rva + j] ^= (uint8_t)((skey >> ((j & 3) * 8)) ^ (j * 0x5Au));
+                    for (uint32_t j = 0; j <= slen; ++j) {
+                        uint32_t st = skey ^ (j * 0x9E3779B1u);
+                        st = ((st << 7) | (st >> 25)) * 0x85EBCA6Bu;
+                        buf[rva + j] ^= (uint8_t)(st ^ (st >> 16));
+                    }
                     enc_strings.push_back({ rva, slen + 1, skey });
                 }
             }
@@ -275,8 +286,10 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         iat_tbl_rva = ndata_rva + nd_off;
         for (uint32_t idx = 0; idx < iat_cnt; ++idx) {
             HiddenIatEntry e = hidden_iats[idx];
-            e.iat_rva  ^= tbl_key ^ (idx * 0x9E3779B9u);
-            e.fnv_hash ^= tbl_key ^ (idx * 0x9E3779B9u);
+            uint32_t m = tbl_key ^ (idx * 0x9E3779B1u);
+            m = ((m << 11) | (m >> 21)) * 0xC2B2AE35u;
+            e.iat_rva  ^= m;
+            e.fnv_hash ^= m;
             memcpy(buf + iat_tbl_rva + idx * sizeof(HiddenIatEntry), &e, sizeof(e));
         }
         nd_off += (uint32_t)(iat_cnt * sizeof(HiddenIatEntry));
@@ -285,9 +298,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         str_tbl_rva = ndata_rva + nd_off;
         for (uint32_t idx = 0; idx < str_cnt; ++idx) {
             EncStrEntry e = enc_strings[idx];
-            e.rva ^= tbl_key ^ (idx * 0x9E3779B9u);
-            e.len ^= tbl_key ^ (idx * 0x9E3779B9u);
-            e.key ^= tbl_key ^ (idx * 0x9E3779B9u);
+            uint32_t m = tbl_key ^ (idx * 0x9E3779B1u);
+            m = ((m << 11) | (m >> 21)) * 0xC2B2AE35u;
+            e.rva ^= m;
+            e.len ^= m;
+            e.key ^= m;
             memcpy(buf + str_tbl_rva + idx * sizeof(EncStrEntry), &e, sizeof(e));
         }
         nd_off += (uint32_t)(str_cnt * sizeof(EncStrEntry));
@@ -311,8 +326,10 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.xor_(x86::r10d, x86::r10d);                 // idx = 0
             asmjit::Label sloop = a.newLabel(), sbyte = a.newLabel(), snext = a.newLabel();
             a.bind(sloop);
-            a.imul(x86::eax, x86::r10d, 0x9E3779B9u);
+            a.imul(x86::eax, x86::r10d, 0x9E3779B1u);
             a.xor_(x86::eax, (int32_t)tbl_key);
+            a.rol(x86::eax, 11);
+            a.imul(x86::eax, x86::eax, 0xC2B2AE35u);
             a.mov(x86::edi, x86::dword_ptr(x86::rsi, 0)); // rva
             a.xor_(x86::edi, x86::eax);
             a.add(x86::rdi, x86::r11);
@@ -324,14 +341,13 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.bind(sbyte);
             a.cmp(x86::r8d, x86::edx);
             a.jae(snext);
-            a.mov(x86::eax, x86::r8d);
-            a.and_(x86::eax, 3);
-            a.shl(x86::eax, 3);
+            a.imul(x86::eax, x86::r8d, 0x9E3779B1u);
+            a.xor_(x86::eax, x86::ebx);
+            a.rol(x86::eax, 7);
+            a.imul(x86::eax, x86::eax, 0x85EBCA6Bu);
             a.mov(x86::ecx, x86::eax);
-            a.mov(x86::eax, x86::ebx);
-            a.shr(x86::eax, x86::cl);
-            a.imul(x86::r9d, x86::r8d, 0x5A);
-            a.xor_(x86::eax, x86::r9d);
+            a.shr(x86::ecx, 16);
+            a.xor_(x86::eax, x86::ecx);
             a.xor_(x86::byte_ptr(x86::rdi, x86::r8), x86::al);
             a.inc(x86::r8d);
             a.jmp(sbyte);
@@ -346,8 +362,10 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.xor_(x86::ebx, x86::ebx);                   // idx = 0
             asmjit::Label iloop = a.newLabel();
             a.bind(iloop);
-            a.imul(x86::eax, x86::ebx, 0x9E3779B9u);
+            a.imul(x86::eax, x86::ebx, 0x9E3779B1u);
             a.xor_(x86::eax, (int32_t)tbl_key);
+            a.rol(x86::eax, 11);
+            a.imul(x86::eax, x86::eax, 0xC2B2AE35u);
             a.mov(x86::edi, x86::dword_ptr(x86::rsi, 0)); // iat_rva
             a.xor_(x86::edi, x86::eax);
             a.mov(x86::ecx, x86::dword_ptr(x86::rsi, 4)); // fnv_hash

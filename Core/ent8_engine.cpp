@@ -190,9 +190,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         asmjit::Label dbg_ok = a.newLabel();
         asmjit::x86::Mem peb_mem = x86::qword_ptr(0x60);
         peb_mem.setSegment(x86::gs);
-        a.mov(x86::rdx, peb_mem);                                    // PEB
-        a.movzx(x86::edx, x86::byte_ptr(x86::rdx, 2));             // BeingDebugged
-        a.test(x86::edx, x86::edx);
+        a.mov(x86::r10, peb_mem);                                    // PEB
+        a.movzx(x86::r10d, x86::byte_ptr(x86::r10, 2));            // BeingDebugged
+        a.test(x86::r10d, x86::r10d);
         a.jz(dbg_ok);
         a.ud2();
         a.bind(dbg_ok);

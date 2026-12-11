@@ -186,6 +186,17 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         a.ud2();                          // decoy trap for wrong-guess tools
         a.bind(ok_);
     }
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+        asmjit::Label dbg_ok = a.newLabel();
+        asmjit::x86::Mem peb_mem = x86::qword_ptr(0x60);
+        peb_mem.setSegment(x86::gs);
+        a.mov(x86::r10, peb_mem);                                    // PEB
+        a.movzx(x86::r10d, x86::byte_ptr(x86::r10, 2));            // BeingDebugged
+        a.test(x86::r10d, x86::r10d);
+        a.jz(dbg_ok);
+        a.ud2();
+        a.bind(dbg_ok);
+    }
     a.add(x86::rax, x86::r11);            // rax = image_base + ep
     a.jmp(x86::rax);
 
@@ -1182,6 +1193,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
      int cnt_and         = 0;
      int cnt_or          = 0;
       int cnt_mba_ops     = 0;
+      int cnt_vm_ops      = 0;
       int cnt_lea         = 0;
      int cnt_push        = 0;
      int cnt_pop         = 0;
@@ -1448,7 +1460,7 @@ int cnt_fns_done    = 0;
                     ++cnt_mba_ops;
             if (func->mutateobf && !complex_fn && OBF_GATE(15))
                 if (vm_virtualize_sequence(func, ins))
-                    ++cnt_mba_ops;
+                    ++cnt_vm_ops;
             // NEW transforms
             if (func->antidisassembly && OBF_GATE(5))
                 if (splice_junk(func, ins))
@@ -1589,6 +1601,7 @@ int cnt_fns_done    = 0;
      dbg_log("  AND manglings:            %d\n",  cnt_and);
      dbg_log("  OR  manglings:            %d\n",  cnt_or);
      dbg_log("  MBA operations (safe algebraic wrappers): %d\n", cnt_mba_ops);
+     dbg_log("  VM virtualized ops:     %d\n", cnt_vm_ops);
      dbg_log("  PUSH expansions:          %d\n",  cnt_push);
     dbg_log("  POP  expansions:          %d\n",  cnt_pop);
     dbg_log("  Junk splices:             %d\n",  cnt_junk);

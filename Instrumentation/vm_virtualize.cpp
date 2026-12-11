@@ -940,3 +940,18 @@ bool obfuscator::vm_virtualize_sequence(
     ins += (int)combined.size() - 1;
     return true;
 }
+
+bool obfuscator::vm_virtualize_function(vector<function_t>::iterator& func)
+{
+    bool any = false;
+    for (size_t idx = 0; idx < func->instructions.size(); ++idx) {
+        auto it = func->instructions.begin() + idx;
+        if (vm_virtualize_sequence(func, it)) {
+            any = true;
+            idx = (size_t)(it - func->instructions.begin());
+        }
+    }
+    if (any)
+        func->is_virtualized = true;
+    return any;
+}

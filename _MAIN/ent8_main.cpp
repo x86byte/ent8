@@ -90,7 +90,7 @@ int main(int argc, char* argv[]) {
                rsdata_sz / 1024, n_fns);
         pe.compact_section(
                 ".ndata", PE_NDATA_SIZE,
-                IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_INITIALIZED_DATA);
+                IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA);
         if (pe.section(".ndata") == nullptr)
             throw runtime_error("Failed to create .ndata section");
         pe.adjacent_section(

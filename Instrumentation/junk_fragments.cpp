@@ -117,7 +117,7 @@ bool obfuscator::insert_timing_check(
     a.shl(x86::rdx, 32);
     a.or_(x86::rax, x86::rdx);
     a.sub(x86::rax, x86::rcx);
-    a.cmp(x86::rax, 0x400000);
+    a.cmp(x86::rax, 0x10000000);
     a.jb(ok_lbl);
     a.ud2();
     a.bind(ok_lbl);

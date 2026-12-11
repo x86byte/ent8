@@ -1828,18 +1828,6 @@ int cnt_fns_done    = 0;
         if (fa && func->mutateobf && !complex_fn) {
             if (inject_fake_call_graph(func))
                 ++cnt_fake_call_graph;
-            const uint64_t fb = (uint64_t)pe->buffer()->data();
-            size_t n_instrs = func->instructions.size();
-            for (size_t i = 0; i < n_instrs; ++i) {
-                auto& ins2 = func->instructions[i];
-                if (ins2.runtime_address == 0)
-                    continue;
-                const InstrInfo* ii2 = fa->get(ins2.runtime_address - fb);
-                if (!ii2)
-                    continue;
-                if (OBF_GATE(15) && insert_fake_induction(func, *ii2))
-                    ++cnt_fake_dep;
-            }
         }
         } catch (const exception& ex) {
             dbg_log("[warn] obfuscation exception in fn '%s' phase=%s: %s\n",

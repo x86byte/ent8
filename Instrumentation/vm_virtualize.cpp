@@ -655,6 +655,10 @@ bool obfuscator::vm_virtualize_sequence(
         else if (mode == 2) a.sar(x86::qword_ptr(x86::r14, x86::rdx, 3), x86::cl);
         else if (mode == 3) a.rol(x86::qword_ptr(x86::r14, x86::rdx, 3), x86::cl);
         else                a.ror(x86::qword_ptr(x86::r14, x86::rdx, 3), x86::cl);
+        if (mode < 3) {
+            a.pushfq();
+            a.pop(x86::qword_ptr(x86::r14, 128));
+        }
         a.jmp(loop_lbl);
     };
     emit_shift(h_lbl[VM_SHL_RI8], 0);
@@ -672,6 +676,10 @@ bool obfuscator::vm_virtualize_sequence(
         else if (mode == 1) a.dec(x86::qword_ptr(x86::r14, x86::rcx, 3));
         else if (mode == 2) a.neg(x86::qword_ptr(x86::r14, x86::rcx, 3));
         else                a.not_(x86::qword_ptr(x86::r14, x86::rcx, 3));
+        if (mode < 3) {
+            a.pushfq();
+            a.pop(x86::qword_ptr(x86::r14, 128));
+        }
         a.jmp(loop_lbl);
     };
     emit_unary(h_lbl[VM_INC_R], 0);

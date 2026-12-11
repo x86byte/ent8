@@ -606,10 +606,11 @@ void obfuscator::mark_dispatch_tables() {
     auto* opt = &pe->nt()->OptionalHeader;
     const uint32_t buf_size = (uint32_t)pe->buffer()->size();
 
-    // Collect RVAs of functions whose original .pdata UNWIND_INFO carries an
-    // exception or termination handler (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER).
-    // Relocating such functions without rewriting compiler-specific EH tables
-    // (C++ FuncInfo / TryBlockMap / IPtoStateMap) corrupts try/catch unwinding.
+    // Collect RVAs of functions that have .pdata/.xdata unwind metadata.
+    // Our transforms (CFF/push-pop/dead-code/trampolines/relocations) are not
+    // unwind-safe and can invalidate original unwind codes. Skip any function
+    // that has pdata metadata to preserve SEH/C++ EH/Rust panic unwinding.
+    unordered_set<uint32_t> pdata_func_rvas;
     unordered_set<uint32_t> eh_func_rvas;
     if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
         const uint32_t pdata_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
@@ -622,7 +623,10 @@ void obfuscator::mark_dispatch_tables() {
                 auto* e = reinterpret_cast<const uint32_t*>(pe->buffer()->data() + pdata_rva + i * 12u);
                 uint32_t begin_rva  = e[0];
                 uint32_t unwind_rva = e[2] & ~1u;
-                if (begin_rva == 0 || unwind_rva == 0 || unwind_rva + 4u > buf_size)
+                if (begin_rva == 0)
+                    continue;
+                pdata_func_rvas.insert(begin_rva);
+                if (unwind_rva == 0 || unwind_rva + 4u > buf_size)
                     continue;
                 uint8_t flags = pe->buffer()->data()[unwind_rva] >> 3;
                 if (flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER))
@@ -631,14 +635,35 @@ void obfuscator::mark_dispatch_tables() {
         }
     }
 
+    const bool has_pdata_dir = (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION &&
+                                opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size > 0 &&
+                                opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress != 0);
     for (auto& fn : functions) {
         if (is_rust && is_rust_stdlib_symbol(fn.name)) {
             fn.has_jumptables = true;
             continue;
         }
-        if (txt && eh_func_rvas.count(txt->VirtualAddress + fn.offset)) {
+        // Rust binaries rely heavily on unwind metadata/panic tables.
+        // Skipping is the only safe default until full unwind rewriting exists.
+        if (is_rust) {
             fn.has_jumptables = true;
             continue;
+        }
+        if (txt) {
+            uint32_t fn_rva = txt->VirtualAddress + fn.offset;
+            // Any function with unwind metadata is unsafe to relocate/transform.
+            if (pdata_func_rvas.count(fn_rva) || eh_func_rvas.count(fn_rva)) {
+                fn.has_jumptables = true;
+                continue;
+            }
+            // x64 PE images with pdata expect unwind-correct codegen. Our current
+            // transforms/relocation are not unwind-safe for arbitrary functions,
+            // so skip all functions in pdata-bearing images to avoid crashes/corruption.
+            // (Entry trampoline / import/string hiding still apply.)
+            if (has_pdata_dir) {
+                fn.has_jumptables = true;
+                continue;
+            }
         }
         for (const auto& ins : fn.instructions) {
             // Detect LLVM / Rust / Clang / MSVC indirect jump tables:

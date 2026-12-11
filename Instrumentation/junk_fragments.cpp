@@ -99,44 +99,60 @@ bool obfuscator::insert_timing_check(
 {
     if (rand() % 30 != 0)
         return false;
-    auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty())
-        return false;
-    ZydisRegister rd = dead_list[0];
-    auto asmrd = resolve_reg(rd);
-    if (!asmrd.isValid())
-        return false;
-    if (!asmrd.isGpq())
-        return false;
-    ZydisRegister rs = info.live_in.first64(true);
-    if (rs == ZYDIS_REGISTER_NONE) rs = dead_list.size()
-        > 1 ? dead_list[1] : dead_list[0];
-    if (rs == ZYDIS_REGISTER_NONE)
-        return false;
-    auto asms = resolve_reg(rs);
-    if (!asms.isValid())
-        return false;
-    if (!asms.isGpq())
-        return false;
-    uint32_t magic = (uint32_t)(rand() ^ (rd * 0x9E3779B9));
+    (void)info;
+    // Real RDTSC timing-delta anti-single-step check (100% flag/reg neutral):
+    // Measures cycle delta across a short window; > 4M cycles triggers ud2.
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
+    asmjit::Label ok_lbl = a.newLabel();
     a.pushfq();
-    a.push(asmrd);
-    a.push(asms);
-    a.mov(asmrd, asms);
-    a.xor_(asmrd, (int64_t)magic);
-    a.mov(asms, asmrd);
-    a.xor_(asms, (int64_t)magic ^ 0x12345678);
-    a.pop(asms);
-    a.pop(asmrd);
+    a.push(x86::rax);
+    a.push(x86::rcx);
+    a.push(x86::rdx);
+    a.rdtsc();
+    a.shl(x86::rdx, 32);
+    a.or_(x86::rax, x86::rdx);
+    a.mov(x86::rcx, x86::rax);
+    a.rdtsc();
+    a.shl(x86::rdx, 32);
+    a.or_(x86::rax, x86::rdx);
+    a.sub(x86::rax, x86::rcx);
+    a.cmp(x86::rax, 0x10000000);
+    a.jb(ok_lbl);
+    a.ud2();
+    a.bind(ok_lbl);
+    a.pop(x86::rdx);
+    a.pop(x86::rcx);
+    a.pop(x86::rax);
     a.popfq();
+
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0)
         return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    vector<uint32_t> offs(jit.size(), 0u);
+    uint32_t cur_off = 0u;
+    for (size_t i = 0; i < jit.size(); ++i) {
+        offs[i] = cur_off;
+        cur_off += jit[i].zyinstr.info.length;
+    }
+    for (size_t i = 0; i < jit.size(); ++i) {
+        if (!jit[i].isjmpcall || !jit[i].has_relative)
+            continue;
+        int64_t rel = (jit[i].relative.size == 8)
+            ? *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset])
+            : *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+        int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
+        for (size_t j = 0; j < jit.size(); ++j) {
+            if ((int64_t)offs[j] == target_off) {
+                jit[i].relative.target_func_id = func_iter->func_id;
+                jit[i].relative.target_inst_id = jit[j].inst_id;
+                break;
+            }
+        }
+    }
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;

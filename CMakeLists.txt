@@ -57,7 +57,6 @@ set(SOURCES
     _MAIN/ent8_main.cpp
     Core/ent8_engine.cpp
     PE/pe_parser.cpp
-    PE/ent8_pe.cpp
     Utils/pdb_parser.cpp
     Instrumentation/ctrl_flatten.cpp
     Instrumentation/anti_disasm.cpp
@@ -80,13 +79,6 @@ set(SOURCES
      Instrumentation/mba_obfuscate.cpp
      Instrumentation/vm_virtualize.cpp
     Materialization/semantic_bridge.cpp
-    Materialization/cfg_builder.cpp
-    Materialization/ssa_form.cpp
-    Materialization/loop_detect.cpp
-    Materialization/crypto_detect.cpp
-    Materialization/mem_map.cpp
-    Materialization/callgraph.cpp
-    Materialization/callsites.cpp
 )
 
 add_executable(ent8 ${SOURCES})

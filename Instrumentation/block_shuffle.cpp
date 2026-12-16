@@ -13,16 +13,17 @@ static bool never_falls_through(const obfuscator::instruction_t& ins) {
 // Emits an unreachable overlapping-opcode dead barrier placed ONLY after an
 // unconditional JMP/RET/UD2 at the end of a shuffled chain, breaking linear
 // sweep and function-boundary heuristics between chains.
-static obfuscator::instruction_t make_inter_chain_barrier(int fid, mt19937& rng) {
+static obfuscator::instruction_t make_inter_chain_barrier(int fid, int bid, mt19937& rng) {
     static const vector<uint8_t> barriers[] = {
         { 0x0F, 0x0B, 0x48, 0xB8 },                         // ud2 + rogue mov rax, imm64
         { 0xCC, 0xE8, 0x11, 0x22, 0x33, 0x00, 0x48, 0x81 }, // int3 + fake call + rogue prefix
-        { 0x48, 0x81, 0xEC, 0x88, 0x13, 0x00, 0x00, 0x0F, 0x85 }, // fake sub rsp + rogue jnz
-        { 0x5D, 0xC3, 0xFF, 0x25 },                         // fake pop rbp; ret + rogue jmp [rip+]
+        { 0x0F, 0x0B, 0x81, 0xEC, 0x88, 0x13, 0x00, 0x00, 0x0F, 0x85 }, // ud2 + fake sub esp + rogue jnz
+        { 0xCC, 0x5D, 0xC3, 0xFF, 0x25 },                   // int3 + fake pop rbp; ret + rogue jmp [rip+]
     };
     const auto& blob = barriers[rng() % 4];
     obfuscator::instruction_t ni{};
     ni.load(fid, { 0x90 });
+    ni.block_id                = bid;
     ni.raw_bytes               = blob;
     ni.zyinstr.info.length     = (ZyanU8)blob.size();
     ni.zyinstr.info.mnemonic   = ZYDIS_MNEMONIC_NOP;
@@ -37,66 +38,81 @@ bool obfuscator::shuffle_basic_blocks(
     vector<obfuscator::function_t>::iterator& func_iter,
     const FuncAnalysis* fa)
 {
-    if (!fa || fa->blocks.size() < 3)
+    if (!fa || fa->blocks.size() < 3 || func_iter->instructions.empty())
         return false;
 
     const uint64_t buf_base = (uint64_t)pe->buffer()->data();
+    const int n_blocks      = (int)fa->blocks.size();
 
+    // Verify all instructions map cleanly to contiguous per-block runs using
+    // preserved instruction_t::block_id tags so mutated block heads are never split.
     vector<int> instr_block(func_iter->instructions.size(), -1);
     int last_bid = 0;
-    for (size_t i = 0; i < func_iter->instructions.size(); i++) {
-        auto& ins = func_iter->instructions[i];
-        if (ins.runtime_address > 0) {
-            uint64_t rva = ins.runtime_address - buf_base;
-            const InstrInfo* ii = fa->get(rva);
-            if (ii && ii->block_id >= 0 && ii->block_id < (int)fa->blocks.size()) {
-                instr_block[i] = ii->block_id;
-                last_bid = ii->block_id;
-            } else {
-                instr_block[i] = last_bid;
-            }
-        } else {
-            instr_block[i] = last_bid;
+    for (size_t i = 0; i < func_iter->instructions.size(); ++i) {
+        const auto& ins = func_iter->instructions[i];
+        int bid = ins.block_id;
+        if (bid < 0 && ins.runtime_address > 0) {
+            const InstrInfo* ii = fa->get(ins.runtime_address - buf_base);
+            if (ii && ii->block_id >= 0 && ii->block_id < n_blocks)
+                bid = ii->block_id;
         }
+        if (bid < 0 || bid >= n_blocks)
+            bid = last_bid;
+        instr_block[i] = bid;
+        last_bid = bid;
     }
 
-    vector<int> fallthrough(fa->blocks.size(), -1);
-    for (size_t bid = 0; bid < fa->blocks.size(); bid++) {
-        int last_real_idx = -1;
-        for (int i = (int)func_iter->instructions.size() - 1; i >= 0; i--) {
-            if (instr_block[i] == (int)bid && func_iter->instructions[i].runtime_address > 0) {
-                last_real_idx = i; break;
-            }
-        }
-        if (last_real_idx < 0)
-            continue;
-        auto& last = func_iter->instructions[last_real_idx];
-        if (never_falls_through(last))
-            continue;
-        for (size_t i = last_real_idx + 1; i < func_iter->instructions.size(); i++) {
-            if (func_iter->instructions[i].runtime_address > 0) {
-                fallthrough[bid] = instr_block[i];
-                break;
+    // Ensure each block_id appears as at most one contiguous span in the instruction
+    // vector; if any earlier transform interleaved block spans, abort safely.
+    {
+        vector<bool> finished_block(n_blocks, false);
+        int prev_b = instr_block[0];
+        for (size_t i = 1; i < instr_block.size(); ++i) {
+            int cur_b = instr_block[i];
+            if (cur_b != prev_b) {
+                if (finished_block[cur_b])
+                    return false;
+                finished_block[prev_b] = true;
+                prev_b = cur_b;
             }
         }
     }
 
-    vector<vector<instruction_t>> block_instrs(fa->blocks.size());
-    for (size_t i = 0; i < func_iter->instructions.size(); i++) {
+    vector<vector<instruction_t>> block_instrs(n_blocks);
+    vector<int> last_slot_of_block(n_blocks, -1);
+    for (size_t i = 0; i < func_iter->instructions.size(); ++i) {
         int bid = instr_block[i];
-        if (bid >= 0 && bid < (int)block_instrs.size()) {
-            block_instrs[bid].push_back(move(func_iter->instructions[i]));
+        last_slot_of_block[bid] = (int)i;
+    }
+
+    vector<int> fallthrough(n_blocks, -1);
+    for (int bid = 0; bid < n_blocks; ++bid) {
+        int lslot = last_slot_of_block[bid];
+        if (lslot < 0)
+            continue;
+        const auto& actual_last = func_iter->instructions[lslot];
+        if (never_falls_through(actual_last))
+            continue;
+        if (lslot + 1 < (int)func_iter->instructions.size()) {
+            int next_bid = instr_block[lslot + 1];
+            if (next_bid != bid)
+                fallthrough[bid] = next_bid;
         }
     }
 
-    vector<bool> is_ft_succ(fa->blocks.size(), false);
-    for (size_t bid = 0; bid < fa->blocks.size(); bid++) {
+    for (size_t i = 0; i < func_iter->instructions.size(); ++i) {
+        int bid = instr_block[i];
+        block_instrs[bid].push_back(move(func_iter->instructions[i]));
+    }
+
+    vector<bool> is_ft_succ(n_blocks, false);
+    for (int bid = 0; bid < n_blocks; ++bid) {
         if (fallthrough[bid] >= 0)
             is_ft_succ[fallthrough[bid]] = true;
     }
 
     vector<vector<int>> chains;
-    vector<bool> placed(fa->blocks.size(), false);
+    vector<bool> placed(n_blocks, false);
 
     auto build_chain = [&](int start) -> vector<int> {
         vector<int> chain;
@@ -109,16 +125,16 @@ bool obfuscator::shuffle_basic_blocks(
         return chain;
     };
 
-    if (!placed[0]) {
-        chains.push_back(build_chain(0));
-    }
+    // Keep the entry block's chain at offset 0 of the relocated function.
+    int entry_bid = instr_block[0];
+    chains.push_back(build_chain(entry_bid));
 
     mt19937 rng(random_device{}());
 
     vector<int> roots;
-    for (size_t bid = 1; bid < fa->blocks.size(); bid++) {
-        if (!placed[bid] && !is_ft_succ[bid])
-            roots.push_back((int)bid);
+    for (int bid = 0; bid < n_blocks; ++bid) {
+        if (!placed[bid] && !is_ft_succ[bid] && !block_instrs[bid].empty())
+            roots.push_back(bid);
     }
     shuffle(roots.begin(), roots.end(), rng);
     for (int root : roots) {
@@ -127,40 +143,58 @@ bool obfuscator::shuffle_basic_blocks(
     }
 
     vector<int> leftover;
-    for (size_t bid = 1; bid < fa->blocks.size(); bid++) {
-        if (!placed[bid])
-            leftover.push_back((int)bid);
+    for (int bid = 0; bid < n_blocks; ++bid) {
+        if (!placed[bid] && !block_instrs[bid].empty())
+            leftover.push_back(bid);
     }
     shuffle(leftover.begin(), leftover.end(), rng);
     for (int bid : leftover) {
-        chains.push_back({bid});
+        if (!placed[bid])
+            chains.push_back(build_chain(bid));
     }
 
-    // Shuffle all non-entry chains together for maximum layout entropy per build.
-    if (chains.size() > 2) {
-        shuffle(chains.begin() + 1, chains.end(), rng);
+    // If any non-final chain's tail block does not end in an unconditional transfer
+    // (e.g. a trailing noreturn CALL block), pin that chain at the very end so it
+    // can never fall into an unrelated basic block.
+    int pinned_tail_idx = -1;
+    for (size_t ci = 1; ci < chains.size(); ++ci) {
+        int tail_bid = chains[ci].back();
+        if (!block_instrs[tail_bid].empty() &&
+            !never_falls_through(block_instrs[tail_bid].back()))
+        {
+            if (pinned_tail_idx != -1)
+                return false;
+            pinned_tail_idx = (int)ci;
+        }
     }
+    if (pinned_tail_idx != -1 && pinned_tail_idx != (int)chains.size() - 1) {
+        swap(chains[pinned_tail_idx], chains.back());
+        pinned_tail_idx = (int)chains.size() - 1;
+    }
+
+    size_t shuf_end = (pinned_tail_idx != -1) ? (chains.size() - 1) : chains.size();
+    if (shuf_end > 2)
+        shuffle(chains.begin() + 1, chains.begin() + shuf_end, rng);
 
     vector<instruction_t> new_instrs;
     new_instrs.reserve(func_iter->instructions.size() + chains.size());
     for (size_t ci = 0; ci < chains.size(); ++ci) {
+        int tail_bid = chains[ci].back();
         for (int bid : chains[ci]) {
-            for (auto& ins : block_instrs[bid]) {
+            for (auto& ins : block_instrs[bid])
                 new_instrs.push_back(move(ins));
-            }
         }
         if (ci + 1 < chains.size() && !new_instrs.empty() &&
             never_falls_through(new_instrs.back()))
         {
-            new_instrs.push_back(make_inter_chain_barrier(func_iter->func_id, rng));
+            new_instrs.push_back(make_inter_chain_barrier(func_iter->func_id, tail_bid, rng));
         }
     }
     func_iter->instructions = move(new_instrs);
 
     func_iter->inst_id_index.clear();
-    for (size_t i = 0; i < func_iter->instructions.size(); i++) {
+    for (size_t i = 0; i < func_iter->instructions.size(); ++i)
         func_iter->inst_id_index[func_iter->instructions[i].inst_id] = i;
-    }
 
-    return true;
+    return chains.size() > 1;
 }

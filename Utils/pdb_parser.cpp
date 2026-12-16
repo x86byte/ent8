@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <vector>
+#include <unordered_map>
 #include <unordered_set>
 #include <cstring>
 #include <PDB.h>
@@ -101,16 +102,20 @@ static vector<PdbReader::FuncInfo> enumerate_from_pdata(PeFile* pe) {
 PdbReader::PdbReader(PeFile* pe) : pe_(pe) {}
 
 vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
+    auto pdata_fns = enumerate_from_pdata(pe_);
     string pdb_path = find_pdb_path(pe_);
     if (pdb_path.empty()) {
-        auto pdata_fns = enumerate_from_pdata(pe_);
         if (!pdata_fns.empty()) {
-            printf("  [ent8] No PDB found — recovered %zu functions from PE .pdata\n",
-                   pdata_fns.size());
+            // printf("  [ent8] No PDB found — recovered %zu functions from PE .pdata\n", pdata_fns.size());
             return pdata_fns;
         }
         throw runtime_error("Couldn't find PDB file and no .pdata functions available.");
     }
+
+    unordered_map<uint32_t, uint32_t> pdata_sizes;
+    pdata_sizes.reserve(pdata_fns.size());
+    for (const auto& pf : pdata_fns)
+        pdata_sizes[pf.offset] = pf.code_size;
 
     HANDLE hFile = CreateFileA(pdb_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
                                nullptr, OPEN_EXISTING, 0, nullptr);
@@ -206,7 +211,7 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                             size    = record->data.S_GPROC32_ID.codeSize;
                         }
 
-                        if (!name || segment != text_section_index || offset == 0u)
+                        if (!name || segment != text_section_index || size == 0u)
                             return;
 
                         if (seen_offsets.count(offset))
@@ -241,8 +246,6 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                 if (record->data.S_PUB32.section != text_section_index)
                     continue;
                 uint32_t offset = record->data.S_PUB32.offset;
-                if (offset == 0u)
-                    continue;
                 if (seen_offsets.count(offset))
                     continue;
                 seen_offsets.emplace(offset);
@@ -250,8 +253,31 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                 FuncInfo fn{};
                 fn.offset    = offset;
                 fn.name      = record->data.S_PUB32.name;
-                fn.code_size = 0u;
+                auto pit     = pdata_sizes.find(offset);
+                fn.code_size = (pit != pdata_sizes.end()) ? pit->second : 0u;
                 functions.push_back(fn);
+            }
+        }
+
+        // Merge any private .pdata functions not covered by existing PDB symbol ranges
+        if (!pdata_fns.empty()) {
+            sort(functions.begin(), functions.end(),
+                 [](const FuncInfo& a, const FuncInfo& b) {
+                     return a.offset < b.offset;
+                 });
+            for (const auto& pf : pdata_fns) {
+                if (seen_offsets.count(pf.offset))
+                    continue;
+                // Check if pf.offset already falls inside a known-size PDB function
+                auto it = upper_bound(functions.begin(), functions.end(), pf.offset,
+                                      [](uint32_t off, const FuncInfo& f) { return off < f.offset; });
+                if (it != functions.begin()) {
+                    const auto& prev = *(it - 1);
+                    if (prev.code_size > 0 && pf.offset < prev.offset + prev.code_size)
+                        continue;
+                }
+                seen_offsets.emplace(pf.offset);
+                functions.push_back(pf);
             }
         }
 
@@ -260,9 +286,26 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                       return a.offset < b.offset;
                   });
 
-        for (size_t i = 0; i + 1 < functions.size(); ++i) {
-            if (functions[i].code_size == 0 && functions[i + 1].offset > functions[i].offset)
+        auto* txt = pe_->section(".text");
+        const uint32_t txt_limit = txt ? max(txt->Misc.VirtualSize, txt->SizeOfRawData) : 0u;
+        const uint8_t* txt_ptr   = txt ? (pe_->buffer()->data() + txt->VirtualAddress) : nullptr;
+        for (size_t i = 0; i < functions.size(); ++i) {
+            if (functions[i].code_size == 0) {
+                uint32_t max_end = (i + 1 < functions.size())
+                                 ? functions[i + 1].offset
+                                 : min(txt_limit, functions[i].offset + 256u);
+                if (max_end > functions[i].offset) {
+                    uint32_t sz = min<uint32_t>(max_end - functions[i].offset, 256u);
+                    if (txt_ptr && functions[i].offset + sz <= txt_limit) {
+                        while (sz > 5 && txt_ptr[functions[i].offset + sz - 1] == 0xCC)
+                            --sz;
+                    }
+                    functions[i].code_size = sz;
+                }
+            } else if (i + 1 < functions.size() &&
+                       functions[i].offset + functions[i].code_size > functions[i + 1].offset) {
                 functions[i].code_size = functions[i + 1].offset - functions[i].offset;
+            }
         }
     }
     catch (...) {

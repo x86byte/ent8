@@ -113,8 +113,8 @@ int main(int argc, char* argv[]) {
         if (functions.empty())
             throw runtime_error("No functions available to protect (PDB missing and no .pdata entries)");
         println(MSG_INFO "Sections created:");
-        println("    .ndata  RVA=0x%08X  size=4KB       (compact, key store)",
-                sec_keys->VirtualAddress);
+        println("    .ndata  RVA=0x%08X  size=%uKB      (compact, key store)",
+                sec_keys->VirtualAddress, (unsigned)(PE_NDATA_SIZE / 1024u));
         println("    .rsdata RVA=0x%08X  size=%uKB  (stub + .pdata for %u fns)",
                 sec_stub->VirtualAddress, rsdata_sz / 1024, n_fns);
         println("    .textx  RVA=0x%08X  size=64MB      (append, code body)\n",

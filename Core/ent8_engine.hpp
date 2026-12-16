@@ -5,12 +5,15 @@
 #include <Zydis/Zydis.h>
 #include <cstdarg>
 #include <cstdio>
+extern FILE* g_logfile;
 static inline void dbg_log(const char* fmt, ...) {
-    (void)fmt;
-    // va_list args;
-    // va_start(args, fmt);
-    // vprintf(fmt, args);
-    // va_end(args);
+    if (!g_logfile)
+        return;
+    va_list args;
+    va_start(args, fmt);
+    vfprintf(g_logfile, fmt, args);
+    fflush(g_logfile);
+    va_end(args);
 }
 #include "../Utils/pdb_parser.hpp"
 #include "../Materialization/semantic_bridge.hpp"
@@ -54,6 +57,7 @@ public:
     struct instruction_t {
         int inst_id = 0;
         int func_id = 0;
+        int block_id = -1;
         bool is_first_instruction = false;
         vector<uint8_t> raw_bytes;
         uint64_t runtime_address = 0;
@@ -96,6 +100,9 @@ public:
         bool antidisassembly = true;
         bool has_jumptables = false;
         bool is_virtualized = false;
+        bool is_flattened = false;
+        uint8_t prolog_size = 0;
+        unordered_map<int, size_t> fast_inst_lut;
     };
     struct va_record_t {
         int func_id;
@@ -113,11 +120,16 @@ public:
 private:
     PeFile* pe;
     vector<function_t> functions;
+    unordered_map<int, size_t> func_id_to_idx;
     map<uint64_t, va_record_t> va_map;
     map<int, FuncAnalysis> func_analyses;
     JitRuntime rt;
     uint32_t total_size_used = 0;
+    uint32_t last_enc_strings = 0;
+    uint32_t last_hidden_imports = 0;
     bool is_rust = false;
+    void rebuild_fast_lookup(function_t& fn);
+    void rebuild_all_fast_lookups();
     void inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub);
     void mark_dispatch_tables();
     bool index_reloc_refs();

@@ -3,7 +3,7 @@ using namespace std;
 bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function, vector<obfuscator::instruction_t>::iterator& instruction) {
 	if (instruction->zyinstr.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && instruction->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
 		auto x86_reg = resolve_reg(instruction->zyinstr.operands[0].reg.value);
-		if (x86_reg.isValid()) {
+		if (x86_reg.isValid() && x86_reg.id() != x86::rsp.id()) {
 			int bit_of_value = instruction->zyinstr.info.raw.imm->size;
 			auto usingregister = x86_reg;
 			if (bit_of_value == 8 && !usingregister.isGpb())
@@ -115,6 +115,9 @@ bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function, 
 			auto encode_stub = this->disassemble_blob(sb, (uint32_t)ssz);
 			if (encode_stub.empty())
 				return false;
+			int bid = instruction->block_id;
+			for (auto& ji : encode_stub)
+				ji.block_id = bid;
 			instruction = function->instructions.insert(instruction + 1, encode_stub.begin(), encode_stub.end());
 			instruction = instruction + encode_stub.size() - 1;
 			return true;

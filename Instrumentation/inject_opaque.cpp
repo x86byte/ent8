@@ -146,6 +146,9 @@ bool obfuscator::insert_polynomial_opaque(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instruction->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     resolve_internal_branches(jit, func->func_id);
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
@@ -198,6 +201,9 @@ bool obfuscator::insert_xor_chain_opaque(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instruction->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     resolve_internal_branches(jit, func->func_id);
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
@@ -209,31 +215,31 @@ bool obfuscator::insert_division_opaque(
     vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
-    auto dead_list = info.dead_in.all64(true);
-    if (dead_list.size() < 2)
-        return false;
-    auto asmrd = resolve_reg(dead_list[0]);
-    auto asms  = resolve_reg(dead_list[1]);
-    if (!asmrd.isValid() || !asms.isValid())
-        return false;
-    if (!asmrd.isGpq() || !asms.isGpq())
-        return false;
-    int32_t k1 = (int32_t)(rand() % 0xFFFE + 2);
+    (void)info;
+    // Save RAX, RDX, RCX, and RFLAGS explicitly because x86 IDIV always uses
+    // EDX:EAX (or RDX:RAX) implicitly and overwrites both quotient and remainder.
+    int32_t k1 = (int32_t)((rand() % 0x3FFBu) + 3u);
     asmjit::CodeHolder ch; ch.init(rt.environment());
     x86::Assembler a(&ch);
-    auto lab = a.newLabel();
+    asmjit::Label ok_lbl = a.newLabel();
     a.pushfq();
-    a.push(asmrd);
-    a.push(asms);
-    a.mov(asmrd, (int64_t)k1);
-    a.mov(asms, (int64_t)(k1 * k1));
-    a.test(asms, asms);
-    a.jz(lab);
-    a.idiv(asms, asmrd);
-    a.add(asmrd, asmrd);
-    a.bind(lab);
-    a.pop(asms);
-    a.pop(asmrd);
+    a.push(x86::rax);
+    a.push(x86::rdx);
+    a.push(x86::rcx);
+    a.mov(x86::eax, x86::esp);
+    a.and_(x86::eax, 0xFFFF);
+    a.add(x86::eax, 1);
+    a.mov(x86::ecx, k1);
+    a.imul(x86::eax, x86::ecx);
+    a.xor_(x86::edx, x86::edx);
+    a.idiv(x86::ecx);
+    a.test(x86::edx, x86::edx);
+    a.jz(ok_lbl);
+    a.ud2();
+    a.bind(ok_lbl);
+    a.pop(x86::rcx);
+    a.pop(x86::rdx);
+    a.pop(x86::rax);
     a.popfq();
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0)
@@ -241,6 +247,9 @@ bool obfuscator::insert_division_opaque(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instruction->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     resolve_internal_branches(jit, func->func_id);
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
@@ -289,6 +298,9 @@ bool obfuscator::insert_rotate_opaque(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instruction->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     resolve_internal_branches(jit, func->func_id);
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
@@ -354,6 +366,9 @@ bool obfuscator::insert_opaque_predicate(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instruction->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     resolve_internal_branches(jit, func->func_id);
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();

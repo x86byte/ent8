@@ -1,5 +1,6 @@
 #include "../Core/ent8_engine.hpp"
 using namespace std;
+
 static bool next_is_jcc(
     const vector<obfuscator::instruction_t>& instrs,
     vector<obfuscator::instruction_t>::const_iterator it)
@@ -23,134 +24,136 @@ static bool next_is_jcc(
     return true;
 }
 
-bool obfuscator::mangle_xor(
-        vector<function_t>::iterator& func,
-        vector<instruction_t>::iterator& ins)
+static bool splice_logic_replacement(
+    obfuscator* self,
+    vector<obfuscator::function_t>::iterator& func,
+    vector<obfuscator::instruction_t>::iterator& ins,
+    asmjit::CodeHolder& ch)
 {
-    const auto& op0 = ins->zyinstr.operands[0];
-    const auto& op1 = ins->zyinstr.operands[1];
-    if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER ||
-        op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || op0.size != 32) return true;
-    auto r0 = resolve_reg(op0.reg.value).r32();
-    if (!r0.isValid())
-        return true;
-    if (r0 == x86::esp)
-        return true;
-    uint32_t imm = (uint32_t)op1.imm.value.u;
-    uint32_t K   = (uint32_t)rand();
-    asmjit::CodeHolder ch; ch.init(rt.environment());
-    x86::Assembler a(&ch);
-    a.xor_(r0, (int32_t)K);
-    a.xor_(r0, (int32_t)(K ^ imm));
-    size_t _sz = ch.textSection()->buffer().size();
-    if (_sz == 0) return true;
-    auto _jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)_sz);
-    if (_jit.empty()) return true;
-    int _orig = ins->inst_id;
-    ins = func->instructions.erase(ins);
-    if (ins != func->instructions.begin()) --ins;
-    else {
-        _jit.front().inst_id = _orig;
-        for (int _k=(int)_jit.size()-1;_k>=0;--_k)
-            ins = func->instructions.insert(ins, _jit[_k]);
-        ins += (int)_jit.size()-1;
-        return true;
-    }
-    _jit.front().inst_id = _orig;
-    for (auto& _ji : _jit)
-        ins = func->instructions.insert(ins + 1, _ji);
+    size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0)
+        return false;
+    auto jit = self->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
+    if (jit.empty())
+        return false;
+
+    int orig_id  = ins->inst_id;
+    int orig_bid = ins->block_id;
+    for (auto& ji : jit)
+        ji.block_id = orig_bid;
+    jit.front().inst_id = orig_id;
+
+    size_t idx = (size_t)(ins - func->instructions.begin());
+    func->instructions.erase(func->instructions.begin() + idx);
+    ins = func->instructions.insert(func->instructions.begin() + idx, jit.begin(), jit.end());
+    ins += (int)jit.size() - 1;
     return true;
 }
-bool obfuscator::mangle_and(
-        vector<function_t>::iterator& func,
-        vector<instruction_t>::iterator& ins)
+
+bool obfuscator::mangle_xor(
+    vector<function_t>::iterator& func,
+    vector<instruction_t>::iterator& ins)
 {
-    if (next_is_jcc(func->instructions, ins))
-        return true;
+    if (ins->is_first_instruction || ins->has_relative)
+        return false;
     const auto& op0 = ins->zyinstr.operands[0];
     const auto& op1 = ins->zyinstr.operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER ||
-        op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || op0.size != 32) return true;
+        op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+        (op0.size != 32 && op0.size != 64))
+        return false;
+
+    auto base0 = resolve_reg(op0.reg.value);
+    if (!base0.isValid() || base0.id() == x86::rsp.id())
+        return false;
+
+    int64_t imm64 = op1.imm.is_signed ? op1.imm.value.s : (int64_t)op1.imm.value.u;
+    if (op0.size == 64 && (imm64 < INT32_MIN || imm64 > INT32_MAX))
+        return false;
+
+    int32_t imm = (int32_t)imm64;
+    int32_t k   = (int32_t)(((uint32_t)rand() << 16) ^ (uint32_t)rand());
+
+    asmjit::CodeHolder ch;
+    ch.init(rt.environment());
+    x86::Assembler a(&ch);
+    if (op0.size == 64) {
+        a.xor_(base0.r64(), k);
+        a.xor_(base0.r64(), k ^ imm);
+    } else {
+        a.xor_(base0.r32(), k);
+        a.xor_(base0.r32(), k ^ imm);
+    }
+    return splice_logic_replacement(this, func, ins, ch);
+}
+
+bool obfuscator::mangle_and(
+    vector<function_t>::iterator& func,
+    vector<instruction_t>::iterator& ins)
+{
+    if (ins->is_first_instruction || ins->has_relative || next_is_jcc(func->instructions, ins))
+        return false;
+    const auto& op0 = ins->zyinstr.operands[0];
+    const auto& op1 = ins->zyinstr.operands[1];
+    if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER ||
+        op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+        op0.size != 32)
+        return false;
+
     auto r0 = resolve_reg(op0.reg.value).r32();
-    if (!r0.isValid())
-        return true;
-    if (r0 == x86::esp)
-        return true;
+    if (!r0.isValid() || r0.id() == x86::rsp.id())
+        return false;
+
     uint32_t imm   = (uint32_t)op1.imm.value.u;
-    uint32_t extra = (uint32_t)rand() & ~imm;
+    uint32_t extra = (((uint32_t)rand() << 16) ^ (uint32_t)rand()) & ~imm;
     uint32_t mask1 = imm | extra;
     if (mask1 == imm)
-        return true;
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+        return false;
+
+    asmjit::CodeHolder ch;
+    ch.init(rt.environment());
     x86::Assembler a(&ch);
     a.and_(r0, (int32_t)mask1);
     a.and_(r0, (int32_t)imm);
-    size_t _sz = ch.textSection()->buffer().size();
-    if (_sz == 0) return true;
-    auto _jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)_sz);
-    if (_jit.empty()) return true;
-    int _orig = ins->inst_id;
-    ins = func->instructions.erase(ins);
-    if (ins != func->instructions.begin()) --ins;
-    else {
-        _jit.front().inst_id = _orig;
-        for (int _k=(int)_jit.size()-1;_k>=0;--_k)
-            ins = func->instructions.insert(ins, _jit[_k]);
-        ins += (int)_jit.size()-1;
-        return true;
-    }
-    _jit.front().inst_id = _orig;
-    for (auto& _ji : _jit)
-        ins = func->instructions.insert(ins + 1, _ji);
-    return true;
+    return splice_logic_replacement(this, func, ins, ch);
 }
+
 bool obfuscator::mangle_or(
-        vector<function_t>::iterator& func,
-        vector<instruction_t>::iterator& ins)
+    vector<function_t>::iterator& func,
+    vector<instruction_t>::iterator& ins)
 {
-    if (next_is_jcc(func->instructions, ins))
-        return true;
+    if (ins->is_first_instruction || ins->has_relative || next_is_jcc(func->instructions, ins))
+        return false;
     const auto& op0 = ins->zyinstr.operands[0];
     const auto& op1 = ins->zyinstr.operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER ||
-        op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || op0.size != 32) return true;
+        op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+        op0.size != 32)
+        return false;
+
     auto r0 = resolve_reg(op0.reg.value).r32();
-    if (!r0.isValid())
-        return true;
-    if (r0 == x86::esp)
-        return true;
+    if (!r0.isValid() || r0.id() == x86::rsp.id())
+        return false;
+
     uint32_t imm = (uint32_t)op1.imm.value.u;
     if (imm == 0)
-        return true;
-    uint32_t rand_mask = (uint32_t)rand();
-    uint32_t A = imm &  rand_mask;
-    uint32_t B = imm & ~rand_mask;
-    if (A == 0 || B == 0) {
-        A = imm & 0xFFFF0000u;
-        B = imm & 0x0000FFFFu;
-        if (A == 0 || B == 0)
-            return true;
+        return false;
+
+    uint32_t rand_mask = (((uint32_t)rand() << 16) ^ (uint32_t)rand());
+    uint32_t m1 = imm &  rand_mask;
+    uint32_t m2 = imm & ~rand_mask;
+    if (m1 == 0 || m2 == 0) {
+        uint32_t low_bit = imm & (0u - imm);
+        m1 = low_bit;
+        m2 = imm ^ low_bit;
+        if (m1 == 0 || m2 == 0)
+            return false;
     }
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+
+    asmjit::CodeHolder ch;
+    ch.init(rt.environment());
     x86::Assembler a(&ch);
-    a.or_(r0, (int32_t)A);
-    a.or_(r0, (int32_t)B);
-    size_t _sz = ch.textSection()->buffer().size();
-    if (_sz == 0) return true;
-    auto _jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)_sz);
-    if (_jit.empty()) return true;
-    int _orig = ins->inst_id;
-    ins = func->instructions.erase(ins);
-    if (ins != func->instructions.begin()) --ins;
-    else {
-        _jit.front().inst_id = _orig;
-        for (int _k=(int)_jit.size()-1;_k>=0;--_k)
-            ins = func->instructions.insert(ins, _jit[_k]);
-        ins += (int)_jit.size()-1;
-        return true;
-    }
-    _jit.front().inst_id = _orig;
-    for (auto& _ji : _jit)
-        ins = func->instructions.insert(ins + 1, _ji);
-    return true;
+    a.or_(r0, (int32_t)m1);
+    a.or_(r0, (int32_t)m2);
+    return splice_logic_replacement(this, func, ins, ch);
 }

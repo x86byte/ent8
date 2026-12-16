@@ -82,6 +82,9 @@ bool obfuscator::polymorphic_instruction(
         auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
         if (jit.empty())
             continue;
+        int bid = instr_iter->block_id;
+        for (auto& ji : jit)
+            ji.block_id = bid;
         instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
         instr_iter += (int)jit.size();
     }
@@ -124,6 +127,9 @@ bool obfuscator::inject_garbage_junk(
         auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
         if (jit.empty())
             continue;
+        int bid = instr_iter->block_id;
+        for (auto& ji : jit)
+            ji.block_id = bid;
         instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
         instr_iter += (int)jit.size();
     }
@@ -133,9 +139,11 @@ bool obfuscator::inject_fake_call_graph(
     vector<obfuscator::function_t>::iterator& func_iter)
 {
     auto& instrs = func_iter->instructions;
-    if (instrs.empty())
-        return false;
     if (instrs.size() < 4)
+        return false;
+    auto last_m = instrs.back().zyinstr.info.mnemonic;
+    if (last_m != ZYDIS_MNEMONIC_RET && last_m != ZYDIS_MNEMONIC_JMP &&
+        last_m != ZYDIS_MNEMONIC_UD2 && last_m != ZYDIS_MNEMONIC_INT3)
         return false;
     if (rand() % 3 != 0)
         return false;
@@ -165,17 +173,20 @@ bool obfuscator::inject_fake_call_graph(
     a.bind(label_skip);
     a.pop(asmrd);
     a.popfq();
+    a.ud2();
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0)
         return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int tail_bid = instrs.back().block_id;
     static const uint32_t fake_targets[] = {
         0x41414141, 0x42424242, 0x43434343, 0x44444444,
         0x50000000, 0x60000000, 0x70000000, 0x7FFF0000,
     };
     for (auto& inst : jit) {
+        inst.block_id = tail_bid;
         if (inst.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_CALL) {
             inst.has_relative = false;
             inst.isjmpcall = false;
@@ -231,6 +242,9 @@ bool obfuscator::inject_register_confusion(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
@@ -275,6 +289,9 @@ bool obfuscator::inject_fake_control_flow(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;

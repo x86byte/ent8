@@ -49,6 +49,9 @@ bool obfuscator::obfuscate_loop_instr(
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
+    int bid = instruction->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
     instruction += (int)jit.size();
     return true;

@@ -6,66 +6,98 @@ static bool flags_may_be_read_after(
     vector<obfuscator::instruction_t>::const_iterator it)
 {
     ++it;
-    for (int steps = 0; it != instrs.end() && steps < 6; ++it, ++steps) {
+    for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
         auto m = it->zyinstr.info.mnemonic;
+        if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST ||
+            m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
+            m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND ||
+            m == ZYDIS_MNEMONIC_OR  || m == ZYDIS_MNEMONIC_CALL ||
+            m == ZYDIS_MNEMONIC_RET)
+            return false;
         if (m == ZYDIS_MNEMONIC_NOP || m == ZYDIS_MNEMONIC_MOV ||
-            m == ZYDIS_MNEMONIC_LEA || m == ZYDIS_MNEMONIC_PUSH ||
-            m == ZYDIS_MNEMONIC_POP)
+            m == ZYDIS_MNEMONIC_MOVZX || m == ZYDIS_MNEMONIC_MOVSX ||
+            m == ZYDIS_MNEMONIC_MOVSXD || m == ZYDIS_MNEMONIC_LEA ||
+            m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
             continue;
-        if ((m >= ZYDIS_MNEMONIC_JB && m <= ZYDIS_MNEMONIC_JZ) ||
-            (m >= ZYDIS_MNEMONIC_CMOVB && m <= ZYDIS_MNEMONIC_CMOVZ) ||
-            (m >= ZYDIS_MNEMONIC_SETB && m <= ZYDIS_MNEMONIC_SETZ) ||
-            m == ZYDIS_MNEMONIC_ADC || m == ZYDIS_MNEMONIC_SBB ||
-            m == ZYDIS_MNEMONIC_PUSHFQ || m == ZYDIS_MNEMONIC_LAHF)
-            return true;
-        return false;
+        return true;
     }
-    return false;
+    return true;
 }
 
-bool obfuscator::mangle_add(vector<obfuscator::function_t>::iterator& function, vector<obfuscator::instruction_t>::iterator& instruction) {
-	if (instruction->zyinstr.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER && instruction->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
-		if (instruction->zyinstr.operands[0].size != 64 || instruction->zyinstr.operands[1].size != 64)
-			return true;
-		if (flags_may_be_read_after(function->instructions, instruction))
-			return true;
-		auto first = resolve_reg(instruction->zyinstr.operands[0].reg.value);
-		auto second = resolve_reg(instruction->zyinstr.operands[1].reg.value);
-		if (!first.isValid() || !second.isValid() || !first.isGpq() || !second.isGpq())
-			return true;
-		if (first == second)
-			return true;
-		if (first == x86::rsp || second == x86::rsp)
-			return true;
-		asmjit::CodeHolder ch; ch.init(rt.environment());
-		x86::Assembler a(&ch);
-		a.push(second.r64());
-		a.neg(second.r64());
-		a.sub(first.r64(), second.r64());
-		a.pop(second.r64());
-		const uint8_t* sb = ch.textSection()->buffer().data();
-		size_t ssz = ch.textSection()->buffer().size();
-		if (ssz == 0)
-			return false;
-		auto jitinstructions = this->disassemble_blob(sb, (uint32_t)ssz);
-		if (jitinstructions.empty())
-			return true;
-		int orig_id = instruction->inst_id;
-		instruction = function->instructions.erase(instruction);
-		if (instruction != function->instructions.begin()) {
-			instruction -= 1;
-			jitinstructions.at(0).inst_id = orig_id;
-			for (auto jit : jitinstructions) {
-				instruction = function->instructions.insert(instruction + 1, jit);
-			}
-		} else {
-			jitinstructions.at(0).inst_id = orig_id;
-			for (int k = (int)jitinstructions.size() - 1; k >= 0; --k) {
-				instruction = function->instructions.insert(instruction, jitinstructions[k]);
-			}
-			instruction += (int)jitinstructions.size() - 1;
-		}
-		return true;
-	}
-	return true;
+bool obfuscator::mangle_add(
+    vector<obfuscator::function_t>::iterator& function,
+    vector<obfuscator::instruction_t>::iterator& instruction)
+{
+    if (instruction->is_first_instruction || instruction->has_relative)
+        return false;
+    if (flags_may_be_read_after(function->instructions, instruction))
+        return false;
+
+    const auto& op0 = instruction->zyinstr.operands[0];
+    const auto& op1 = instruction->zyinstr.operands[1];
+    if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER)
+        return false;
+
+    auto first = resolve_reg(op0.reg.value);
+    if (!first.isValid() || first.id() == x86::rsp.id())
+        return false;
+
+    asmjit::CodeHolder ch;
+    ch.init(rt.environment());
+    x86::Assembler a(&ch);
+
+    if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op0.size == op1.size &&
+        (op0.size == 32 || op0.size == 64))
+    {
+        auto second = resolve_reg(op1.reg.value);
+        if (!second.isValid() || second.id() == x86::rsp.id() || first.id() == second.id())
+            return false;
+        if (op0.size == 64) {
+            a.push(second.r64());
+            a.neg(second.r64());
+            a.sub(first.r64(), second.r64());
+            a.pop(second.r64());
+        } else {
+            a.push(second.r64());
+            a.neg(second.r32());
+            a.sub(first.r32(), second.r32());
+            a.pop(second.r64());
+        }
+    } else if (op1.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && (op0.size == 32 || op0.size == 64)) {
+        int64_t imm = op1.imm.is_signed ? op1.imm.value.s : (int64_t)op1.imm.value.u;
+        if (imm < INT32_MIN / 2 || imm > INT32_MAX / 2)
+            return false;
+        int32_t k = (int32_t)((rand() % 0x1FFFFFFFu) + 0x135u);
+        int32_t rest = (int32_t)imm - k;
+        if (op0.size == 64) {
+            a.add(first.r64(), k);
+            a.sub(first.r64(), -rest);
+        } else {
+            a.add(first.r32(), k);
+            a.sub(first.r32(), -rest);
+        }
+    } else {
+        return false;
+    }
+
+    const uint8_t* sb = ch.textSection()->buffer().data();
+    size_t ssz = ch.textSection()->buffer().size();
+    if (ssz == 0)
+        return false;
+    auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
+    if (jit.empty())
+        return false;
+
+    int orig_id  = instruction->inst_id;
+    int orig_bid = instruction->block_id;
+    for (auto& ji : jit)
+        ji.block_id = orig_bid;
+    jit.front().inst_id = orig_id;
+
+    size_t idx = (size_t)(instruction - function->instructions.begin());
+    function->instructions.erase(function->instructions.begin() + idx);
+    instruction = function->instructions.insert(function->instructions.begin() + idx,
+                                                jit.begin(), jit.end());
+    instruction += (int)jit.size() - 1;
+    return true;
 }

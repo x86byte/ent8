@@ -95,7 +95,10 @@ bool replace_ins_with_code(obfuscator* self,
     if (jit.empty())
         return false;
 
-    const int orig_id = ins->inst_id;
+    const int orig_id  = ins->inst_id;
+    const int orig_bid = ins->block_id;
+    for (auto& ji : jit)
+        ji.block_id = orig_bid;
     ins = func->instructions.erase(ins);
     if (ins != func->instructions.begin()) {
         --ins;

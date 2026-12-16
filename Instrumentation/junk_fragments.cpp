@@ -88,6 +88,9 @@ bool obfuscator::inject_code_integrity_check(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
@@ -153,6 +156,9 @@ bool obfuscator::insert_timing_check(
             }
         }
     }
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
@@ -189,6 +195,9 @@ bool obfuscator::insert_stack_canary(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
@@ -240,6 +249,9 @@ bool obfuscator::insert_control_flow_guard(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
@@ -305,6 +317,9 @@ bool obfuscator::insert_anti_patch_trap(
         }
     }
 
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
@@ -341,6 +356,9 @@ bool obfuscator::insert_data_corruption_trap(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
@@ -396,6 +414,9 @@ bool obfuscator::insert_dead_code_anti_analysis(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
@@ -443,6 +464,9 @@ bool obfuscator::insert_branch_predictor_poison(
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;

@@ -9,6 +9,7 @@
 #include <random>
 #include <string>
 #include <intrin.h>
+#include <Windows.h>
 #include <eh.h>
 using namespace std;
 ZydisFormatter zy_formatter;
@@ -107,8 +108,9 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
             }
         }
     }
-    for (auto& fn : functions) {
-        const string& n = fn.name;
+    for (size_t fi = 0; fi < functions.size(); ++fi) {
+        func_id_to_idx[functions[fi].func_id] = fi;
+        const string& n = functions[fi].name;
         if (n.find("core::fmt") != string::npos ||
             n.find("core::ops::") != string::npos ||
             n.find("core::option::") != string::npos ||
@@ -120,11 +122,47 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
             n.find("std::panicking::") != string::npos ||
             n.find("flt2dec") != string::npos) {
             is_rust = true;
-            break;
+        }
+    }
+    if (!is_rust) {
+        if (auto* rd = pe->section(".rdata")) {
+            const uint8_t* rbase = pe->buffer()->data() + rd->VirtualAddress;
+            const size_t   rlen  = min<size_t>(rd->Misc.VirtualSize,
+                                               pe->buffer()->size() - rd->VirtualAddress);
+            static const char* const kRustMarkers[] = {
+                "rust_eh_personality", "/rustc/", "core\\src\\panicking", "library\\std\\src\\"
+            };
+            for (const char* mk : kRustMarkers) {
+                const size_t mlen = strlen(mk);
+                if (rlen >= mlen &&
+                    search(rbase, rbase + rlen,
+                           reinterpret_cast<const uint8_t*>(mk),
+                           reinterpret_cast<const uint8_t*>(mk) + mlen) != rbase + rlen) {
+                    is_rust = true;
+                    break;
+                }
+            }
         }
     }
     // if (is_rust)
     //     println("\n  [ent8] Rust binary detected — enabling safe transform mode for complex functions");
+}
+
+void obfuscator::rebuild_fast_lookup(function_t& fn) {
+    fn.fast_inst_lut.clear();
+    fn.fast_inst_lut.reserve(fn.instructions.size() * 2 + 1);
+    for (size_t i = 0; i < fn.instructions.size(); ++i)
+        fn.fast_inst_lut[fn.instructions[i].inst_id] = i;
+}
+
+void obfuscator::rebuild_all_fast_lookups() {
+    func_id_to_idx.clear();
+    func_id_to_idx.reserve(functions.size() * 2 + 1);
+    for (size_t fi = 0; fi < functions.size(); ++fi) {
+        func_id_to_idx[functions[fi].func_id] = fi;
+        if (!functions[fi].has_jumptables)
+            rebuild_fast_lookup(functions[fi]);
+    }
 }
 void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                                          PIMAGE_SECTION_HEADER sec_stub)
@@ -140,27 +178,38 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         return;
     }
 
-    /* ---- Multi-layer coupled key schedule (derived from DISTINCT PE fields) -- */
-    const uint32_t k1 = _rotl(opt->SizeOfStackCommit, 7);      // key-schedule seed A
-    const uint32_t k2 = opt->SizeOfCode + opt->CheckSum;       // key-schedule seed B (two coupled fields)
-    const uint32_t k3 = _rotl(opt->SizeOfHeaders, 3);          // key-schedule seed C
-    uint32_t       sa = (fh->TimeDateStamp + 9u) & 0x1Fu;      // per-build rotation (obfuscated from raw stamp)
-    if (!sa) sa = 7;
+    /* ---- Multi-layer coupled key schedule + polymorphic entry cipher (3 modes) -- */
+    const uint32_t k1     = _rotl(opt->SizeOfStackCommit, 7) ^ (((uint32_t)rand() << 16) | (uint32_t)rand());
+    const uint32_t k2     = (opt->SizeOfCode + opt->CheckSum) ^ (((uint32_t)rand() << 16) | (uint32_t)rand());
+    const uint32_t k3     = _rotl(opt->SizeOfHeaders, 3) ^ (((uint32_t)rand() << 16) | (uint32_t)rand());
+    uint32_t       sa     = ((fh->TimeDateStamp + (uint32_t)rand()) & 0x1Eu) + 1u;
+    if (sa >= 32u) sa = 7u;
+    const uint8_t  ep_mode = (uint8_t)(rand() % 3u);
+    uint32_t       ep_mul  = ((((uint32_t)rand() << 16) ^ (uint32_t)rand()) | 1u) | 0x01000001u;
+    uint32_t       ep_inv  = 1u;
+    for (int ni = 0; ni < 5; ++ni)
+        ep_inv *= (2u - ep_mul * ep_inv);
 
-    /* ---- Layered encoding (3 coupled rounds, non-linear cross repetition) ---- */
-    const uint32_t t1 = _rotl(orig_ep ^ k3, sa) + k1;          // layer 1: xor->rol->add
-    const uint32_t t2 = t1 ^ k2;                               // layer 2: xor
-    const uint32_t enc = (t2 + k1) ^ k2;                       // layer 3: add->xor (couples k1,k2)
+    uint32_t enc = 0u;
+    if (ep_mode == 0u) {
+        const uint32_t t1 = _rotl(orig_ep ^ k3, sa) + k1;
+        const uint32_t t2 = t1 ^ k2;
+        enc = (t2 + k1) ^ k2;
+    } else if (ep_mode == 1u) {
+        enc = _rotl((orig_ep * ep_mul) + k1, sa) ^ k2;
+    } else {
+        enc = ((_rotr(orig_ep + k2, sa) ^ k1) * ep_mul) + k3;
+    }
 
-    /* ---- Ciphertext layout: decoy at the predictable slot, real at hidden off -- */
-    uint32_t hidden_off = (fh->SizeOfOptionalHeader % 7u) * 13u; // scrambled, non-obvious offset
-    if (hidden_off == 0) hidden_off = 11;
-
-    const uint32_t ndata_rva   = sec_keys->VirtualAddress;
+    /* ---- Randomized ciphertext slot in [16..224] inside .ndata ---- */
+    uint32_t hidden_off = 16u + (((uint32_t)rand() % 52u) * 4u);
+    const uint32_t ndata_rva      = sec_keys->VirtualAddress;
     const uint32_t hidden_off_rva = ndata_rva + hidden_off;
 
-    uint32_t decoy = (uint32_t)rand() | (fh->TimeDateStamp ^ 0x9E3779B9u); // junk for the old slot
-    memcpy(buf + ndata_rva, &decoy, sizeof(decoy));
+    for (uint32_t d_off = 0; d_off < 256u; d_off += 4u) {
+        uint32_t dj = (((uint32_t)rand() << 16) ^ (uint32_t)rand()) ^ (d_off * 0x9E3779B9u);
+        memcpy(buf + ndata_rva + d_off, &dj, sizeof(dj));
+    }
     memcpy(buf + hidden_off_rva, &enc, sizeof(enc));
 
     // ---- 1. Hide sensitive KERNEL32.dll imports in .idata ----
@@ -231,58 +280,346 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             }
         }
     }
+    last_hidden_imports = (uint32_t)hidden_iats.size();
 
-    // ---- 2. Encrypt .rdata ASCII strings referenced by LEA [rip + disp32] ----
-    uint8_t  str_rot = (uint8_t)(5 + (rand() % 9));
+    // ---- 2. Multi-cipher polymorphic .rdata string encryption (ASCII, UTF-16LE, Rust &str) ----
+    uint8_t  str_rot = (uint8_t)(5 + (rand() % 11));
     uint32_t str_mul = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 1u) | 0x01000001u;
-    struct EncStrEntry { uint32_t rva; uint32_t len; uint32_t key; };
+    uint8_t  aff_mul = (uint8_t)((rand() & 0xFEu) | 1u);
+    if (aff_mul == 1u)
+        aff_mul = 0xB5u;
+    uint8_t  aff_inv = 1u;
+    for (int ni = 0; ni < 4; ++ni)
+        aff_inv = (uint8_t)(aff_inv * (uint8_t)(2u - aff_mul * aff_inv));
+
+    struct EncStrEntry {
+        uint32_t rva;
+        uint32_t len_mode; // [23:0] = byte_len, [31:24] = cipher_mode (0..3)
+        uint32_t key0;
+        uint32_t key1;
+    };
     vector<EncStrEntry> enc_strings;
+
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
         if (auto* sec_rdata = pe->section(".rdata")) {
-            uint32_t rd_start = sec_rdata->VirtualAddress;
-            uint32_t rd_end   = rd_start + sec_rdata->Misc.VirtualSize;
-            uint32_t idata_va = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-            uint32_t idata_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
-            const uint64_t fb = (uint64_t)pe->buffer()->data();
-            set<uint32_t> seen_rvas;
+            const uint32_t buf_sz   = (uint32_t)pe->buffer()->size();
+            const uint32_t rd_start = sec_rdata->VirtualAddress;
+            const uint32_t rd_span  = min(sec_rdata->Misc.VirtualSize, sec_rdata->SizeOfRawData);
+            const uint32_t rd_end   = min(buf_sz, rd_start + rd_span);
+            const uint64_t fb       = (uint64_t)pe->buffer()->data();
+            const uint64_t img_base = opt->ImageBase;
+
+            // Build protected interval list in .rdata so PE directories, .xdata unwind tables,
+            // and .reloc pointer slots are never modified by string encryption.
+            vector<pair<uint32_t, uint32_t>> excluded;
+            for (uint32_t di = 0; di < opt->NumberOfRvaAndSizes && di < 16; ++di) {
+                uint32_t dva = opt->DataDirectory[di].VirtualAddress;
+                uint32_t dsz = opt->DataDirectory[di].Size;
+                if (dva && dsz)
+                    excluded.push_back({ dva, dva + dsz });
+            }
+            if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+                uint32_t p_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
+                uint32_t p_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+                if (p_rva && p_sz && p_rva + p_sz <= buf_sz) {
+                    uint32_t np = p_sz / 12u;
+                    for (uint32_t pi = 0; pi < np; ++pi) {
+                        const auto* pe_ent = reinterpret_cast<const uint32_t*>(buf + p_rva + pi * 12u);
+                        uint32_t uw = pe_ent[2] & ~1u;
+                        if (uw >= rd_start && uw + 4u <= rd_end) {
+                            uint8_t uflags = buf[uw] >> 3;
+                            uint8_t ucodes = buf[uw + 2];
+                            uint32_t usz   = 4u + ((uint32_t)((ucodes + 1u) & ~1u) * 2u);
+                            if (uflags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER | UNW_FLAG_CHAININFO))
+                                usz += 64u;
+                            excluded.push_back({ uw, min(rd_end, uw + usz) });
+                        }
+                    }
+                }
+            }
+
+            unordered_set<uint32_t> reloc_dir64_rvas;
+            if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
+                uint32_t rel_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
+                uint32_t rel_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+                if (rel_rva && rel_sz && rel_rva + rel_sz <= buf_sz) {
+                    uint32_t pos = 0;
+                    while (pos + sizeof(IMAGE_BASE_RELOCATION) <= rel_sz) {
+                        const auto* blk = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(buf + rel_rva + pos);
+                        if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
+                            pos + blk->SizeOfBlock > rel_sz)
+                            break;
+                        uint32_t cnt = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
+                        const auto* ents = reinterpret_cast<const uint16_t*>(blk + 1);
+                        for (uint32_t ei = 0; ei < cnt; ++ei) {
+                            uint16_t typ = ents[ei] >> 12;
+                            uint32_t tr  = blk->VirtualAddress + (ents[ei] & 0x0FFFu);
+                            if (typ == IMAGE_REL_BASED_DIR64) {
+                                reloc_dir64_rvas.insert(tr);
+                                excluded.push_back({ tr, tr + 8u });
+                            } else if (typ != IMAGE_REL_BASED_ABSOLUTE) {
+                                excluded.push_back({ tr, tr + 4u });
+                            }
+                        }
+                        pos += blk->SizeOfBlock;
+                    }
+                }
+            }
+
+            auto overlaps_excluded = [&](uint32_t s, uint32_t e) -> bool {
+                for (const auto& ex : excluded) {
+                    if (s < ex.second && e > ex.first)
+                        return true;
+                }
+                return false;
+            };
+
+            auto is_printable_ascii = [](uint8_t c) -> bool {
+                return (c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t';
+            };
+
+            struct RawStrCand {
+                uint32_t rva;
+                uint32_t blen;
+                int      priority; // 0 = high (app string), 1 = low (compiler panic path)
+            };
+            vector<RawStrCand> candidates;
+            set<uint32_t> seen_starts;
+
+            auto classify_priority = [&](uint32_t rva, uint32_t blen) -> int {
+                const char* p = reinterpret_cast<const char*>(buf + rva);
+                if (blen >= 7 && (memcmp(p, "/rustc/", 7) == 0 || memcmp(p, "library\\", 8) == 0))
+                    return 1;
+                for (uint32_t k = 0; k + 6 <= blen; ++k) {
+                    if (memcmp(p + k, ".rs", 3) == 0 || memcmp(p + k, "cargo\\", 6) == 0)
+                        return 1;
+                }
+                return 0;
+            };
+
+            // Source A: Direct LEA [rip + disp32] into .rdata (C/C++ narrow, UTF-16LE wide, Rust LEA+MOV &str)
             for (const auto& fn : functions) {
-                for (const auto& ins : fn.instructions) {
-                    if (enc_strings.size() >= 128) break;
+                for (size_t ii = 0; ii < fn.instructions.size(); ++ii) {
+                    const auto& ins = fn.instructions[ii];
                     if (ins.zyinstr.info.mnemonic != ZYDIS_MNEMONIC_LEA) continue;
                     if (ins.zyinstr.operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
                     if (ins.zyinstr.operands[1].mem.base != ZYDIS_REGISTER_RIP) continue;
                     if (ins.runtime_address == 0) continue;
-                    int64_t trva = (int64_t)(ins.runtime_address - fb) + ins.zyinstr.info.length + ins.zyinstr.operands[1].mem.disp.value;
+                    int64_t trva = (int64_t)(ins.runtime_address - fb) +
+                                   ins.zyinstr.info.length +
+                                   ins.zyinstr.operands[1].mem.disp.value;
                     if (trva < (int64_t)rd_start || trva >= (int64_t)rd_end) continue;
                     uint32_t rva = (uint32_t)trva;
-                    if (idata_va && rva >= idata_va && rva < idata_va + idata_sz) continue;
-                    if (!seen_rvas.insert(rva).second) continue;
+                    if (!seen_starts.insert(rva).second) continue;
+                    if (rva + 4 < rd_end && memcmp(buf + rva, ".?A", 3) == 0) continue;
+
+                    // 1. Null-terminated ASCII string
                     uint32_t slen = 0;
-                    bool ok = true;
-                    while (rva + slen < rd_end && slen <= 96) {
+                    bool ascii_ok = true;
+                    while (rva + slen < rd_end && slen <= 220) {
                         uint8_t c = buf[rva + slen];
                         if (c == 0) break;
-                        if (!((c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t')) { ok = false; break; }
+                        if (!is_printable_ascii(c)) { ascii_ok = false; break; }
                         ++slen;
                     }
-                    if (!ok || slen < 8 || slen > 96 || rva + slen >= rd_end || buf[rva + slen] != 0) continue;
-                    uint32_t skey = ((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u;
-                    for (uint32_t j = 0; j <= slen; ++j) {
-                        uint32_t st = skey ^ (j * 0x9E3779B1u);
-                        st = ((st << str_rot) | (st >> (32 - str_rot))) * str_mul;
-                        buf[rva + j] ^= (uint8_t)(st ^ (st >> 16));
+                    if (ascii_ok && slen >= 6 && slen <= 220 && rva + slen < rd_end &&
+                        buf[rva + slen] == 0 && !overlaps_excluded(rva, rva + slen + 1))
+                    {
+                        candidates.push_back({ rva, slen + 1, classify_priority(rva, slen) });
+                        continue;
                     }
-                    enc_strings.push_back({ rva, slen + 1, skey });
+
+                    // 2. Null-terminated UTF-16LE wide string
+                    if ((rva & 1u) == 0u && rva + 14 <= rd_end) {
+                        uint32_t wlen = 0;
+                        bool wide_ok = true;
+                        while (rva + (wlen + 1) * 2 <= rd_end && wlen <= 110) {
+                            uint8_t lo = buf[rva + wlen * 2];
+                            uint8_t hi = buf[rva + wlen * 2 + 1];
+                            if (lo == 0 && hi == 0) break;
+                            if (hi != 0 || !is_printable_ascii(lo)) { wide_ok = false; break; }
+                            ++wlen;
+                        }
+                        uint32_t wbytes = (wlen + 1) * 2;
+                        if (wide_ok && wlen >= 6 && wlen <= 110 && rva + wbytes <= rd_end &&
+                            buf[rva + wlen * 2] == 0 && buf[rva + wlen * 2 + 1] == 0 &&
+                            !overlaps_excluded(rva, rva + wbytes))
+                        {
+                            candidates.push_back({ rva, wbytes, 0 });
+                            continue;
+                        }
+                    }
+
+                    // 3. Rust non-null-terminated &str slice paired with adjacent MOV reg, imm_len
+                    size_t w_lo = (ii > 4) ? (ii - 4) : 0;
+                    size_t w_hi = min(fn.instructions.size(), ii + 6);
+                    for (size_t wi = w_lo; wi < w_hi; ++wi) {
+                        if (wi == ii) continue;
+                        const auto& adj = fn.instructions[wi];
+                        if (adj.zyinstr.info.mnemonic != ZYDIS_MNEMONIC_MOV) continue;
+                        if (adj.zyinstr.operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
+                            adj.zyinstr.operands[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                            continue;
+                        uint64_t ilen = adj.zyinstr.operands[1].imm.value.u;
+                        if (ilen < 6 || ilen > 220 || rva + ilen > rd_end) continue;
+                        bool slice_ok = true;
+                        int alpha_cnt = 0;
+                        for (uint32_t k = 0; k < (uint32_t)ilen; ++k) {
+                            uint8_t c = buf[rva + k];
+                            if (!is_printable_ascii(c)) { slice_ok = false; break; }
+                            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++alpha_cnt;
+                        }
+                        if (slice_ok && alpha_cnt >= 2 && !overlaps_excluded(rva, rva + (uint32_t)ilen)) {
+                            candidates.push_back({ rva, (uint32_t)ilen, classify_priority(rva, (uint32_t)ilen) });
+                            break;
+                        }
+                    }
                 }
             }
+
+            // Source B: Rust indirect (ptr, len) slice descriptors in .rdata (fmt::Arguments / &[&str])
+            for (uint32_t drva = rd_start; drva + 16u <= rd_end; drva += 8u) {
+                if (!reloc_dir64_rvas.count(drva))
+                    continue;
+                if (reloc_dir64_rvas.count(drva + 8u))
+                    continue;
+                uint64_t ptr_va = *reinterpret_cast<const uint64_t*>(buf + drva);
+                uint64_t slen64 = *reinterpret_cast<const uint64_t*>(buf + drva + 8u);
+                if (slen64 < 6 || slen64 > 220)
+                    continue;
+                if (ptr_va < img_base + rd_start || ptr_va >= img_base + rd_end)
+                    continue;
+                uint32_t srva = (uint32_t)(ptr_va - img_base);
+                uint32_t slen = (uint32_t)slen64;
+                if (srva + slen > rd_end)
+                    continue;
+                if (!seen_starts.insert(srva).second)
+                    continue;
+                if (srva + 4 < rd_end && memcmp(buf + srva, ".?A", 3) == 0)
+                    continue;
+                bool slice_ok = true;
+                int alpha_cnt = 0;
+                for (uint32_t k = 0; k < slen; ++k) {
+                    uint8_t c = buf[srva + k];
+                    if (!is_printable_ascii(c)) { slice_ok = false; break; }
+                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++alpha_cnt;
+                }
+                if (slice_ok && alpha_cnt >= 2 && !overlaps_excluded(srva, srva + slen))
+                    candidates.push_back({ srva, slen, classify_priority(srva, slen) });
+            }
+
+            stable_sort(candidates.begin(), candidates.end(),
+                        [](const RawStrCand& a, const RawStrCand& b) {
+                            return a.priority < b.priority;
+                        });
+
+            vector<pair<uint32_t, uint32_t>> chosen_spans;
+            for (const auto& cand : candidates) {
+                if (enc_strings.size() >= 384)
+                    break;
+                bool clash = false;
+                for (const auto& sp : chosen_spans) {
+                    if (cand.rva < sp.second && (cand.rva + cand.blen) > sp.first) {
+                        clash = true;
+                        break;
+                    }
+                }
+                if (clash)
+                    continue;
+                chosen_spans.push_back({ cand.rva, cand.rva + cand.blen });
+
+                uint8_t  cmode = (uint8_t)(enc_strings.size() % 4u);
+                uint32_t skey0 = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u);
+                uint32_t skey1 = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x02040811u);
+
+                if (cmode == 0u) {
+                    // Mode 0: Dual-key ARX + odd-multiply stream cipher
+                    for (uint32_t j = 0; j < cand.blen; ++j) {
+                        uint32_t st = (skey0 + (j * 0x9E3779B1u)) ^ skey1;
+                        st = ((st << str_rot) | (st >> (32 - str_rot))) * str_mul;
+                        st ^= (st >> 16);
+                        st ^= (st >> 8);
+                        buf[cand.rva + j] ^= (uint8_t)st;
+                    }
+                } else if (cmode == 1u) {
+                    // Mode 1: 3-round XTEA Feistel block-keystream cipher
+                    for (uint32_t j = 0; j < cand.blen; ++j) {
+                        uint32_t v0  = skey0 ^ (j * 0x85EBCA6Bu);
+                        uint32_t v1  = skey1 + (j * 0xC2B2AE35u);
+                        uint32_t sum = 0x9E3779B9u;
+                        for (int r = 0; r < 3; ++r) {
+                            v0  += ((((v1 << 4) ^ (v1 >> 5)) + v1) ^ (sum + skey0));
+                            sum += 0x9E3779B9u;
+                            v1  += ((((v0 << 4) ^ (v0 >> 5)) + v0) ^ (sum + skey1));
+                        }
+                        uint32_t fold = v0 ^ v1 ^ (v0 >> 16);
+                        buf[cand.rva + j] ^= (uint8_t)fold;
+                    }
+                } else if (cmode == 2u) {
+                    // Mode 2: Non-XOR modular-inverse multiplicative affine byte cipher
+                    for (uint32_t j = 0; j < cand.blen; ++j) {
+                        uint32_t mix0 = skey0 + (j * 0x27D4EB2Du);
+                        uint32_t mix1 = skey1 ^ (j * 0x165667B1u);
+                        uint8_t k_add = (uint8_t)(mix0 ^ (mix0 >> 16));
+                        uint8_t k_xor = (uint8_t)(mix1 ^ (mix1 >> 13));
+                        uint8_t p     = buf[cand.rva + j];
+                        buf[cand.rva + j] = (uint8_t)(((uint8_t)((p ^ k_xor) + k_add)) * aff_mul);
+                    }
+                } else {
+                    // Mode 3: Stateful ciphertext-feedback ARX ratchet cipher
+                    uint32_t state = skey0 ^ ((skey1 << 13) | (skey1 >> 19));
+                    for (uint32_t j = 0; j < cand.blen; ++j) {
+                        uint32_t mix = state + 0x85EBCA6Bu + j;
+                        mix = ((mix << 7) | (mix >> 25)) * 0xC2B2AE35u;
+                        uint8_t ks = (uint8_t)(mix ^ (mix >> 16));
+                        uint8_t s8 = (uint8_t)(state >> 8);
+                        uint8_t p  = buf[cand.rva + j];
+                        uint8_t c  = (uint8_t)(((uint8_t)(p + ks)) ^ s8);
+                        buf[cand.rva + j] = c;
+                        uint32_t sc = state ^ (uint32_t)c;
+                        state = ((sc << 5) | (sc >> 27)) + skey1;
+                    }
+                }
+
+                uint32_t packed_len = (cand.blen & 0x00FFFFFFu) | ((uint32_t)cmode << 24);
+                enc_strings.push_back({ cand.rva, packed_len, skey0, skey1 });
+            }
+
             if (!enc_strings.empty())
                 sec_rdata->Characteristics |= IMAGE_SCN_MEM_WRITE;
         }
     }
+    last_enc_strings = (uint32_t)enc_strings.size();
 
-    uint32_t tbl_key = ((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u;
-    uint8_t  tbl_rot = (uint8_t)(7 + (rand() % 11));
-    uint32_t tbl_mul = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 1u) | 0x01000001u;
+    // ---- 3. Polymorphic .ndata descriptor table encryption (3 selectable modes) ----
+    uint8_t  tbl_mode = (uint8_t)(rand() % 3u);
+    uint32_t tbl_key  = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u);
+    uint8_t  tbl_rot  = (uint8_t)(7 + (rand() % 11));
+    uint32_t tbl_mul  = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 1u) | 0x01000001u;
+    uint32_t tbl_inv  = 1u;
+    for (int ni = 0; ni < 5; ++ni)
+        tbl_inv *= (2u - tbl_mul * tbl_inv);
+
+    auto compute_tbl_mask = [&](uint32_t idx) -> uint32_t {
+        if (tbl_mode == 1u) {
+            uint32_t h = tbl_key + idx * 0x85EBCA6Bu;
+            h ^= (h >> 16);
+            h *= 0x85EBCA6Bu;
+            h ^= (h >> 13);
+            h *= tbl_mul;
+            h ^= (h >> 16);
+            return h;
+        }
+        uint32_t m = tbl_key ^ (idx * 0x9E3779B1u);
+        return ((m << tbl_rot) | (m >> (32 - tbl_rot))) * tbl_mul;
+    };
+
+    auto enc_tbl_word = [&](uint32_t w, uint32_t m) -> uint32_t {
+        if (tbl_mode == 2u)
+            return (w ^ m) * tbl_mul;
+        return w ^ m;
+    };
+
     uint32_t iat_tbl_rva = 0, iat_cnt = (uint32_t)hidden_iats.size();
     uint32_t str_tbl_rva = 0, str_cnt = (uint32_t)enc_strings.size();
     uint32_t nd_off = 256;
@@ -290,90 +627,240 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         iat_tbl_rva = ndata_rva + nd_off;
         for (uint32_t idx = 0; idx < iat_cnt; ++idx) {
             HiddenIatEntry e = hidden_iats[idx];
-            uint32_t m = tbl_key ^ (idx * 0x9E3779B1u);
-            m = ((m << tbl_rot) | (m >> (32 - tbl_rot))) * tbl_mul;
-            e.iat_rva  ^= m;
-            e.fnv_hash ^= m;
+            uint32_t m = compute_tbl_mask(idx);
+            e.iat_rva  = enc_tbl_word(e.iat_rva, m);
+            e.fnv_hash = enc_tbl_word(e.fnv_hash, m);
             memcpy(buf + iat_tbl_rva + idx * sizeof(HiddenIatEntry), &e, sizeof(e));
         }
         nd_off += (uint32_t)(iat_cnt * sizeof(HiddenIatEntry));
-    } else { iat_cnt = 0; }
+    } else {
+        iat_cnt = 0;
+    }
     if (str_cnt > 0 && nd_off + str_cnt * sizeof(EncStrEntry) <= sec_keys->SizeOfRawData) {
         str_tbl_rva = ndata_rva + nd_off;
         for (uint32_t idx = 0; idx < str_cnt; ++idx) {
             EncStrEntry e = enc_strings[idx];
-            uint32_t m = tbl_key ^ (idx * 0x9E3779B1u);
-            m = ((m << tbl_rot) | (m >> (32 - tbl_rot))) * tbl_mul;
-            e.rva ^= m;
-            e.len ^= m;
-            e.key ^= m;
+            uint32_t m = compute_tbl_mask(idx);
+            e.rva      = enc_tbl_word(e.rva, m);
+            e.len_mode = enc_tbl_word(e.len_mode, m);
+            e.key0     = enc_tbl_word(e.key0, m);
+            e.key1     = enc_tbl_word(e.key1, m);
             memcpy(buf + str_tbl_rva + idx * sizeof(EncStrEntry), &e, sizeof(e));
         }
         nd_off += (uint32_t)(str_cnt * sizeof(EncStrEntry));
-    } else { str_cnt = 0; }
+    } else {
+        str_cnt = 0;
+    }
 
-    /* ---- Self-validating layered decryptor stub (asmjit -> raw buffer) ---- */
+    /* ---- Polymorphic multi-cipher decryptor stub (asmjit -> .rsdata) ---- */
     const uint32_t stub_rva  = sec_stub->VirtualAddress;
-    const uint32_t stub_base = stub_rva + 5;                   // addr after the call+0 (for base derating)
+    const uint32_t stub_base = stub_rva + 5;
 
     asmjit::CodeHolder   ch; ch.init(rt.environment());
     asmjit::x86::Assembler a(&ch);
     a.embed("\xE8\x00\x00\x00\x00", 5);   // call $+5
     a.pop(x86::r11);                      // r11 = image_base + stub_base
     a.sub(x86::r11, (int32_t)stub_base);  // r11 = image_base
-    asmjit::Label resolver_lbl = a.newLabel();
-    if (str_cnt > 0 || iat_cnt > 0) {
-        a.push(x86::rcx); a.push(x86::rdx); a.push(x86::r8); a.push(x86::r9);
-        a.push(x86::rbx); a.push(x86::rsi); a.push(x86::rdi); a.push(x86::r11);
-        if (str_cnt > 0) {
-            a.lea(x86::rsi, x86::qword_ptr(x86::r11, (int32_t)str_tbl_rva));
-            a.xor_(x86::r10d, x86::r10d);                 // idx = 0
-            asmjit::Label sloop = a.newLabel(), sbyte = a.newLabel(), snext = a.newLabel();
-            a.bind(sloop);
-            a.imul(x86::eax, x86::r10d, 0x9E3779B1u);
+
+    auto emit_tbl_mask = [&](const x86::Gp& idx_reg32) {
+        if (tbl_mode == 1u) {
+            a.imul(x86::eax, idx_reg32, (int32_t)0x85EBCA6Bu);
+            a.add(x86::eax, (int32_t)tbl_key);
+            a.mov(x86::ecx, x86::eax);
+            a.shr(x86::ecx, 16);
+            a.xor_(x86::eax, x86::ecx);
+            a.imul(x86::eax, x86::eax, (int32_t)0x85EBCA6Bu);
+            a.mov(x86::ecx, x86::eax);
+            a.shr(x86::ecx, 13);
+            a.xor_(x86::eax, x86::ecx);
+            a.imul(x86::eax, x86::eax, (int32_t)tbl_mul);
+            a.mov(x86::ecx, x86::eax);
+            a.shr(x86::ecx, 16);
+            a.xor_(x86::eax, x86::ecx);
+        } else {
+            a.imul(x86::eax, idx_reg32, (int32_t)0x9E3779B1u);
             a.xor_(x86::eax, (int32_t)tbl_key);
             a.rol(x86::eax, tbl_rot);
             a.imul(x86::eax, x86::eax, (int32_t)tbl_mul);
-            a.mov(x86::edi, x86::dword_ptr(x86::rsi, 0)); // rva
-            a.xor_(x86::edi, x86::eax);
+        }
+    };
+
+    auto emit_dec_tbl_word = [&](const x86::Gp& dst32, int32_t disp) {
+        a.mov(dst32, x86::dword_ptr(x86::rsi, disp));
+        if (tbl_mode == 2u)
+            a.imul(dst32, dst32, (int32_t)tbl_inv);
+        a.xor_(dst32, x86::eax);
+    };
+
+    asmjit::Label resolver_lbl = a.newLabel();
+    if (str_cnt > 0 || iat_cnt > 0) {
+        a.push(x86::rcx); a.push(x86::rdx); a.push(x86::r8);  a.push(x86::r9);
+        a.push(x86::rbx); a.push(x86::rsi); a.push(x86::rdi); a.push(x86::r11);
+        a.push(x86::r12); a.push(x86::r13); a.push(x86::r14); a.push(x86::r15);
+
+        if (str_cnt > 0) {
+            a.lea(x86::rsi, x86::qword_ptr(x86::r11, (int32_t)str_tbl_rva));
+            a.xor_(x86::r10d, x86::r10d);
+
+            asmjit::Label sloop = a.newLabel();
+            asmjit::Label snext = a.newLabel();
+            asmjit::Label m0_loop = a.newLabel();
+            asmjit::Label m1_entry = a.newLabel(), m1_loop = a.newLabel(), m1_rnd = a.newLabel();
+            asmjit::Label m2_entry = a.newLabel(), m2_loop = a.newLabel();
+            asmjit::Label m3_entry = a.newLabel(), m3_loop = a.newLabel();
+
+            a.bind(sloop);
+            emit_tbl_mask(x86::r10d);
+            emit_dec_tbl_word(x86::edi, 0);
             a.add(x86::rdi, x86::r11);
-            a.mov(x86::edx, x86::dword_ptr(x86::rsi, 4)); // len
-            a.xor_(x86::edx, x86::eax);
-            a.mov(x86::ebx, x86::dword_ptr(x86::rsi, 8)); // key
-            a.xor_(x86::ebx, x86::eax);
-            a.xor_(x86::r8d, x86::r8d);                   // j = 0
-            a.bind(sbyte);
+            emit_dec_tbl_word(x86::edx, 4);
+            emit_dec_tbl_word(x86::ebx, 8);
+            emit_dec_tbl_word(x86::r9d, 12);
+
+            a.mov(x86::ecx, x86::edx);
+            a.shr(x86::ecx, 24);
+            a.and_(x86::edx, 0x00FFFFFF);
+
+            a.cmp(x86::ecx, 1);
+            a.je(m1_entry);
+            a.cmp(x86::ecx, 2);
+            a.je(m2_entry);
+            a.cmp(x86::ecx, 3);
+            a.je(m3_entry);
+
+            // Cipher Mode 0: Dual-key ARX + odd-multiply stream decrypt
+            a.xor_(x86::r8d, x86::r8d);
+            a.bind(m0_loop);
             a.cmp(x86::r8d, x86::edx);
             a.jae(snext);
-            a.imul(x86::eax, x86::r8d, 0x9E3779B1u);
-            a.xor_(x86::eax, x86::ebx);
+            a.imul(x86::eax, x86::r8d, (int32_t)0x9E3779B1u);
+            a.add(x86::eax, x86::ebx);
+            a.xor_(x86::eax, x86::r9d);
             a.rol(x86::eax, str_rot);
             a.imul(x86::eax, x86::eax, (int32_t)str_mul);
             a.mov(x86::ecx, x86::eax);
             a.shr(x86::ecx, 16);
             a.xor_(x86::eax, x86::ecx);
+            a.mov(x86::ecx, x86::eax);
+            a.shr(x86::ecx, 8);
+            a.xor_(x86::eax, x86::ecx);
             a.xor_(x86::byte_ptr(x86::rdi, x86::r8), x86::al);
             a.inc(x86::r8d);
-            a.jmp(sbyte);
+            a.jmp(m0_loop);
+
+            // Cipher Mode 1: 3-round XTEA Feistel keystream decrypt
+            a.bind(m1_entry);
+            a.xor_(x86::r8d, x86::r8d);
+            a.bind(m1_loop);
+            a.cmp(x86::r8d, x86::edx);
+            a.jae(snext);
+            a.imul(x86::eax, x86::r8d, (int32_t)0x85EBCA6Bu);
+            a.xor_(x86::eax, x86::ebx);
+            a.imul(x86::ecx, x86::r8d, (int32_t)0xC2B2AE35u);
+            a.add(x86::ecx, x86::r9d);
+            a.mov(x86::r12d, (int32_t)0x9E3779B9u);
+            a.mov(x86::r15d, 3);
+            a.bind(m1_rnd);
+            a.mov(x86::r13d, x86::ecx);
+            a.shl(x86::r13d, 4);
+            a.mov(x86::r14d, x86::ecx);
+            a.shr(x86::r14d, 5);
+            a.xor_(x86::r13d, x86::r14d);
+            a.add(x86::r13d, x86::ecx);
+            a.mov(x86::r14d, x86::r12d);
+            a.add(x86::r14d, x86::ebx);
+            a.xor_(x86::r13d, x86::r14d);
+            a.add(x86::eax, x86::r13d);
+            a.add(x86::r12d, (int32_t)0x9E3779B9u);
+            a.mov(x86::r13d, x86::eax);
+            a.shl(x86::r13d, 4);
+            a.mov(x86::r14d, x86::eax);
+            a.shr(x86::r14d, 5);
+            a.xor_(x86::r13d, x86::r14d);
+            a.add(x86::r13d, x86::eax);
+            a.mov(x86::r14d, x86::r12d);
+            a.add(x86::r14d, x86::r9d);
+            a.xor_(x86::r13d, x86::r14d);
+            a.add(x86::ecx, x86::r13d);
+            a.dec(x86::r15d);
+            a.jnz(m1_rnd);
+            a.mov(x86::r13d, x86::eax);
+            a.shr(x86::r13d, 16);
+            a.xor_(x86::eax, x86::ecx);
+            a.xor_(x86::eax, x86::r13d);
+            a.xor_(x86::byte_ptr(x86::rdi, x86::r8), x86::al);
+            a.inc(x86::r8d);
+            a.jmp(m1_loop);
+
+            // Cipher Mode 2: Non-XOR modular-inverse multiplicative affine byte decrypt
+            a.bind(m2_entry);
+            a.xor_(x86::r8d, x86::r8d);
+            a.bind(m2_loop);
+            a.cmp(x86::r8d, x86::edx);
+            a.jae(snext);
+            a.imul(x86::eax, x86::r8d, (int32_t)0x27D4EB2Du);
+            a.add(x86::eax, x86::ebx);
+            a.mov(x86::ecx, x86::eax);
+            a.shr(x86::ecx, 16);
+            a.xor_(x86::ecx, x86::eax);
+            a.imul(x86::eax, x86::r8d, (int32_t)0x165667B1u);
+            a.xor_(x86::eax, x86::r9d);
+            a.mov(x86::r13d, x86::eax);
+            a.shr(x86::r13d, 13);
+            a.xor_(x86::r13d, x86::eax);
+            a.movzx(x86::eax, x86::byte_ptr(x86::rdi, x86::r8));
+            a.imul(x86::eax, x86::eax, (int32_t)(uint32_t)aff_inv);
+            a.sub(x86::al, x86::cl);
+            a.xor_(x86::al, x86::r13b);
+            a.mov(x86::byte_ptr(x86::rdi, x86::r8), x86::al);
+            a.inc(x86::r8d);
+            a.jmp(m2_loop);
+
+            // Cipher Mode 3: Stateful ciphertext-feedback ARX ratchet decrypt
+            a.bind(m3_entry);
+            a.mov(x86::r12d, x86::r9d);
+            a.rol(x86::r12d, 13);
+            a.xor_(x86::r12d, x86::ebx);
+            a.xor_(x86::r8d, x86::r8d);
+            a.bind(m3_loop);
+            a.cmp(x86::r8d, x86::edx);
+            a.jae(snext);
+            a.mov(x86::eax, x86::r12d);
+            a.add(x86::eax, x86::r8d);
+            a.add(x86::eax, (int32_t)0x85EBCA6Bu);
+            a.rol(x86::eax, 7);
+            a.imul(x86::eax, x86::eax, (int32_t)0xC2B2AE35u);
+            a.mov(x86::ecx, x86::eax);
+            a.shr(x86::ecx, 16);
+            a.xor_(x86::ecx, x86::eax);
+            a.mov(x86::r13d, x86::r12d);
+            a.shr(x86::r13d, 8);
+            a.movzx(x86::eax, x86::byte_ptr(x86::rdi, x86::r8));
+            a.mov(x86::r14d, x86::eax);
+            a.xor_(x86::al, x86::r13b);
+            a.sub(x86::al, x86::cl);
+            a.mov(x86::byte_ptr(x86::rdi, x86::r8), x86::al);
+            a.xor_(x86::r12d, x86::r14d);
+            a.rol(x86::r12d, 5);
+            a.add(x86::r12d, x86::r9d);
+            a.inc(x86::r8d);
+            a.jmp(m3_loop);
+
             a.bind(snext);
-            a.add(x86::rsi, 12);
+            a.add(x86::rsi, 16);
             a.inc(x86::r10d);
             a.cmp(x86::r10d, str_cnt);
             a.jb(sloop);
         }
+
         if (iat_cnt > 0) {
             a.lea(x86::rsi, x86::qword_ptr(x86::r11, (int32_t)iat_tbl_rva));
-            a.xor_(x86::ebx, x86::ebx);                   // idx = 0
+            a.xor_(x86::ebx, x86::ebx);
             asmjit::Label iloop = a.newLabel();
             a.bind(iloop);
-            a.imul(x86::eax, x86::ebx, 0x9E3779B1u);
-            a.xor_(x86::eax, (int32_t)tbl_key);
-            a.rol(x86::eax, tbl_rot);
-            a.imul(x86::eax, x86::eax, (int32_t)tbl_mul);
-            a.mov(x86::edi, x86::dword_ptr(x86::rsi, 0)); // iat_rva
-            a.xor_(x86::edi, x86::eax);
-            a.mov(x86::ecx, x86::dword_ptr(x86::rsi, 4)); // fnv_hash
-            a.xor_(x86::ecx, x86::eax);
+            emit_tbl_mask(x86::ebx);
+            emit_dec_tbl_word(x86::edi, 0);
+            emit_dec_tbl_word(x86::ecx, 4);
             a.push(x86::rsi); a.push(x86::rdi); a.push(x86::rbx); a.push(x86::r11);
             a.call(resolver_lbl);
             a.pop(x86::r11); a.pop(x86::rbx); a.pop(x86::rdi); a.pop(x86::rsi);
@@ -387,16 +874,31 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.cmp(x86::ebx, iat_cnt);
             a.jb(iloop);
         }
+
+        a.pop(x86::r15); a.pop(x86::r14); a.pop(x86::r13); a.pop(x86::r12);
         a.pop(x86::r11); a.pop(x86::rdi); a.pop(x86::rsi); a.pop(x86::rbx);
-        a.pop(x86::r9); a.pop(x86::r8); a.pop(x86::rdx); a.pop(x86::rcx);
+        a.pop(x86::r9);  a.pop(x86::r8);  a.pop(x86::rdx); a.pop(x86::rcx);
     }
-    a.mov(x86::eax, x86::dword_ptr(x86::r11, (int32_t)hidden_off_rva)); // eax = enc
-    a.xor_(x86::eax, (int32_t)k2);        //  = t2 + k1
-    a.sub(x86::eax, (int32_t)k1);         //  = t2
-    a.xor_(x86::eax, (int32_t)k2);        //  = t1
-    a.sub(x86::eax, (int32_t)k1);         //  = rol(ep ^ k3, sa)
-    a.ror(x86::eax, (uint8_t)sa);         //  = ep ^ k3
-    a.xor_(x86::eax, (int32_t)k3);        //  = ep
+    a.mov(x86::eax, x86::dword_ptr(x86::r11, (int32_t)hidden_off_rva));
+    if (ep_mode == 0u) {
+        a.xor_(x86::eax, (int32_t)k2);
+        a.sub(x86::eax, (int32_t)k1);
+        a.xor_(x86::eax, (int32_t)k2);
+        a.sub(x86::eax, (int32_t)k1);
+        a.ror(x86::eax, (uint8_t)sa);
+        a.xor_(x86::eax, (int32_t)k3);
+    } else if (ep_mode == 1u) {
+        a.xor_(x86::eax, (int32_t)k2);
+        a.ror(x86::eax, (uint8_t)sa);
+        a.sub(x86::eax, (int32_t)k1);
+        a.imul(x86::eax, x86::eax, (int32_t)ep_inv);
+    } else {
+        a.sub(x86::eax, (int32_t)k3);
+        a.imul(x86::eax, x86::eax, (int32_t)ep_inv);
+        a.xor_(x86::eax, (int32_t)k1);
+        a.rol(x86::eax, (uint8_t)sa);
+        a.sub(x86::eax, (int32_t)k2);
+    }
     {
         asmjit::Label ok_ = a.newLabel();
         a.test(x86::eax, x86::eax);
@@ -476,6 +978,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
 
     const uint8_t*  sb = ch.textSection()->buffer().data();
     const size_t    ssz = ch.textSection()->buffer().size();
+    if (ssz > 3584u)
+        throw runtime_error("Entry stub exceeded .rsdata reserved region");
     memcpy(buf + stub_rva, sb, ssz);
 
     // Compute 32-bit FNV-1a integrity digest of the emitted .rsdata entry stub
@@ -497,7 +1001,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     // (after the entry stub, before kNullUnwindOffset=256) so runtime checks can resolve
     // kernel32/ntdll APIs dynamically without static .idata entries.
     const uint32_t resolver_rva = stub_rva + (uint32_t)((ssz + 15) & ~15ull);
-    if (resolver_rva + 96 <= sec_stub->VirtualAddress + 1024) {
+    if (resolver_rva + 128 <= sec_stub->VirtualAddress + 4096) {
         asmjit::CodeHolder rch;
         rch.init(rt.environment());
         asmjit::x86::Assembler ra(&rch);
@@ -550,7 +1054,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         ra.ret();
         const uint8_t* rb = rch.textSection()->buffer().data();
         const size_t   rsz = rch.textSection()->buffer().size();
-        if (resolver_rva + rsz <= sec_stub->VirtualAddress + 1024) {
+        if (resolver_rva + rsz <= sec_stub->VirtualAddress + 4096) {
             memcpy(buf + resolver_rva, rb, rsz);
             if (hidden_off + 12 <= sec_keys->SizeOfRawData) {
                 memcpy(buf + ndata_rva + hidden_off + 8, &resolver_rva, sizeof(resolver_rva));
@@ -567,15 +1071,26 @@ bool obfuscator::resolve_va_to_instr(uint64_t va,
         return false;
     int target_fid  = it->second.func_id;
     int target_slot = it->second.instr_slot;
-    function_t* fp = nullptr;
-    for (auto& fn : functions) {
-        if (fn.func_id == target_fid) { fp = &fn; break; }
+    function_t* fp  = nullptr;
+    auto fit = func_id_to_idx.find(target_fid);
+    if (fit != func_id_to_idx.end() && fit->second < functions.size()) {
+        fp = &functions[fit->second];
+    } else {
+        for (auto& fn : functions) {
+            if (fn.func_id == target_fid) { fp = &fn; break; }
+        }
     }
     if (!fp || fp->has_jumptables)
         return false;
-    uint64_t target_va = va;
+    if (target_slot >= 0 && target_slot < (int)fp->instructions.size() &&
+        fp->instructions[target_slot].runtime_address == va)
+    {
+        *out_instr = &fp->instructions[target_slot];
+        *out_func  = fp;
+        return true;
+    }
     for (auto& ins : fp->instructions) {
-        if (ins.runtime_address == target_va) {
+        if (ins.runtime_address == va) {
             *out_instr = &ins;
             *out_func  = fp;
             return true;
@@ -588,16 +1103,19 @@ bool obfuscator::resolve_va_to_instr(uint64_t va,
     }
     return false;
 }
-static bool is_rust_stdlib_symbol(const string& n) {
-    static const char* const kPrefixes[] = {
-        "core::", "alloc::", "std::", "panic_unwind::", "panic_abort::",
-        "gimli::", "addr2line::", "hashbrown::", "rustc_demangle::",
-        "object::", "miniz_oxide::", "memchr::", "adler2::",
-        "__rust_", "rust_eh_personality", "rust_begin_unwind",
-        "_ZN4core", "_ZN5alloc", "_ZN3std", "_ZN12panic_unwind",
-        "_ZN5gimli", "_ZN9addr2line", "_ZN9hashbrown", "_ZN14rustc_demangle"
+
+static bool is_unwind_runtime_symbol(const string& n) {
+    static const char* const kUnwindPrefixes[] = {
+        "panic_unwind::", "panic_abort::",
+        "gimli::", "addr2line::", "rustc_demangle::",
+        "rust_eh_personality", "rust_begin_unwind", "__rust_start_panic",
+        "__rust_drop_panic", "__rust_foreign_exception",
+        "_ZN12panic_unwind", "_ZN11panic_abort",
+        "_ZN5gimli", "_ZN9addr2line", "_ZN14rustc_demangle",
+        "__C_specific_handler", "__CxxFrameHandler", "__GSHandlerCheck",
+        "_CxxThrowException", "_Unwind_", "RtlVirtualUnwind", "RtlUnwindEx"
     };
-    for (const char* p : kPrefixes) {
+    for (const char* p : kUnwindPrefixes) {
         if (n.find(p) != string::npos)
             return true;
     }
@@ -610,69 +1128,79 @@ void obfuscator::mark_dispatch_tables() {
     auto* opt = &pe->nt()->OptionalHeader;
     const uint32_t buf_size = (uint32_t)pe->buffer()->size();
 
-    // Collect RVAs of functions that have .pdata/.xdata unwind metadata.
-    // Our transforms (CFF/push-pop/dead-code/trampolines/relocations) are not
-    // unwind-safe and can invalidate original unwind codes. Skip any function
-    // that has pdata metadata to preserve SEH/C++ EH/Rust panic unwinding.
-    unordered_set<uint32_t> pdata_func_rvas;
-    unordered_set<uint32_t> eh_func_rvas;
+    struct RawPdataSpan {
+        uint32_t begin_rva;
+        uint32_t end_rva;
+        uint8_t  flags;
+        uint8_t  prolog_size;
+    };
+    vector<RawPdataSpan> pdata_spans;
     if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
         const uint32_t pdata_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
         const uint32_t pdata_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
         if (pdata_rva && pdata_sz) {
             const uint32_t n = pdata_sz / 12u;
+            pdata_spans.reserve(n);
             for (uint32_t i = 0; i < n; ++i) {
                 if (pdata_rva + i * 12u + 12u > buf_size)
                     break;
                 auto* e = reinterpret_cast<const uint32_t*>(pe->buffer()->data() + pdata_rva + i * 12u);
                 uint32_t begin_rva  = e[0];
+                uint32_t end_rva    = e[1];
                 uint32_t unwind_rva = e[2] & ~1u;
-                if (begin_rva == 0)
+                if (begin_rva == 0 || end_rva <= begin_rva)
                     continue;
-                pdata_func_rvas.insert(begin_rva);
-                if (unwind_rva == 0 || unwind_rva + 4u > buf_size)
-                    continue;
-                uint8_t flags = pe->buffer()->data()[unwind_rva] >> 3;
-                if (flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER))
-                    eh_func_rvas.insert(begin_rva);
+                uint8_t flags  = 0;
+                uint8_t prolog = 0;
+                if (unwind_rva != 0 && unwind_rva + 4u <= buf_size) {
+                    flags  = pe->buffer()->data()[unwind_rva] >> 3;
+                    prolog = pe->buffer()->data()[unwind_rva + 1];
+                } else {
+                    flags = UNW_FLAG_CHAININFO;
+                }
+                pdata_spans.push_back({ begin_rva, end_rva, flags, prolog });
             }
+            sort(pdata_spans.begin(), pdata_spans.end(),
+                 [](const RawPdataSpan& a, const RawPdataSpan& b) {
+                     return a.begin_rva < b.begin_rva;
+                 });
         }
     }
 
-    const bool has_pdata_dir = (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION &&
-                                opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size > 0 &&
-                                opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress != 0);
     for (auto& fn : functions) {
-        if (is_rust && is_rust_stdlib_symbol(fn.name)) {
+        if (is_unwind_runtime_symbol(fn.name)) {
             fn.has_jumptables = true;
             continue;
         }
-        // Rust binaries rely heavily on unwind metadata/panic tables.
-        // Skipping is the only safe default until full unwind rewriting exists.
-        if (is_rust) {
-            fn.has_jumptables = true;
-            continue;
-        }
-        if (txt) {
-            uint32_t fn_rva = txt->VirtualAddress + fn.offset;
-            // Any function with unwind metadata is unsafe to relocate/transform.
-            if (pdata_func_rvas.count(fn_rva) || eh_func_rvas.count(fn_rva)) {
-                fn.has_jumptables = true;
-                continue;
+        if (txt && !pdata_spans.empty()) {
+            const uint32_t fn_rva = txt->VirtualAddress + fn.offset;
+            const uint32_t fn_end = fn_rva + fn.size;
+            auto it = lower_bound(pdata_spans.begin(), pdata_spans.end(), fn_rva,
+                                  [](const RawPdataSpan& s, uint32_t rva) {
+                                      return s.end_rva <= rva;
+                                  });
+            int overlap_cnt = 0;
+            bool unsafe_unwind = false;
+            for (; it != pdata_spans.end() && it->begin_rva < fn_end; ++it) {
+                ++overlap_cnt;
+                // Functions with SEH/C++/Rust LSDA exception handlers or chained
+                // UNWIND_INFO encode RVA-relative try/state ranges inside .text.
+                if (it->flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER | UNW_FLAG_CHAININFO)) {
+                    unsafe_unwind = true;
+                    break;
+                }
+                if (it->begin_rva != fn_rva) {
+                    unsafe_unwind = true;
+                    break;
+                }
+                fn.prolog_size = it->prolog_size;
             }
-            // x64 PE images with pdata expect unwind-correct codegen. Our current
-            // transforms/relocation are not unwind-safe for arbitrary functions,
-            // so skip all functions in pdata-bearing images to avoid crashes/corruption.
-            // (Entry trampoline / import/string hiding still apply.)
-            if (has_pdata_dir) {
+            if (unsafe_unwind || overlap_cnt > 1) {
                 fn.has_jumptables = true;
                 continue;
             }
         }
         for (const auto& ins : fn.instructions) {
-            // Detect LLVM / Rust / Clang / MSVC indirect jump tables:
-            //   - jmp reg  (e.g. LLVM lea rbx,[table]; movsxd rdx,[rbx+idx*4]; add rdx,rbx; jmp rdx)
-            //   - jmp [base + idx*scale + disp] (any non-RIP-relative memory jmp)
             if (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP &&
                 ins.zyinstr.info.operand_count_visible >= 1) {
                 const auto& op0 = ins.zyinstr.operands[0];
@@ -767,6 +1295,24 @@ void obfuscator::assign_vmoffsets(PIMAGE_SECTION_HEADER sec) {
            consumed, sec_limit, n_overflow);
 }
 bool obfuscator::query_instr_by_id(int fid, int iid, instruction_t* out) {
+    auto fit = func_id_to_idx.find(fid);
+    if (fit != func_id_to_idx.end() && fit->second < functions.size()) {
+        const auto& fn = functions[fit->second];
+        auto iit = fn.fast_inst_lut.find(iid);
+        if (iit != fn.fast_inst_lut.end() && iit->second < fn.instructions.size() &&
+            fn.instructions[iit->second].inst_id == iid)
+        {
+            *out = fn.instructions[iit->second];
+            return true;
+        }
+        for (const auto& ins : fn.instructions) {
+            if (ins.inst_id == iid) {
+                *out = ins;
+                return true;
+            }
+        }
+        return false;
+    }
     for (const auto& fn : functions) {
         if (fn.func_id != fid)
             continue;
@@ -874,9 +1420,10 @@ bool obfuscator::widen_short_branches(function_t* fn) {
                     fn->instructions[idx + 0].relocated_address = orig_addr;
                     fn->instructions[idx + 1].relocated_address = orig_addr + (uint32_t)short_bytes.size();
                     fn->instructions[idx + 2].relocated_address = orig_addr + (uint32_t)short_bytes.size() + 2;
-                    for (size_t j = idx + 3; j < fn->instructions.size(); ++j)
-                        fn->instructions[j].relocated_address += growth;
-                    it = fn->instructions.begin() + (ptrdiff_t)idx;
+                        for (size_t j = idx + 3; j < fn->instructions.size(); ++j)
+                            fn->instructions[j].relocated_address += growth;
+                        rebuild_fast_lookup(*fn);
+                        it = fn->instructions.begin() + (ptrdiff_t)idx;
                     any_widened = true;
                     continue;
                 }
@@ -1068,16 +1615,73 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0;
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size            = 0;
         }
+        vector<pair<uint32_t, uint32_t>> zeroed_lc_ranges;
+        if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
+            uint32_t lc_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
+            uint32_t lc_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
+            auto*    buf    = pe->buffer()->data();
+            uint32_t bsz    = (uint32_t)pe->buffer()->size();
+            if (lc_rva && lc_sz >= 4 && lc_rva + lc_sz <= bsz) {
+                uint32_t struct_sz = *reinterpret_cast<const uint32_t*>(buf + lc_rva);
+                uint32_t eff_sz    = min(lc_sz, struct_sz ? struct_sz : lc_sz);
+                // Preserve SecurityCookie (0x58) so CRT/system cookie checks & relocs remain intact;
+                // zero CFG, XFG, RFG, EHContinuation, SEHandler, and DVRT fields cleanly.
+                auto zero_u64 = [&](size_t off) {
+                    if (off + 8 <= eff_sz && lc_rva + off + 8 <= bsz) {
+                        *reinterpret_cast<uint64_t*>(buf + lc_rva + off) = 0;
+                        zeroed_lc_ranges.emplace_back(lc_rva + (uint32_t)off, lc_rva + (uint32_t)off + 8u);
+                    }
+                };
+                auto zero_u32 = [&](size_t off) {
+                    if (off + 4 <= eff_sz && lc_rva + off + 4 <= bsz) {
+                        *reinterpret_cast<uint32_t*>(buf + lc_rva + off) = 0;
+                        zeroed_lc_ranges.emplace_back(lc_rva + (uint32_t)off, lc_rva + (uint32_t)off + 4u);
+                    }
+                };
+                auto zero_u16 = [&](size_t off) {
+                    if (off + 2 <= eff_sz && lc_rva + off + 2 <= bsz)
+                        *reinterpret_cast<uint16_t*>(buf + lc_rva + off) = 0;
+                };
+                using LC64 = IMAGE_LOAD_CONFIG_DIRECTORY64;
+                zero_u64(offsetof(LC64, SEHandlerTable));
+                zero_u64(offsetof(LC64, SEHandlerCount));
+                zero_u64(offsetof(LC64, GuardCFCheckFunctionPointer));
+                zero_u64(offsetof(LC64, GuardCFDispatchFunctionPointer));
+                zero_u64(offsetof(LC64, GuardCFFunctionTable));
+                zero_u64(offsetof(LC64, GuardCFFunctionCount));
+                zero_u32(offsetof(LC64, GuardFlags));
+                zero_u64(offsetof(LC64, GuardAddressTakenIatEntryTable));
+                zero_u64(offsetof(LC64, GuardAddressTakenIatEntryCount));
+                zero_u64(offsetof(LC64, GuardLongJumpTargetTable));
+                zero_u64(offsetof(LC64, GuardLongJumpTargetCount));
+                zero_u64(offsetof(LC64, DynamicValueRelocTable));
+                zero_u64(offsetof(LC64, CHPEMetadataPointer));
+                zero_u64(offsetof(LC64, GuardRFFailureRoutine));
+                zero_u64(offsetof(LC64, GuardRFFailureRoutineFunctionPointer));
+                zero_u32(offsetof(LC64, DynamicValueRelocTableOffset));
+                zero_u16(offsetof(LC64, DynamicValueRelocTableSection));
+                zero_u64(offsetof(LC64, GuardRFVerifyStackPointerFunctionPointer));
+                zero_u32(offsetof(LC64, HotPatchTableOffset));
+                zero_u64(offsetof(LC64, GuardEHContinuationTable));
+                zero_u64(offsetof(LC64, GuardEHContinuationCount));
+                zero_u64(offsetof(LC64, GuardXFGCheckFunctionPointer));
+                zero_u64(offsetof(LC64, GuardXFGDispatchFunctionPointer));
+                zero_u64(offsetof(LC64, GuardXFGTableDispatchFunctionPointer));
+                zero_u64(offsetof(LC64, CastGuardOsDeterminedFailureMode));
+                zero_u64(offsetof(LC64, GuardMemcpyFunctionPointer));
+                dbg_log("[dbg] LoadConfig CFG/XFG/EH/DVRT fields zeroed (SecurityCookie preserved)\n");
+            }
+        }
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
-            // Keep .reloc live for ASLR on both EXEs and DLLs, neutralizing only
-            // entries pointing into relocated/poisoned .text function bodies.
+            // Keep .reloc live for ASLR on both EXEs and DLLs, neutralizing entries
+            // pointing into relocated/poisoned .text function bodies or zeroed LoadConfig slots.
             auto* txt_sec = pe->section(".text");
             uint32_t rel_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
             uint32_t rel_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
             auto*    buf     = pe->buffer()->data();
             uint32_t bsz     = (uint32_t)pe->buffer()->size();
             if (txt_sec && rel_rva && rel_sz && rel_rva + rel_sz <= bsz) {
-                vector<pair<uint32_t, uint32_t>> poisoned;
+                vector<pair<uint32_t, uint32_t>> poisoned = zeroed_lc_ranges;
                 for (const auto& fn : functions) {
                     if (fn.has_jumptables || fn.offset == (uint32_t)-1 || fn.instructions.empty())
                         continue;
@@ -1110,35 +1714,8 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                     }
                     pos += blk->SizeOfBlock;
                 }
-                dbg_log("[dbg] ASLR .reloc preserved (%d poisoned .text entries neutralized)\n",
+                dbg_log("[dbg] ASLR .reloc preserved (%d poisoned .text/LoadConfig entries neutralized)\n",
                         neutralized);
-            }
-        }
-        if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
-            uint32_t lc_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
-            uint32_t lc_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
-            auto*    buf    = pe->buffer()->data();
-            uint32_t bsz    = (uint32_t)pe->buffer()->size();
-            if (lc_rva && lc_rva + lc_sz <= bsz) {
-                auto zero_u64 = [&](uint32_t off) {
-                    if (lc_rva + off + 8 <= bsz)
-                        *reinterpret_cast<uint64_t*>(buf + lc_rva + off) = 0;
-                };
-                auto zero_u32 = [&](uint32_t off) {
-                    if (lc_rva + off + 4 <= bsz)
-                        *reinterpret_cast<uint32_t*>(buf + lc_rva + off) = 0;
-                };
-                zero_u32(0x78);
-                zero_u64(0x68);
-                zero_u64(0x70);
-                zero_u64(0x58);
-                zero_u64(0x60);
-                zero_u32(0x90);
-                zero_u32(0x94);
-                zero_u32(0x98);
-                zero_u64(0xB0);
-                zero_u64(0xB8);
-                dbg_log("[dbg] LoadConfig GuardFlags and CFG tables zeroed\n");
             }
         }
         dbg_log("[dbg] PE headers sanitized:\n");
@@ -1229,11 +1806,10 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
     }
     dbg_log("[dbg] emit_textx_pdata: loaded %zu original .pdata entries\n",
            orig_unwind.size());
-    // Reserve the first 256 bytes of .rsdata for the entry decryptor stub
-    // (inject_entry_trampoline writes ~60 bytes at offset 0) so null_unwind_rva
-    // and the merged .pdata table never collide with stub code.
-    constexpr uint32_t kNullUnwindOffset = 1024u;
-    constexpr uint32_t kPdataOffset      = 1032u;
+    // Reserve the first 4096 bytes of .rsdata for the polymorphic entry decryptor
+    // stub and multi-DLL PEB export resolver so UNWIND_INFO and .pdata never collide.
+    constexpr uint32_t kNullUnwindOffset = 4096u;
+    constexpr uint32_t kPdataOffset      = 4104u;
     uint32_t null_unwind_rva = sec_stub->VirtualAddress + kNullUnwindOffset;
     if (null_unwind_rva + 4 > buf_size) {
         println("[warn] emit_textx_pdata: no space for null UNWIND_INFO — skipped");
@@ -1457,9 +2033,16 @@ void obfuscator::run_semantic_scan() {
             }
         }
         int callees = 0;
-        for (auto& ins : fn.instructions)
+        const uint64_t buf_base = (uint64_t)pe->buffer()->data();
+        for (auto& ins : fn.instructions) {
             if (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_CALL)
                 ++callees;
+            if (ins.runtime_address >= buf_base) {
+                const InstrInfo* ii = fa.get(ins.runtime_address - buf_base);
+                if (ii)
+                    ins.block_id = ii->block_id;
+            }
+        }
         total_callsites += callees;
         fn_stats.push_back({ fn.name,
                              (uint64_t)sec->VirtualAddress + fn.offset,
@@ -1509,8 +2092,15 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
                      PIMAGE_SECTION_HEADER sec_keys,
                      PIMAGE_SECTION_HEADER sec_stub,
                      bool patch_ep) {
-    _set_se_translator([](unsigned int code, EXCEPTION_POINTERS*) {
-        throw runtime_error("SEH exception (0x" + to_string(code) + ")");
+    _set_se_translator([](unsigned int code, EXCEPTION_POINTERS* ep) {
+        uintptr_t mod_base = (uintptr_t)GetModuleHandleW(nullptr);
+        uintptr_t fault_ip = (ep && ep->ExceptionRecord)
+            ? (uintptr_t)ep->ExceptionRecord->ExceptionAddress : 0;
+        uintptr_t rel_ip = (fault_ip >= mod_base) ? (fault_ip - mod_base) : fault_ip;
+        char buf[128];
+        snprintf(buf, sizeof(buf), "SEH exception (0x%08X @ +0x%llX)",
+                 code, (unsigned long long)rel_ip);
+        throw runtime_error(buf);
     });
     if (!index_reloc_refs())
         throw runtime_error("couldn't index relative references");
@@ -1537,55 +2127,66 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
     const uint32_t ep_text_off = ep_in_text ? (original_ep_rva - text_sec->VirtualAddress) : 0;
     bool ep_focus_announced = false;
     bool ep_function_found = false;
-    int cnt_cff         = 0;
-     int cnt_opaque      = 0;
-     int cnt_dead        = 0;
-      int cnt_fake_dep    = 0;
-      int cnt_fake_call_graph = 0;
-      int cnt_fake_ctrl   = 0;
-     int cnt_reg_pressure = 0;
-     int cnt_loop_obf    = 0;
-      int cnt_data_corrupt = 0;
-      int cnt_dead_aa      = 0;
-      int cnt_mov         = 0;
-     int cnt_add         = 0;
-     int cnt_sub         = 0;
-     int cnt_neg         = 0;
-     int cnt_not         = 0;
-     int cnt_incdec      = 0;
-     int cnt_xor         = 0;
-     int cnt_and         = 0;
-     int cnt_or          = 0;
-      int cnt_mba_ops     = 0;
-      int cnt_vm_ops      = 0;
-      int cnt_lea         = 0;
-     int cnt_push        = 0;
-     int cnt_pop         = 0;
-     int cnt_junk        = 0;
-     int cnt_widen       = 0;
-     int cnt_ff          = 0;
-     int cnt_mem_fence   = 0;
-     int cnt_integrity   = 0;
-     int cnt_timing      = 0;
-     int cnt_canary      = 0;
-     int cnt_cfi         = 0;
-     int cnt_anti_patch  = 0;
-     int cnt_poly_inst  = 0;
-     int cnt_anti_disasm = 0;
-     int cnt_push_expand  = 0;
-     int cnt_pop_expand   = 0;
-     int cnt_shuffle        = 0;
-     int cnt_junk_splice   = 0;
-     int cnt_interleave        = 0;
-     int cnt_cmov             = 0;
-     int cnt_division_opaque  = 0;
-     int cnt_advanced_opaque  = 0;
-     int cnt_branch_poison    = 0;
-     int cnt_spurious_seh     = 0;
-int cnt_fns_done    = 0;
+    int cnt_cff             = 0;
+    int cnt_opaque          = 0;
+    int cnt_dead            = 0;
+    int cnt_fake_dep        = 0;
+    int cnt_fake_call_graph = 0;
+    int cnt_fake_ctrl       = 0;
+    int cnt_reg_pressure    = 0;
+    int cnt_loop_obf        = 0;
+    int cnt_data_corrupt    = 0;
+    int cnt_dead_aa         = 0;
+    int cnt_mov             = 0;
+    int cnt_add             = 0;
+    int cnt_sub             = 0;
+    int cnt_neg             = 0;
+    int cnt_not             = 0;
+    int cnt_incdec          = 0;
+    int cnt_xor             = 0;
+    int cnt_and             = 0;
+    int cnt_or              = 0;
+    int cnt_mba_ops         = 0;
+    int cnt_vm_ops          = 0;
+    int cnt_lea             = 0;
+    int cnt_reg_rand        = 0;
+    int cnt_junk            = 0;
+    int cnt_widen           = 0;
+    int cnt_ff              = 0;
+    int cnt_mem_fence       = 0;
+    int cnt_integrity       = 0;
+    int cnt_timing          = 0;
+    int cnt_canary          = 0;
+    int cnt_cfi             = 0;
+    int cnt_anti_patch      = 0;
+    int cnt_poly_inst       = 0;
+    int cnt_anti_disasm     = 0;
+    int cnt_push_expand     = 0;
+    int cnt_pop_expand      = 0;
+    int cnt_shuffle         = 0;
+    int cnt_junk_splice     = 0;
+    int cnt_interleave      = 0;
+    int cnt_cmov            = 0;
+    int cnt_division_opaque = 0;
+    int cnt_advanced_opaque = 0;
+    int cnt_branch_poison   = 0;
+    int cnt_fns_done        = 0;
+
+    auto is_targeted_vm_fn = [](const string& nm) -> bool {
+        if (nm == "main" || nm == "wmain" ||
+            nm == "WinMain" || nm == "wWinMain" ||
+            nm == "DllMain" || nm.rfind("ent8_vm_", 0) == 0)
+            return true;
+        if (nm.size() >= 6 && nm.compare(nm.size() - 6, 6, "::main") == 0)
+            return true;
+        if (nm.find("4main17h") != string::npos)
+            return true;
+        return false;
+    };
+
     dbg_log("[dbg] obfuscation loop: starting (%zu functions)\n", functions.size());
     for (auto func = functions.begin(); func != functions.end(); ++func) {
-        if (func->has_jumptables)
+        if (func->has_jumptables || func->instructions.empty())
             continue;
         ++cnt_fns_done;
         const char* phase = "init";
@@ -1595,269 +2196,322 @@ int cnt_fns_done    = 0;
             fflush(stdout);
         }
         try {
-        fflush(stdout);
-        phase = "analysis_lookup";
-        const FuncAnalysis* fa = nullptr;
-        {
-            auto it = func_analyses.find(func->func_id);
-            if (it != func_analyses.end())
-                fa = &it->second;
-        }
-        bool is_ep_function = ep_in_text &&
-            func->offset <= ep_text_off &&
-            ep_text_off < (func->offset + func->size);
-        if (is_ep_function)
-            ep_function_found = true;
-        int ep_block_id = -1;
-        unordered_set<int> ep_focus_blocks;
-        if (is_ep_function && fa) {
-            const InstrInfo* ep_ii = fa->get(original_ep_rva);
-            if (ep_ii) {
-                ep_block_id = ep_ii->block_id;
-                if (ep_block_id >= 0) {
-                    ep_focus_blocks.insert(ep_block_id);
-                    if (ep_block_id < (int)fa->blocks.size()) {
-                        for (int succ : fa->blocks[ep_block_id].succs)
-                            ep_focus_blocks.insert(succ);
-                    }
-                }
-                if (!ep_focus_announced) {
-                    dbg_log("[EP-FOCUS] fn='%s' ep_rva=0x%08X block=%d focus_blocks=%d\n",
-                        func->name.c_str(), original_ep_rva, ep_block_id, (int)ep_focus_blocks.size());
-                    ep_focus_announced = true;
-                }
-            }
-        }
-        phase = "prepass";
-        bool complex_fn = false;
-        if (is_rust && fa) {
-            auto it = func_analyses.find(func->func_id);
-            if (it != func_analyses.end() && (int)it->second.blocks.size() > 30)
-                complex_fn = true;
-        }
-        if (fa)
-        {
-            const uint64_t buf_base = (uint64_t)pe->buffer()->data();
-            for (auto ins = func->instructions.begin();
-                 ins != func->instructions.end(); ++ins)
-            {
-                if (ins->runtime_address == 0)
-                    continue;
-                const InstrInfo* ii = fa->get(ins->runtime_address - buf_base);
-                if (!ii)
-                    continue;
-                if (fa && fa->profile.do_opaque_pred && !ii->dead_in.empty()) {
-                    const bool ep_focus = is_ep_function && ep_focus_blocks.count(ii->block_id) != 0;
-                    if (ep_focus) {
-                        if (insert_opaque_predicate(func, ins, *ii))
-                            ++cnt_opaque;
-                        if (ii->is_merge_point && insert_opaque_predicate(func, ins, *ii))
-                            ++cnt_opaque;
-                    } else if (complex_fn ? OBF_GATE(20) : OBF_GATE(2)) {
-                        if (insert_opaque_predicate(func, ins, *ii))
-                            ++cnt_opaque;
-                    }
-                }
-            }
-        }
-        phase = "cff";
-        if (func->ctfflattening) {
-            flatten_control_flow(func);
-            ++cnt_cff;
-        }
-        phase = "mutation_loop";
-        if (!complex_fn) {
-        for (auto ins = func->instructions.begin();
-             ins != func->instructions.end(); ++ins)
-        {
-            if (ins->runtime_address == 0)
-                continue;
-            bool _mangled = false;
-            const auto mnem = ins->zyinstr.info.mnemonic;
-            const bool fragile_point =
-                mnem == ZYDIS_MNEMONIC_CALL || mnem == ZYDIS_MNEMONIC_JMP ||
-                mnem == ZYDIS_MNEMONIC_RET  ||
-                mnem == ZYDIS_MNEMONIC_PUSH || mnem == ZYDIS_MNEMONIC_POP  ||
-                mnem == ZYDIS_MNEMONIC_LEAVE || mnem == ZYDIS_MNEMONIC_ENTER;
-            const uint64_t buf_base = (uint64_t)pe->buffer()->data();
-            const InstrInfo* ii = fa ? fa->get(ins->runtime_address - buf_base) : nullptr;
-            if (func->mutateobf && OBF_GATE(10))
-                if (polymorphic_instruction(func, ins))
-                    ++cnt_poly_inst;
-            if (func->antidisassembly) {
-                if (!ins->isjmpcall && ins->raw_bytes[0] == 0xFF)
-                    if (mangle_ff(func, ins))
-                        ++cnt_ff;
-                if (OBF_GATE(4))
-                    if (insert_memory_fence(func, ins))
-                        ++cnt_mem_fence;
-            }
-            if (fa && func->antidisassembly && ii) {
-                if ((complex_fn ? OBF_GATE(200) : OBF_GATE(4)) && inject_garbage_junk(func, ins, *ii))
-                    ++cnt_junk;
-                if ((complex_fn ? OBF_GATE(200) : OBF_GATE(4)) && inject_register_confusion(func, ins, *ii))
-                    ++cnt_anti_disasm;
-                if ((complex_fn ? OBF_GATE(200) : OBF_GATE(4)) && inject_fake_control_flow(func, ins, *ii))
-                    ++cnt_fake_ctrl;
-            }
-            if (func->mutateobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_PUSH
-                && OBF_GATE(3))
-                if (mangle_push(func, ins))
-                    ++cnt_push_expand;
-            if (func->mutateobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_POP
-                && OBF_GATE(3))
-                if (mangle_pop(func, ins))
-                    ++cnt_pop_expand;
-            if (fa && func->mutateobf && !fragile_point && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(100)))
-                if (inject_dead_code(func, ins, *ii))
-                    ++cnt_dead;
-            if (fa && func->mutateobf && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(50)))
-                if (obfuscate_loop_instr(func, ins, *ii))
-                    ++cnt_loop_obf;
-            if (func->mutateobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_MOV
-                && OBF_GATE(2))
-                if (mangle_mov(func, ins))
-                    ++cnt_mov;
-            if (func->leaobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_LEA
-                && OBF_GATE(2))
-                if (mangle_lea(func, ins))
-                    ++cnt_lea;
-            if (func->mutateobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_XOR
-                && OBF_GATE(2))
-                if (mangle_xor(func, ins))
-                    ++cnt_xor;
-            if (func->mutateobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_AND
-                && OBF_GATE(2))
-                if (mangle_and(func, ins))
-                    ++cnt_and;
-            if (func->mutateobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_OR
-                && OBF_GATE(2))
-                if (mangle_or(func, ins))
-                    ++cnt_or;
-            if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(120) : OBF_GATE(12)))
-                if (inject_code_integrity_check(func, ins, *ii))
-                    ++cnt_integrity;
-            if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(150) : OBF_GATE(18)))
-                if (insert_timing_check(func, ins, *ii))
-                    ++cnt_timing;
-            if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(140) : OBF_GATE(15)))
-                if (insert_stack_canary(func, ins, *ii))
-                    ++cnt_canary;
-            if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(150) : OBF_GATE(18)))
-                if (insert_control_flow_guard(func, ins, *ii))
-                    ++cnt_cfi;
-            if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(160) : OBF_GATE(20)))
-                if (insert_anti_patch_trap(func, ins, *ii))
-                    ++cnt_anti_patch;
-            if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(160) : OBF_GATE(22)))
-                if (insert_data_corruption_trap(func, ins, *ii))
-                    ++cnt_data_corrupt;
+            const uint64_t buf_base    = (uint64_t)pe->buffer()->data();
+            const uint64_t fn_va_start = text_sec
+                ? (buf_base + text_sec->VirtualAddress + func->offset)
+                : func->instructions.front().runtime_address;
 
-            if (fa && func->mutateobf && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(50)))
-                if (inject_fake_dependency(func, ins, *ii))
-                    ++cnt_fake_dep;
-            if (fa && func->antidisassembly && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(50)))
-                if (inject_fake_control_dependence(func, ins, *ii))
-                    ++cnt_fake_dep;
-            if (func->antidisassembly && OBF_GATE(10))
-                if (widen_cf_noise(func, ins))
-                    ++cnt_widen;
-            if (fa && func->mutateobf && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(60)))
-                if (manipulate_register_pressure(func, ins, *ii))
-                    ++cnt_reg_pressure;
-            if (fa && func->mutateobf && ii
-                && (complex_fn ? OBF_GATE(200) : OBF_GATE(20)))
-                if (insert_dead_code_anti_analysis(func, ins, *ii))
-                    ++cnt_dead_aa;
-            if (func->mutateobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_ADD
-                && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
-                && OBF_GATE(2))
-                if (mba_mutate_add(func, ins))
-                    ++cnt_mba_ops;
-            if (func->mutateobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_SUB
-                && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
-                && OBF_GATE(2))
-                if (mba_mutate_sub(func, ins))
-                    ++cnt_mba_ops;
-            if (func->mutateobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_XOR
-                && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
-                && OBF_GATE(2))
-                if (mba_mutate_xor(func, ins))
-                    ++cnt_mba_ops;
-            if (func->mutateobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_AND
-                && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
-                && OBF_GATE(2))
-                if (mba_mutate_and(func, ins))
-                    ++cnt_mba_ops;
-            if (func->mutateobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_OR
-                && ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER
-                && OBF_GATE(2))
-                if (mba_mutate_or(func, ins))
-                    ++cnt_mba_ops;
-            if (func->mutateobf
-                && ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_IMUL
-                && OBF_GATE(2))
-                if (mba_mutate_imul(func, ins))
-                    ++cnt_mba_ops;
-            if (func->mutateobf && !complex_fn && !func->is_virtualized && OBF_GATE(15))
-                if (vm_virtualize_sequence(func, ins))
-                    ++cnt_vm_ops;
-            // NEW transforms
-            if (func->antidisassembly && OBF_GATE(5))
-                if (splice_junk(func, ins))
-                    ++cnt_junk_splice;
-            if (func->antidisassembly && OBF_GATE(20))
-                if (interleave_instructions(func, ins))
-                    ++cnt_interleave;
-            if (func->mutateobf && OBF_GATE(30)) {
-                if (transform_to_cmov(func, ins))
-                    ++cnt_cmov;
+            phase = "analysis_lookup";
+            const FuncAnalysis* fa = nullptr;
+            {
+                auto it = func_analyses.find(func->func_id);
+                if (it != func_analyses.end())
+                    fa = &it->second;
             }
-            if (fa && func->mutateobf && ii && (complex_fn ? OBF_GATE(200) : OBF_GATE(30)))
-                if (insert_division_opaque(func, ins, *ii))
-                    ++cnt_division_opaque;
-            if (fa && func->mutateobf && ii && (complex_fn ? OBF_GATE(200) : OBF_GATE(40)))
-                if (insert_advanced_opaque(func, ins, *ii))
-                    ++cnt_advanced_opaque;
-            if (fa && func->antidisassembly && ii && OBF_GATE(50))
-                if (insert_branch_predictor_poison(func, ins, *ii))
-                    ++cnt_branch_poison;
-        }
-        }
-        if (func->mutateobf && !complex_fn &&
-            (func->name == "main" || func->name == "wmain" ||
-             func->name == "WinMain" || func->name == "wWinMain" ||
-             func->name == "DllMain" || func->name.rfind("ent8_vm_", 0) == 0)) {
-            if (vm_virtualize_function(func))
-                ++cnt_vm_ops;
-        }
-        if (fa && func->mutateobf && !complex_fn) {
-            if (inject_fake_call_graph(func))
-                ++cnt_fake_call_graph;
-        }
+
+            bool is_ep_function = ep_in_text &&
+                func->offset <= ep_text_off &&
+                ep_text_off < (func->offset + func->size);
+            if (is_ep_function)
+                ep_function_found = true;
+
+            int ep_block_id = -1;
+            unordered_set<int> ep_focus_blocks;
+            if (is_ep_function && fa) {
+                const InstrInfo* ep_ii = fa->get(original_ep_rva);
+                if (ep_ii) {
+                    ep_block_id = ep_ii->block_id;
+                    if (ep_block_id >= 0) {
+                        ep_focus_blocks.insert(ep_block_id);
+                        if (ep_block_id < (int)fa->blocks.size()) {
+                            for (int succ : fa->blocks[ep_block_id].succs)
+                                ep_focus_blocks.insert(succ);
+                        }
+                    }
+                    if (!ep_focus_announced) {
+                        dbg_log("[EP-FOCUS] fn='%s' ep_rva=0x%08X block=%d focus_blocks=%d\n",
+                            func->name.c_str(), original_ep_rva, ep_block_id, (int)ep_focus_blocks.size());
+                        ep_focus_announced = true;
+                    }
+                }
+            }
+
+            bool complex_fn = false;
+            if (fa && (int)fa->blocks.size() > 60)
+                complex_fn = true;
+
+            // 1. Control-flow flattening runs first while instruction slots match FuncAnalysis 1:1.
+            phase = "cff";
+            bool allow_cff = func->ctfflattening &&
+                !(is_kernel && kernel_disable_cff_large && func->instructions.size() >= kernel_cff_instr_limit);
+            if (allow_cff) {
+                if (flatten_control_flow(func))
+                    ++cnt_cff;
+            }
+
+            // 2. Targeted function virtualization for C/C++ and Rust main/entry routines.
+            phase = "vm_function";
+            if (func->mutateobf && !complex_fn && is_targeted_vm_fn(func->name)) {
+                if (vm_virtualize_function(func))
+                    ++cnt_vm_ops;
+            }
+
+            // 3. Opaque-predicate prepass (skipping prolog bytes and basic-block entry heads).
+            phase = "prepass";
+            if (fa) {
+                for (auto ins = func->instructions.begin();
+                     ins != func->instructions.end(); ++ins)
+                {
+                    if (ins->runtime_address == 0)
+                        continue;
+                    if (func->prolog_size > 0 && (ins->runtime_address - fn_va_start) < func->prolog_size)
+                        continue;
+                    const InstrInfo* ii = fa->get(ins->runtime_address - buf_base);
+                    if (!ii || ii->block_id < 0 || ii->block_id >= (int)fa->blocks.size())
+                        continue;
+                    if (ii->rva == fa->blocks[ii->block_id].start_rva)
+                        continue;
+                    if (fa->profile.do_opaque_pred && !ii->dead_in.empty()) {
+                        const bool ep_focus = is_ep_function && ep_focus_blocks.count(ii->block_id) != 0;
+                        if (ep_focus) {
+                            if (insert_opaque_predicate(func, ins, *ii))
+                                ++cnt_opaque;
+                        } else if (complex_fn ? OBF_GATE(18) : OBF_GATE(3)) {
+                            if (insert_opaque_predicate(func, ins, *ii))
+                                ++cnt_opaque;
+                        }
+                    }
+                }
+            }
+
+            // 4. Single-replacement instruction mutation loop (never stacks replacements on one slot).
+            phase = "mutation_loop";
+            if (!complex_fn) {
+                for (auto ins = func->instructions.begin();
+                     ins != func->instructions.end(); ++ins)
+                {
+                    if (ins->runtime_address == 0)
+                        continue;
+                    if (func->prolog_size > 0 && (ins->runtime_address - fn_va_start) < func->prolog_size)
+                        continue;
+
+                    const auto mnem = ins->zyinstr.info.mnemonic;
+                    const bool fragile_point =
+                        mnem == ZYDIS_MNEMONIC_CALL  || mnem == ZYDIS_MNEMONIC_JMP ||
+                        mnem == ZYDIS_MNEMONIC_RET   || mnem == ZYDIS_MNEMONIC_PUSH ||
+                        mnem == ZYDIS_MNEMONIC_POP   || mnem == ZYDIS_MNEMONIC_LEAVE ||
+                        mnem == ZYDIS_MNEMONIC_ENTER;
+                    const InstrInfo* ii = fa ? fa->get(ins->runtime_address - buf_base) : nullptr;
+                    const bool is_block_head = (ii && ii->block_id >= 0 &&
+                                                ii->block_id < (int)fa->blocks.size() &&
+                                                ii->rva == fa->blocks[ii->block_id].start_rva);
+
+                    // At most one insert-before gadget per original non-head instruction.
+                    bool inserted_before = false;
+                    if (!is_block_head && !fragile_point) {
+                        if (!inserted_before && func->antidisassembly && !ins->isjmpcall &&
+                            ins->raw_bytes[0] == 0xFF && mangle_ff(func, ins)) {
+                            ++cnt_ff; inserted_before = true;
+                        }
+                        if (!inserted_before && func->mutateobf && OBF_GATE(14) &&
+                            polymorphic_instruction(func, ins)) {
+                            ++cnt_poly_inst; inserted_before = true;
+                        }
+                        if (!inserted_before && func->antidisassembly && OBF_GATE(8) &&
+                            insert_memory_fence(func, ins)) {
+                            ++cnt_mem_fence; inserted_before = true;
+                        }
+                        if (!inserted_before && func->antidisassembly && OBF_GATE(7) &&
+                            splice_junk(func, ins)) {
+                            ++cnt_junk_splice; inserted_before = true;
+                        }
+                        if (!inserted_before && func->antidisassembly && OBF_GATE(14) &&
+                            widen_cf_noise(func, ins)) {
+                            ++cnt_widen; inserted_before = true;
+                        }
+                        if (!inserted_before && func->antidisassembly && OBF_GATE(22) &&
+                            interleave_instructions(func, ins)) {
+                            ++cnt_interleave; inserted_before = true;
+                        }
+                        if (!inserted_before && func->mutateobf && OBF_GATE(24) &&
+                            transform_to_cmov(func, ins)) {
+                            ++cnt_cmov; inserted_before = true;
+                        }
+                        if (!inserted_before && fa && ii) {
+                            if (func->antidisassembly && OBF_GATE(8) && inject_garbage_junk(func, ins, *ii)) {
+                                ++cnt_junk; inserted_before = true;
+                            } else if (func->antidisassembly && OBF_GATE(8) && inject_register_confusion(func, ins, *ii)) {
+                                ++cnt_anti_disasm; inserted_before = true;
+                            } else if (func->antidisassembly && OBF_GATE(8) && inject_fake_control_flow(func, ins, *ii)) {
+                                ++cnt_fake_ctrl; inserted_before = true;
+                            } else if (func->mutateobf && OBF_GATE(35) && inject_dead_code(func, ins, *ii)) {
+                                ++cnt_dead; inserted_before = true;
+                            } else if (func->mutateobf && OBF_GATE(25) && obfuscate_loop_instr(func, ins, *ii)) {
+                                ++cnt_loop_obf; inserted_before = true;
+                            } else if (func->antidisassembly && OBF_GATE(16) && inject_code_integrity_check(func, ins, *ii)) {
+                                ++cnt_integrity; inserted_before = true;
+                            } else if (func->antidisassembly && OBF_GATE(22) && insert_timing_check(func, ins, *ii)) {
+                                ++cnt_timing; inserted_before = true;
+                            } else if (func->antidisassembly && OBF_GATE(18) && insert_stack_canary(func, ins, *ii)) {
+                                ++cnt_canary; inserted_before = true;
+                            } else if (func->antidisassembly && OBF_GATE(20) && insert_control_flow_guard(func, ins, *ii)) {
+                                ++cnt_cfi; inserted_before = true;
+                            } else if (func->antidisassembly && OBF_GATE(22) && insert_anti_patch_trap(func, ins, *ii)) {
+                                ++cnt_anti_patch; inserted_before = true;
+                            } else if (func->antidisassembly && OBF_GATE(24) && insert_data_corruption_trap(func, ins, *ii)) {
+                                ++cnt_data_corrupt; inserted_before = true;
+                            } else if (func->mutateobf && OBF_GATE(30) && inject_fake_dependency(func, ins, *ii)) {
+                                ++cnt_fake_dep; inserted_before = true;
+                            } else if (func->antidisassembly && OBF_GATE(30) && inject_fake_control_dependence(func, ins, *ii)) {
+                                ++cnt_fake_dep; inserted_before = true;
+                            } else if (func->mutateobf && OBF_GATE(35) && manipulate_register_pressure(func, ins, *ii)) {
+                                ++cnt_reg_pressure; inserted_before = true;
+                            } else if (func->mutateobf && OBF_GATE(22) && insert_dead_code_anti_analysis(func, ins, *ii)) {
+                                ++cnt_dead_aa; inserted_before = true;
+                            } else if (func->mutateobf && OBF_GATE(25) && insert_division_opaque(func, ins, *ii)) {
+                                ++cnt_division_opaque; inserted_before = true;
+                            } else if (func->mutateobf && OBF_GATE(28) && insert_advanced_opaque(func, ins, *ii)) {
+                                ++cnt_advanced_opaque; inserted_before = true;
+                            } else if (func->antidisassembly && OBF_GATE(32) && insert_branch_predictor_poison(func, ins, *ii)) {
+                                ++cnt_branch_poison; inserted_before = true;
+                            }
+                        }
+                    }
+
+                    // At most one instruction-replacement or expansion pass per original instruction.
+                    if (func->mutateobf && !func->is_virtualized && OBF_GATE(12)) {
+                        if (vm_virtualize_sequence(func, ins)) {
+                            ++cnt_vm_ops;
+                            continue;
+                        }
+                    }
+                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_PUSH && OBF_GATE(3)) {
+                        if (mangle_push(func, ins)) {
+                            ++cnt_push_expand;
+                            continue;
+                        }
+                    }
+                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_POP && OBF_GATE(3)) {
+                        if (mangle_pop(func, ins)) {
+                            ++cnt_pop_expand;
+                            continue;
+                        }
+                    }
+                    if (func->movobf && mnem == ZYDIS_MNEMONIC_MOV && OBF_GATE(2)) {
+                        if (mangle_mov(func, ins)) {
+                            ++cnt_mov;
+                            continue;
+                        }
+                    }
+                    if (func->leaobf && mnem == ZYDIS_MNEMONIC_LEA && OBF_GATE(2)) {
+                        if (mangle_lea(func, ins)) {
+                            ++cnt_lea;
+                            continue;
+                        }
+                    }
+                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_ADD) {
+                        if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (mba_mutate_add(func, ins)) {
+                                ++cnt_mba_ops;
+                                continue;
+                            }
+                        }
+                        if (OBF_GATE(2) && mangle_add(func, ins)) {
+                            ++cnt_add;
+                            continue;
+                        }
+                    }
+                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_SUB) {
+                        if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (mba_mutate_sub(func, ins)) {
+                                ++cnt_mba_ops;
+                                continue;
+                            }
+                        }
+                        if (OBF_GATE(2) && mangle_sub(func, ins)) {
+                            ++cnt_sub;
+                            continue;
+                        }
+                    }
+                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_XOR) {
+                        if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (mba_mutate_xor(func, ins)) {
+                                ++cnt_mba_ops;
+                                continue;
+                            }
+                        }
+                        if (OBF_GATE(2) && mangle_xor(func, ins)) {
+                            ++cnt_xor;
+                            continue;
+                        }
+                    }
+                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_AND) {
+                        if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (mba_mutate_and(func, ins)) {
+                                ++cnt_mba_ops;
+                                continue;
+                            }
+                        }
+                        if (OBF_GATE(2) && mangle_and(func, ins)) {
+                            ++cnt_and;
+                            continue;
+                        }
+                    }
+                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_OR) {
+                        if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (mba_mutate_or(func, ins)) {
+                                ++cnt_mba_ops;
+                                continue;
+                            }
+                        }
+                        if (OBF_GATE(2) && mangle_or(func, ins)) {
+                            ++cnt_or;
+                            continue;
+                        }
+                    }
+                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_IMUL && OBF_GATE(2)) {
+                        if (mba_mutate_imul(func, ins)) {
+                            ++cnt_mba_ops;
+                            continue;
+                        }
+                    }
+                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_NEG && OBF_GATE(2)) {
+                        if (mangle_neg(func, ins)) {
+                            ++cnt_neg;
+                            continue;
+                        }
+                    }
+                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_NOT && OBF_GATE(2)) {
+                        if (mangle_not(func, ins)) {
+                            ++cnt_not;
+                            continue;
+                        }
+                    }
+                    if (func->mutateobf &&
+                        (mnem == ZYDIS_MNEMONIC_INC || mnem == ZYDIS_MNEMONIC_DEC) &&
+                        OBF_GATE(2))
+                    {
+                        if (mangle_incdec(func, ins)) {
+                            ++cnt_incdec;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // 5. ABI-safe dead-register operand substitution on remaining untouched instructions.
+            phase = "reg_randomize";
+            if (func->mutateobf && !complex_fn) {
+                if (randomize_register_usage(func, fa))
+                    ++cnt_reg_rand;
+            }
+
+            // 6. Unreachable fake call-graph tail island.
+            phase = "fake_call_graph";
+            if (fa && func->mutateobf && !complex_fn) {
+                if (inject_fake_call_graph(func))
+                    ++cnt_fake_call_graph;
+            }
         } catch (const exception& ex) {
             dbg_log("[warn] obfuscation exception in fn '%s' phase=%s: %s\n",
                 func->name.c_str(), phase, ex.what());
@@ -1870,19 +2524,16 @@ int cnt_fns_done    = 0;
             continue;
         }
     }
+
     dbg_log("[dbg] obfuscation loop: completed (%d processed)\n", cnt_fns_done);
     fflush(stdout);
     dbg_log("[EP-FOCUS] ep_rva=0x%08X in_text=%d func_found=%d\n",
         original_ep_rva, ep_in_text ? 1 : 0, ep_function_found ? 1 : 0);
-    assign_vmoffsets(sec_code);
-    println("\njoined");
-    if (!fixup_all_branches())
-        throw runtime_error("couldn't convert relative jmps");
-    println("\npassed"); fflush(stdout);
 
-    // Block shuffle: reorder basic blocks for output polymorphism
+    // Reorder basic-block chains before branch widening so all short-branch distances
+    // reflect the final shuffled physical layout in .textx.
     for (auto func = functions.begin(); func != functions.end(); ++func) {
-        if (func->has_jumptables || func->instructions.size() >= 5000)
+        if (func->has_jumptables || func->instructions.size() >= 8000)
             continue;
         const FuncAnalysis* fa = nullptr;
         {
@@ -1895,19 +2546,14 @@ int cnt_fns_done    = 0;
     }
     dbg_log("[dbg] shuffle_basic_blocks: %d functions shuffled\n", cnt_shuffle);
 
-    // Post-loop per-function transforms
-    for (auto func = functions.begin(); func != functions.end(); ++func) {
-        if (func->has_jumptables)
-            continue;
-        const FuncAnalysis* fa = nullptr;
-        {
-            auto it = func_analyses.find(func->func_id);
-            if (it != func_analyses.end())
-                fa = &it->second;
-        }
+    rebuild_all_fast_lookups();
+    assign_vmoffsets(sec_code);
+    println("\njoined");
+    if (!fixup_all_branches())
+        throw runtime_error("couldn't convert relative jmps");
+    println("\npassed"); fflush(stdout);
 
-    }
-
+    rebuild_all_fast_lookups();
     dbg_log("[dbg] patch_vmcode: starting...\n"); fflush(stdout);
     if (!patch_vmcode(sec_code))
         throw runtime_error("couldn't apply relocs");
@@ -1945,43 +2591,52 @@ int cnt_fns_done    = 0;
         }
     }
     dbg_log("\n=== Obfuscation Summary ===\n");
-    dbg_log("  Functions processed:      %d\n",  cnt_fns_done);
-    dbg_log("  CFF applied:              %d\n",  cnt_cff);
-    dbg_log("  Opaque predicates:        %d\n",  cnt_opaque);
-    dbg_log("  Dead injections:          %d\n",  cnt_dead);
-    dbg_log("  Fake dependency inj:     %d\n",  cnt_fake_dep);
-    dbg_log("  Fake call graph inj:     %d\n",  cnt_fake_call_graph);
-     dbg_log("  Fake ctrl dependence:     %d\n",  cnt_fake_ctrl);
-     dbg_log("  Register pressure:        %d\n",  cnt_reg_pressure);
-     dbg_log("  Loop obfuscations:        %d\n",  cnt_loop_obf);
-     dbg_log("  Data corruption traps:    %d\n", cnt_data_corrupt);
-     dbg_log("  Dead-code anti-analysis:  %d\n", cnt_dead_aa);
-     dbg_log("  XOR manglings:            %d\n",  cnt_xor);
-     dbg_log("  AND manglings:            %d\n",  cnt_and);
-     dbg_log("  OR  manglings:            %d\n",  cnt_or);
-     dbg_log("  MBA operations (safe algebraic wrappers): %d\n", cnt_mba_ops);
-     dbg_log("  VM virtualized ops:     %d\n", cnt_vm_ops);
-     dbg_log("  PUSH expansions:          %d\n",  cnt_push);
-    dbg_log("  POP  expansions:          %d\n",  cnt_pop);
-    dbg_log("  Junk splices:             %d\n",  cnt_junk);
-    dbg_log("  Anti-disasm insertions:   %d\n",  cnt_widen);
-    dbg_log("  FF manglings:            %d\n", cnt_ff);
-    dbg_log("  Memory fences:           %d\n", cnt_mem_fence);
-    dbg_log("  Code integrity checks:   %d\n", cnt_integrity);
-    dbg_log("  Timing checks:           %d\n", cnt_timing);
-    dbg_log("  Stack canaries:         %d\n", cnt_canary);
-    dbg_log("  Control flow guards:     %d\n", cnt_cfi);
-    dbg_log("  Anti-patch traps:       %d\n", cnt_anti_patch);
-    dbg_log("  Polymorphic instr:      %d\n", cnt_poly_inst);
-    dbg_log("  Anti-disasm tricks:     %d\n", cnt_anti_disasm);
-    dbg_log("  PUSH expansions:        %d\n", cnt_push_expand);
-    dbg_log("  POP  expansions:        %d\n", cnt_pop_expand);
-    dbg_log("  Junk splices (NEW):     %d\n", cnt_junk_splice);
-    dbg_log("  Interleave (NEW):       %d\n", cnt_interleave);
-    dbg_log("  CMOV transforms:        %d\n", cnt_cmov);
-    dbg_log("  Division opaque:        %d\n", cnt_division_opaque);
-    dbg_log("  Advanced opaque:        %d\n", cnt_advanced_opaque);
-    dbg_log("  Branch poison:          %d\n", cnt_branch_poison);
+    dbg_log("  Functions processed:      %d\n", cnt_fns_done);
+    dbg_log("  CFF applied:              %d\n", cnt_cff);
+    dbg_log("  Block shuffles:           %d\n", cnt_shuffle);
+    dbg_log("  VM virtualized ops:       %d\n", cnt_vm_ops);
+    dbg_log("  MBA operations:           %d\n", cnt_mba_ops);
+    dbg_log("  MOV manglings:            %d\n", cnt_mov);
+    dbg_log("  LEA manglings:            %d\n", cnt_lea);
+    dbg_log("  ADD manglings:            %d\n", cnt_add);
+    dbg_log("  SUB manglings:            %d\n", cnt_sub);
+    dbg_log("  NEG manglings:            %d\n", cnt_neg);
+    dbg_log("  NOT manglings:            %d\n", cnt_not);
+    dbg_log("  INC/DEC manglings:        %d\n", cnt_incdec);
+    dbg_log("  XOR manglings:            %d\n", cnt_xor);
+    dbg_log("  AND manglings:            %d\n", cnt_and);
+    dbg_log("  OR  manglings:            %d\n", cnt_or);
+    dbg_log("  PUSH expansions:          %d\n", cnt_push_expand);
+    dbg_log("  POP  expansions:          %d\n", cnt_pop_expand);
+    dbg_log("  Register randomizations:  %d\n", cnt_reg_rand);
+    dbg_log("  Opaque predicates:        %d\n", cnt_opaque);
+    dbg_log("  Division opaque:          %d\n", cnt_division_opaque);
+    dbg_log("  Advanced opaque:          %d\n", cnt_advanced_opaque);
+    dbg_log("  Dead injections:          %d\n", cnt_dead);
+    dbg_log("  Fake dependency inj:      %d\n", cnt_fake_dep);
+    dbg_log("  Fake call graph inj:      %d\n", cnt_fake_call_graph);
+    dbg_log("  Fake ctrl dependence:     %d\n", cnt_fake_ctrl);
+    dbg_log("  Register pressure:        %d\n", cnt_reg_pressure);
+    dbg_log("  Loop obfuscations:        %d\n", cnt_loop_obf);
+    dbg_log("  Data corruption traps:    %d\n", cnt_data_corrupt);
+    dbg_log("  Dead-code anti-analysis:  %d\n", cnt_dead_aa);
+    dbg_log("  Junk splices:             %d\n", cnt_junk);
+    dbg_log("  Anti-disasm insertions:   %d\n", cnt_widen);
+    dbg_log("  FF manglings:             %d\n", cnt_ff);
+    dbg_log("  Memory fences:            %d\n", cnt_mem_fence);
+    dbg_log("  Code integrity checks:    %d\n", cnt_integrity);
+    dbg_log("  Timing checks:            %d\n", cnt_timing);
+    dbg_log("  Stack canaries:           %d\n", cnt_canary);
+    dbg_log("  Control flow guards:      %d\n", cnt_cfi);
+    dbg_log("  Anti-patch traps:         %d\n", cnt_anti_patch);
+    dbg_log("  Polymorphic instr:        %d\n", cnt_poly_inst);
+    dbg_log("  Anti-disasm tricks:       %d\n", cnt_anti_disasm);
+    dbg_log("  Junk splices (overlap):   %d\n", cnt_junk_splice);
+    dbg_log("  Interleave transforms:    %d\n", cnt_interleave);
+    dbg_log("  CMOV transforms:          %d\n", cnt_cmov);
+    dbg_log("  Branch poison:            %d\n", cnt_branch_poison);
+    dbg_log("  Encrypted strings:        %u\n", last_enc_strings);
+    dbg_log("  Hidden IAT imports:       %u\n", last_hidden_imports);
 }
 uint32_t obfuscator::get_added_size() { return total_size_used; }
 vector<obfuscator::instruction_t>
@@ -2120,6 +2775,9 @@ bool obfuscator::transform_to_cmov(
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
@@ -2209,6 +2867,9 @@ bool obfuscator::inject_fake_control_dependence(
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
@@ -2256,6 +2917,9 @@ bool obfuscator::manipulate_register_pressure(
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;
@@ -2268,10 +2932,12 @@ bool obfuscator::insert_memory_fence(
         { 0x0F, 0xAE, 0xF0 }, { 0x0F, 0xAE, 0xE8 }, { 0x0F, 0xAE, 0xF8 }
     };
     int count = 2 + rand() % 2;
+    int bid   = instr_iter->block_id;
     for (int i = 0; i < count; i++) {
         const auto& fb = fence_table[rand() % 3];
         instruction_t fence_ins;
         fence_ins.load(func_iter->func_id, vector<uint8_t>(fb, fb + 3));
+        fence_ins.block_id        = bid;
         fence_ins.runtime_address = 0;
         instr_iter = func_iter->instructions.insert(instr_iter, fence_ins);
         ++instr_iter;
@@ -2318,6 +2984,9 @@ bool obfuscator::inject_fake_dependency(
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;

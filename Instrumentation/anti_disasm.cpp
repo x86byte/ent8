@@ -18,6 +18,7 @@ static int inject_raw_gadget(
         return 0;
     obfuscator::instruction_t ni{};
     ni.load(fid, { 0x90 }); // allocates inst_id and initializes Zydis fields safely
+    ni.block_id                = it->block_id;
     ni.raw_bytes               = blob;
     ni.zyinstr.info.length     = (ZyanU8)blob.size();
     ni.zyinstr.info.mnemonic   = ZYDIS_MNEMONIC_NOP;
@@ -51,6 +52,7 @@ static int inject_blob(
         vector<uint8_t> raw(blob.data() + off,
                             blob.data() + off + zy.info.length);
         ni.load(fid, raw);
+        ni.block_id     = it->block_id;
         ni.has_relative = false;
         ni.isjmpcall    = false;
         recs.push_back(ni);

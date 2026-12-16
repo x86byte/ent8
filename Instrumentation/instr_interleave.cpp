@@ -36,6 +36,9 @@ bool obfuscator::interleave_instructions(
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
     if (jit.empty())
         return false;
+    int bid = instr_iter->block_id;
+    for (auto& ji : jit)
+        ji.block_id = bid;
     instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
     instr_iter += (int)jit.size();
     return true;

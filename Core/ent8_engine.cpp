@@ -233,6 +233,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     }
 
     // ---- 2. Encrypt .rdata ASCII strings referenced by LEA [rip + disp32] ----
+    uint8_t  str_rot = (uint8_t)(5 + (rand() % 9));
+    uint32_t str_mul = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 1u) | 0x01000001u;
     struct EncStrEntry { uint32_t rva; uint32_t len; uint32_t key; };
     vector<EncStrEntry> enc_strings;
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
@@ -267,7 +269,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                     uint32_t skey = ((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u;
                     for (uint32_t j = 0; j <= slen; ++j) {
                         uint32_t st = skey ^ (j * 0x9E3779B1u);
-                        st = ((st << 7) | (st >> 25)) * 0x85EBCA6Bu;
+                        st = ((st << str_rot) | (st >> (32 - str_rot))) * str_mul;
                         buf[rva + j] ^= (uint8_t)(st ^ (st >> 16));
                     }
                     enc_strings.push_back({ rva, slen + 1, skey });
@@ -279,6 +281,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     }
 
     uint32_t tbl_key = ((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u;
+    uint8_t  tbl_rot = (uint8_t)(7 + (rand() % 11));
+    uint32_t tbl_mul = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 1u) | 0x01000001u;
     uint32_t iat_tbl_rva = 0, iat_cnt = (uint32_t)hidden_iats.size();
     uint32_t str_tbl_rva = 0, str_cnt = (uint32_t)enc_strings.size();
     uint32_t nd_off = 256;
@@ -287,7 +291,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         for (uint32_t idx = 0; idx < iat_cnt; ++idx) {
             HiddenIatEntry e = hidden_iats[idx];
             uint32_t m = tbl_key ^ (idx * 0x9E3779B1u);
-            m = ((m << 11) | (m >> 21)) * 0xC2B2AE35u;
+            m = ((m << tbl_rot) | (m >> (32 - tbl_rot))) * tbl_mul;
             e.iat_rva  ^= m;
             e.fnv_hash ^= m;
             memcpy(buf + iat_tbl_rva + idx * sizeof(HiddenIatEntry), &e, sizeof(e));
@@ -299,7 +303,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         for (uint32_t idx = 0; idx < str_cnt; ++idx) {
             EncStrEntry e = enc_strings[idx];
             uint32_t m = tbl_key ^ (idx * 0x9E3779B1u);
-            m = ((m << 11) | (m >> 21)) * 0xC2B2AE35u;
+            m = ((m << tbl_rot) | (m >> (32 - tbl_rot))) * tbl_mul;
             e.rva ^= m;
             e.len ^= m;
             e.key ^= m;
@@ -328,8 +332,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.bind(sloop);
             a.imul(x86::eax, x86::r10d, 0x9E3779B1u);
             a.xor_(x86::eax, (int32_t)tbl_key);
-            a.rol(x86::eax, 11);
-            a.imul(x86::eax, x86::eax, 0xC2B2AE35u);
+            a.rol(x86::eax, tbl_rot);
+            a.imul(x86::eax, x86::eax, (int32_t)tbl_mul);
             a.mov(x86::edi, x86::dword_ptr(x86::rsi, 0)); // rva
             a.xor_(x86::edi, x86::eax);
             a.add(x86::rdi, x86::r11);
@@ -343,8 +347,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.jae(snext);
             a.imul(x86::eax, x86::r8d, 0x9E3779B1u);
             a.xor_(x86::eax, x86::ebx);
-            a.rol(x86::eax, 7);
-            a.imul(x86::eax, x86::eax, 0x85EBCA6Bu);
+            a.rol(x86::eax, str_rot);
+            a.imul(x86::eax, x86::eax, (int32_t)str_mul);
             a.mov(x86::ecx, x86::eax);
             a.shr(x86::ecx, 16);
             a.xor_(x86::eax, x86::ecx);
@@ -364,8 +368,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.bind(iloop);
             a.imul(x86::eax, x86::ebx, 0x9E3779B1u);
             a.xor_(x86::eax, (int32_t)tbl_key);
-            a.rol(x86::eax, 11);
-            a.imul(x86::eax, x86::eax, 0xC2B2AE35u);
+            a.rol(x86::eax, tbl_rot);
+            a.imul(x86::eax, x86::eax, (int32_t)tbl_mul);
             a.mov(x86::edi, x86::dword_ptr(x86::rsi, 0)); // iat_rva
             a.xor_(x86::edi, x86::eax);
             a.mov(x86::ecx, x86::dword_ptr(x86::rsi, 4)); // fnv_hash

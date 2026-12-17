@@ -84,7 +84,13 @@ struct Ent8FastRng {
 #define PE_HEADER_CAP            0x1000u         // default header size cap
 #define PE_MIN_RAW_SIZE          512u            // minimum raw section size
 #define PE_TEXTX_SIZE            64'000'000u     // .textx section (64 MB)
-#define PE_NDATA_SIZE            32768u          // .ndata key & descriptor store (32 KB)
+#define PE_NDATA_SIZE            65536u          // .ndata key, seal & descriptor store (64 KB)
+#define PE_NDATA_SEAL_OFFSET     256u            // Ent8SealHeader base offset in .ndata
+#define PE_NDATA_INIT_FLAG_OFF   352u            // atomic init state (0=uninit, 2=busy, 1=done)
+#define PE_NDATA_STRIKE_OFF      356u            // tamper strike counter
+#define PE_NDATA_CHK_CTR_OFF     360u            // periodic full-code check counter
+#define PE_NDATA_TABLES_OFFSET   384u            // hidden IAT + encrypted string tables
+#define ENT8_TAMPER_COOKIE_OK    0x45384F4Bu     // clean seal cookie ('E8OK')
 #define PE_RSDATA_INIT           65536u          // .rsdata initial size (64 KB)
 #define PE_RSDATA_ENTRY_SIZE     12u             // bytes per .pdata entry
 #define PE_RSDATA_OVERHEAD       (64u + 8192u)   // entry stub + resolver + UNWIND_INFO margin

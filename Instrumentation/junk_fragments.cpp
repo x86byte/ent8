@@ -1,8 +1,13 @@
 #include "../Core/ent8_engine.hpp"
+#include "../Materialization/semantic_bridge.hpp"
+#include <cstddef>
+using namespace std;
+
 static vector<ZydisRegister> get_function_dead_registers(
     vector<obfuscator::function_t>::iterator& func_iter,
     bool skip_rsp = true)
 {
+    (void)skip_rsp;
     vector<ZydisRegister> result;
     RegSet used_regs;
     for (auto& instr : func_iter->instructions) {
@@ -19,9 +24,8 @@ static vector<ZydisRegister> get_function_dead_registers(
         ZYDIS_REGISTER_R8, ZYDIS_REGISTER_R9, ZYDIS_REGISTER_R10, ZYDIS_REGISTER_R11
     };
     for (auto reg : volatile_regs) {
-        if (!used_regs.contains(reg)) {
+        if (!used_regs.contains(reg))
             result.push_back(reg);
-        }
     }
     static const ZydisRegister callee_saved[] = {
         ZYDIS_REGISTER_RBX, ZYDIS_REGISTER_RDI, ZYDIS_REGISTER_RSI,
@@ -29,69 +33,131 @@ static vector<ZydisRegister> get_function_dead_registers(
         ZYDIS_REGISTER_R14, ZYDIS_REGISTER_R15
     };
     for (auto reg : callee_saved) {
-        if (!used_regs.contains(reg)) {
+        if (!used_regs.contains(reg))
             result.push_back(reg);
-        }
     }
     return result;
 }
-#include "../Materialization/semantic_bridge.hpp"
-using namespace std;
-bool obfuscator::inject_code_integrity_check(
+
+static bool emit_lea_rip_patch(
+    x86::Assembler& a,
+    asmjit::CodeHolder& ch,
+    const x86::Gp& dst,
+    vector<pair<uint32_t, uint64_t>>& rip_patches,
+    uint64_t target_va)
+{
+    if (!ch.textSection())
+        return false;
+    const uint32_t off = (uint32_t)ch.textSection()->buffer().size();
+    a.lea(dst, x86::qword_ptr(x86::rip, 0));
+    rip_patches.emplace_back(off, target_va);
+    return true;
+}
+
+static void emit_mix32_eax(x86::Assembler& a, const x86::Gp& reg32) {
+    a.xor_(x86::eax, reg32);
+    a.imul(x86::eax, x86::eax, (int32_t)0x01000193u);
+    a.rol(x86::eax, 5);
+}
+
+static void emit_tamper_fail(
+    x86::Assembler& a,
+    asmjit::Label fail_lbl,
+    const x86::Gp& r_seal,
+    bool is_kernel)
+{
+    a.bind(fail_lbl);
+    a.mov(x86::dword_ptr(r_seal, (int32_t)offsetof(obfuscator::Ent8SealHeader, tamper_cookie)), 0);
+    a.lock().inc(x86::dword_ptr(r_seal, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+    if (!is_kernel && (ent8_rand32() % 2u) == 0u) {
+        a.mov(x86::ecx, 7);
+        a.int_(0x29);
+    } else if ((ent8_rand32() % 2u) == 0u) {
+        a.ud2();
+    } else {
+        a.xor_(x86::eax, x86::eax);
+        a.mov(x86::rax, x86::qword_ptr(x86::rax));
+    }
+}
+
+static void emit_tamper_prologue(x86::Assembler& a) {
+    a.pushfq();
+    a.push(x86::rax);
+    a.push(x86::rcx);
+    a.push(x86::rdx);
+    a.push(x86::r8);
+    a.push(x86::r9);
+    a.push(x86::r10);
+    a.push(x86::r11);
+}
+
+static void emit_tamper_epilogue(x86::Assembler& a, asmjit::Label ok_lbl) {
+    a.bind(ok_lbl);
+    a.pop(x86::r11);
+    a.pop(x86::r10);
+    a.pop(x86::r9);
+    a.pop(x86::r8);
+    a.pop(x86::rdx);
+    a.pop(x86::rcx);
+    a.pop(x86::rax);
+    a.popfq();
+}
+
+static bool finalize_tamper_jit(
+    obfuscator* self,
+    asmjit::CodeHolder& ch,
     vector<obfuscator::function_t>::iterator& func_iter,
     vector<obfuscator::instruction_t>::iterator& instr_iter,
-    const InstrInfo& info)
+    const vector<pair<uint32_t, uint64_t>>& rip_patches)
 {
-    if ((ent8_rand32() % 20u) != 0u)
+    if (!ch.textSection())
         return false;
-    auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty())
+    const size_t sz = ch.textSection()->buffer().size();
+    if (sz == 0 || sz > 768u)
         return false;
-    ZydisRegister rd = dead_list[0];
-    ZydisRegister rs = info.live_in.first64(true);
-    if (rs == ZYDIS_REGISTER_NONE) rs = dead_list.size()
-        > 1 ? dead_list[1] : dead_list[0];
-    if (rs == ZYDIS_REGISTER_NONE)
-        return false;
-    if (rd == rs) {
-        auto all = info.live_in.all64(true);
-        for (auto r : all) {
-            if (r != rd) { rs = r; break; }
-        }
-        if (rs == rd)
-            return false;
-    }
-    if (rd == rs)
-        return false;
-    auto asmrd = resolve_reg(rd);
-    auto asms = resolve_reg(rs);
-    if (!asmrd.isValid() || !asms.isValid())
-        return false;
-    if (!asmrd.isGpq() || !asms.isGpq())
-        return false;
-    uint32_t magic = ent8_rand32() ^ ((uint32_t)rd * 0x9E3779B9u);
-    auto& ch = acquire_code_holder();
-    x86::Assembler a(&ch);
-    a.pushfq();
-    a.push(asmrd);
-    a.push(asms);
-    a.mov(asmrd, asms);
-    a.xor_(asmrd, (int64_t)magic);
-    a.mov(asms, asmrd);
-    a.xor_(asms, (int64_t)magic ^ 0x12345678);
-    a.pop(asms);
-    a.pop(asmrd);
-    a.popfq();
-    size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0)
-        return false;
-    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
+    auto jit = self->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
         return false;
-    int bid = instr_iter->block_id;
+
+    vector<uint32_t> offs(jit.size(), 0u);
+    uint32_t cur_off = 0u;
+    for (size_t i = 0; i < jit.size(); ++i) {
+        offs[i] = cur_off;
+        cur_off += jit[i].zyinstr.info.length;
+    }
+
+    for (size_t i = 0; i < jit.size(); ++i) {
+        jit[i].runtime_address = 0;
+        for (const auto& rp : rip_patches) {
+            if (offs[i] == rp.first &&
+                jit[i].zyinstr.info.mnemonic == ZYDIS_MNEMONIC_LEA &&
+                jit[i].has_relative)
+            {
+                jit[i].isjmpcall       = false;
+                jit[i].location_of_data = rp.second;
+                jit[i].runtime_address  = rp.second;
+                break;
+            }
+        }
+        if (!jit[i].isjmpcall || !jit[i].has_relative)
+            continue;
+        const int64_t rel = (jit[i].relative.size == 8)
+            ? *(const int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset])
+            : *(const int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+        const int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
+        for (size_t j = 0; j < jit.size(); ++j) {
+            if ((int64_t)offs[j] == target_off) {
+                jit[i].relative.target_func_id = func_iter->func_id;
+                jit[i].relative.target_inst_id = jit[j].inst_id;
+                break;
+            }
+        }
+    }
+
+    const int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    size_t jsz = jit.size();
+    const size_t jsz = jit.size();
     instr_iter = func_iter->instructions.insert(
         instr_iter,
         make_move_iterator(jit.begin()),
@@ -99,6 +165,139 @@ bool obfuscator::inject_code_integrity_check(
     instr_iter += (ptrdiff_t)jsz;
     return true;
 }
+
+bool obfuscator::inject_code_integrity_check(
+    vector<obfuscator::function_t>::iterator& func_iter,
+    vector<obfuscator::instruction_t>::iterator& instr_iter,
+    const InstrInfo& info)
+{
+    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
+        return false;
+    if (pe->entry_rva() == 0)
+        return false;
+
+    const bool is_kernel = (pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
+    const uint64_t fb    = (uint64_t)pe->buffer()->data();
+
+    auto& ch = acquire_code_holder();
+    x86::Assembler a(&ch);
+    vector<pair<uint32_t, uint64_t>> rip_patches;
+
+    asmjit::Label ok_lbl   = a.newLabel();
+    asmjit::Label fail_lbl = a.newLabel();
+
+    emit_tamper_prologue(a);
+    emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
+    emit_lea_rip_patch(a, ch, x86::r8,  rip_patches, fb);
+
+    // Require valid seal stub_len in [1..4096] and valid tamper_cookie
+    a.mov(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_len)));
+    a.test(x86::ecx, x86::ecx);
+    a.jz(fail_lbl);
+    a.cmp(x86::ecx, 4096);
+    a.ja(fail_lbl);
+
+    a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
+    a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+    a.jne(fail_lbl);
+
+    if ((ent8_rand32() % 2u) == 0u) {
+        // Variant A: Full .rsdata entry stub FNV-1a verification + PE MZ check
+        asmjit::Label s_loop = a.newLabel();
+        a.cmp(x86::word_ptr(x86::r8), 0x5A4D);
+        a.jne(fail_lbl);
+        a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
+        a.add(x86::r9, x86::r8);
+        a.mov(x86::eax, (int32_t)0x811C9DC5u);
+        a.xor_(x86::edx, x86::edx);
+        a.bind(s_loop);
+        a.movzx(x86::r11d, x86::byte_ptr(x86::r9, x86::rdx));
+        a.xor_(x86::eax, x86::r11d);
+        a.imul(x86::eax, x86::eax, (int32_t)0x01000193u);
+        a.inc(x86::edx);
+        a.cmp(x86::edx, x86::ecx);
+        a.jb(s_loop);
+        a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.cmp(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, sealed_stub_fnv)));
+        a.jne(fail_lbl);
+    } else {
+        // Variant B: .rsdata 128B prologue hash + multi-window (.text trampolines & periodic .textx) check
+        asmjit::Label h_cap = a.newLabel(), h_loop = a.newLabel();
+        a.cmp(x86::ecx, 128);
+        a.jbe(h_cap);
+        a.mov(x86::ecx, 128);
+        a.bind(h_cap);
+        a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
+        a.add(x86::r9, x86::r8);
+        a.mov(x86::eax, (int32_t)0x811C9DC5u);
+        a.xor_(x86::edx, x86::edx);
+        a.bind(h_loop);
+        a.movzx(x86::r11d, x86::byte_ptr(x86::r9, x86::rdx));
+        a.xor_(x86::eax, x86::r11d);
+        a.imul(x86::eax, x86::eax, (int32_t)0x01000193u);
+        a.inc(x86::edx);
+        a.cmp(x86::edx, x86::ecx);
+        a.jb(h_loop);
+        a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.cmp(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, sealed_head_fnv)));
+        a.jne(fail_lbl);
+
+        // Verify immutable code windows: small windows always, large >16KB .textx on first calls + every 1024th call
+        a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, win_count)));
+        a.cmp(x86::eax, 4);
+        a.ja(fail_lbl);
+        a.test(x86::eax, x86::eax);
+        a.jz(fail_lbl);
+
+        asmjit::Label w_loop = a.newLabel(), w_small = a.newLabel(), w_hash = a.newLabel();
+        asmjit::Label w_byte = a.newLabel(), w_next = a.newLabel();
+        a.xor_(x86::ecx, x86::ecx);
+        a.bind(w_loop);
+        a.mov(x86::r11, x86::rcx);
+        a.shl(x86::r11, 4);
+        a.mov(x86::edx, x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows) + 4));
+        a.cmp(x86::edx, 16);
+        a.jb(fail_lbl);
+        a.cmp(x86::edx, 16384);
+        a.jbe(w_small);
+        a.mov(x86::eax, 1);
+        a.lock().xadd(x86::dword_ptr(x86::r10, (int32_t)(PE_NDATA_CHK_CTR_OFF - PE_NDATA_SEAL_OFFSET)), x86::eax);
+        a.cmp(x86::eax, 8);
+        a.jb(w_small);
+        a.test(x86::eax, 0x3FF);
+        a.jnz(w_next);
+        a.bind(w_small);
+        a.mov(x86::r9d, x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows)));
+        a.add(x86::r9, x86::r8);
+        a.lea(x86::r11, x86::qword_ptr(x86::r9, x86::rdx));
+        a.mov(x86::eax, (int32_t)0x811C9DC5u);
+        a.bind(w_hash);
+        a.movzx(x86::edx, x86::byte_ptr(x86::r9));
+        a.xor_(x86::eax, x86::edx);
+        a.imul(x86::eax, x86::eax, (int32_t)0x01000193u);
+        a.inc(x86::r9);
+        a.cmp(x86::r9, x86::r11);
+        a.jb(w_hash);
+        a.bind(w_byte);
+        a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.mov(x86::r11, x86::rcx);
+        a.shl(x86::r11, 4);
+        a.cmp(x86::eax, x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows) + 8));
+        a.jne(fail_lbl);
+        a.bind(w_next);
+        a.inc(x86::ecx);
+        a.cmp(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, win_count)));
+        a.jb(w_loop);
+    }
+
+    a.jmp(ok_lbl);
+    emit_tamper_fail(a, fail_lbl, x86::r10, is_kernel);
+    emit_tamper_epilogue(a, ok_lbl);
+
+    return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
+}
+
 bool obfuscator::insert_timing_check(
     vector<obfuscator::function_t>::iterator& func_iter,
     vector<obfuscator::instruction_t>::iterator& instr_iter,
@@ -107,8 +306,6 @@ bool obfuscator::insert_timing_check(
     if ((ent8_rand32() % 30u) != 0u)
         return false;
     (void)info;
-    // Real RDTSC timing-delta anti-single-step check (100% flag/reg neutral):
-    // Measures cycle delta across a short window; > 4M cycles triggers ud2.
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
@@ -124,7 +321,7 @@ bool obfuscator::insert_timing_check(
     a.shl(x86::rdx, 32);
     a.or_(x86::rax, x86::rdx);
     a.sub(x86::rax, x86::rcx);
-    a.cmp(x86::rax, 0x10000000);
+    a.cmp(x86::rax, 0x08000000);
     a.jb(ok_lbl);
     a.ud2();
     a.bind(ok_lbl);
@@ -133,259 +330,307 @@ bool obfuscator::insert_timing_check(
     a.pop(x86::rax);
     a.popfq();
 
-    size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0)
-        return false;
-    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty())
-        return false;
-    vector<uint32_t> offs(jit.size(), 0u);
-    uint32_t cur_off = 0u;
-    for (size_t i = 0; i < jit.size(); ++i) {
-        offs[i] = cur_off;
-        cur_off += jit[i].zyinstr.info.length;
-    }
-    for (size_t i = 0; i < jit.size(); ++i) {
-        if (!jit[i].isjmpcall || !jit[i].has_relative)
-            continue;
-        int64_t rel = (jit[i].relative.size == 8)
-            ? *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset])
-            : *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-        int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
-        for (size_t j = 0; j < jit.size(); ++j) {
-            if ((int64_t)offs[j] == target_off) {
-                jit[i].relative.target_func_id = func_iter->func_id;
-                jit[i].relative.target_inst_id = jit[j].inst_id;
-                break;
-            }
-        }
-    }
-    int bid = instr_iter->block_id;
-    for (auto& ji : jit)
-        ji.block_id = bid;
-    size_t jsz = jit.size();
-    instr_iter = func_iter->instructions.insert(
-        instr_iter,
-        make_move_iterator(jit.begin()),
-        make_move_iterator(jit.end()));
-    instr_iter += (ptrdiff_t)jsz;
-    return true;
+    vector<pair<uint32_t, uint64_t>> no_rip;
+    return finalize_tamper_jit(this, ch, func_iter, instr_iter, no_rip);
 }
+
 bool obfuscator::insert_stack_canary(
     vector<obfuscator::function_t>::iterator& func_iter,
     vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
-    if ((ent8_rand32() % 25u) != 0u)
+    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
         return false;
-    auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty())
+    if (pe->entry_rva() == 0)
         return false;
-    ZydisRegister rd = dead_list[0];
-    auto asmrd = resolve_reg(rd);
-    if (!asmrd.isValid())
-        return false;
-    if (!asmrd.isGpq())
-        return false;
-    int32_t canary = (int32_t)(ent8_rand32() ^ 0xDEADBEEFu);
+
+    const bool is_kernel = (pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
+    const uint64_t fb    = (uint64_t)pe->buffer()->data();
+    const uint32_t salt_imm = (ent8_rand32() | 0x01010101u);
+
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    a.pushfq();
-    a.push(asmrd);
-    a.mov(asmrd, (int64_t)canary);
-    a.xor_(asmrd, (int64_t)canary);
-    a.add(asmrd, (int64_t)canary);
-    a.pop(asmrd);
-    a.popfq();
-    size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0)
-        return false;
-    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty())
-        return false;
-    int bid = instr_iter->block_id;
-    for (auto& ji : jit)
-        ji.block_id = bid;
-    size_t jsz = jit.size();
-    instr_iter = func_iter->instructions.insert(
-        instr_iter,
-        make_move_iterator(jit.begin()),
-        make_move_iterator(jit.end()));
-    instr_iter += (ptrdiff_t)jsz;
-    return true;
+    vector<pair<uint32_t, uint64_t>> rip_patches;
+
+    asmjit::Label ok_lbl   = a.newLabel();
+    asmjit::Label fail_lbl = a.newLabel();
+
+    emit_tamper_prologue(a);
+    emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
+    emit_lea_rip_patch(a, ch, x86::r8,  rip_patches, fb);
+
+    a.mov(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_len)));
+    a.test(x86::ecx, x86::ecx);
+    a.jz(fail_lbl);
+
+    // Salted stack canary roundtrip coupled with session_salt & tamper_cookie
+    a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.mov(x86::edx, x86::eax);
+    a.xor_(x86::edx, (int32_t)salt_imm);
+    a.push(x86::rdx);
+
+    a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
+    a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+    a.jne(fail_lbl);
+
+    a.cmp(x86::word_ptr(x86::r8), 0x5A4D);
+    a.jne(fail_lbl);
+    a.mov(x86::eax, x86::dword_ptr(x86::r8, 0x3C));
+    a.cmp(x86::eax, 0x1000);
+    a.jae(fail_lbl);
+    a.cmp(x86::dword_ptr(x86::r8, x86::rax), 0x00004550);
+    a.jne(fail_lbl);
+
+    a.pop(x86::rcx);
+    a.xor_(x86::ecx, (int32_t)salt_imm);
+    a.cmp(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.jne(fail_lbl);
+
+    a.jmp(ok_lbl);
+    emit_tamper_fail(a, fail_lbl, x86::r10, is_kernel);
+    emit_tamper_epilogue(a, ok_lbl);
+
+    return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
+
 bool obfuscator::insert_control_flow_guard(
     vector<obfuscator::function_t>::iterator& func_iter,
     vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
-    if ((ent8_rand32() % 35u) != 0u)
+    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
         return false;
-    auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty())
+    if (pe->entry_rva() == 0)
         return false;
-    if (dead_list.size() < 2)
-        return false;
-    ZydisRegister rd1 = dead_list[0];
-    ZydisRegister rd2 = dead_list[1];
-    ZydisRegister rs = info.live_in.first64(true);
-    if (rs == ZYDIS_REGISTER_NONE) rs = dead_list.size()
-        > 2 ? dead_list[2] : dead_list[0];
-    if (rs == ZYDIS_REGISTER_NONE)
-        return false;
-    auto asmrd1 = resolve_reg(rd1);
-    auto asmrd2 = resolve_reg(rd2);
-    auto asms = resolve_reg(rs);
-    if (!asmrd1.isValid() || !asmrd2.isValid() || !asms.isValid())
-        return false;
-    if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq())
-        return false;
-    int32_t k1 = (int32_t)(ent8_rand32() % 0xFFFFu + 1u);
-    int32_t k2 = (int32_t)(ent8_rand32() % 0xFFFFu + 1u);
+
+    const bool is_kernel = (pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
+    const uint64_t fb    = (uint64_t)pe->buffer()->data();
+
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    a.pushfq();
-    a.push(asmrd1);
-    a.push(asmrd2);
-    a.mov(asmrd1, asms);
-    a.mov(asmrd2, asms);
-    a.add(asmrd1, (int64_t)k1);
-    a.sub(asmrd2, (int64_t)k2);
-    a.xor_(asmrd1, asmrd2);
-    a.pop(asmrd2);
-    a.pop(asmrd1);
-    a.popfq();
-    size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0)
-        return false;
-    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty())
-        return false;
-    int bid = instr_iter->block_id;
-    for (auto& ji : jit)
-        ji.block_id = bid;
-    size_t jsz = jit.size();
-    instr_iter = func_iter->instructions.insert(
-        instr_iter,
-        make_move_iterator(jit.begin()),
-        make_move_iterator(jit.end()));
-    instr_iter += (ptrdiff_t)jsz;
-    return true;
+    vector<pair<uint32_t, uint64_t>> rip_patches;
+
+    asmjit::Label ok_lbl   = a.newLabel();
+    asmjit::Label fail_lbl = a.newLabel();
+
+    emit_tamper_prologue(a);
+    emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
+    emit_lea_rip_patch(a, ch, x86::r8,  rip_patches, fb);
+
+    a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_len)));
+    a.cmp(x86::eax, 64);
+    a.jb(fail_lbl);
+    a.cmp(x86::eax, 4096);
+    a.ja(fail_lbl);
+
+    a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
+    a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+    a.jne(fail_lbl);
+
+    a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, win_count)));
+    a.test(x86::eax, x86::eax);
+    a.jz(fail_lbl);
+    a.cmp(x86::eax, 4);
+    a.ja(fail_lbl);
+
+    // Verify .rsdata EP stub prologue is intact (E8 00 00 00 00 41 5B)
+    a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
+    a.add(x86::r9, x86::r8);
+    a.cmp(x86::byte_ptr(x86::r9, 0), (int8_t)0xE8);
+    a.jne(fail_lbl);
+    a.cmp(x86::dword_ptr(x86::r9, 1), 0);
+    a.jne(fail_lbl);
+    a.cmp(x86::word_ptr(x86::r9, 5), 0x5B41);
+    a.jne(fail_lbl);
+
+    a.jmp(ok_lbl);
+    emit_tamper_fail(a, fail_lbl, x86::r10, is_kernel);
+    emit_tamper_epilogue(a, ok_lbl);
+
+    return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
+
 bool obfuscator::insert_anti_patch_trap(
     vector<obfuscator::function_t>::iterator& func_iter,
     vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
-    if ((ent8_rand32() % 40u) != 0u)
+    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
         return false;
-    auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty())
-        return false;
-    ZydisRegister rd = dead_list[0];
-    auto asmrd = resolve_reg(rd);
-    if (!asmrd.isValid() || !asmrd.isGpq())
+    if (pe->entry_rva() == 0)
         return false;
 
-    // Anti-patching + anti-single-step trap:
-    // Checks RFLAGS.TF (bit 8 = 0x100) and verifies return-address canonicality;
-    // branches over ud2 on clean execution.
+    const bool is_kernel = (pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
+    const uint64_t fb    = (uint64_t)pe->buffer()->data();
+
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    asmjit::Label ok_lbl = a.newLabel();
-    a.pushfq();
-    a.push(asmrd);
-    a.mov(asmrd, x86::qword_ptr(x86::rsp, 8)); // saved RFLAGS
-    a.test(asmrd, 0x100);                      // RFLAGS.TF (single-step)
-    a.jz(ok_lbl);
-    a.ud2();
-    a.bind(ok_lbl);
-    a.pop(asmrd);
-    a.popfq();
+    vector<pair<uint32_t, uint64_t>> rip_patches;
 
-    size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0 || sz > 100)
-        return false;
-    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty())
-        return false;
+    asmjit::Label ok_lbl   = a.newLabel();
+    asmjit::Label fail_lbl = a.newLabel();
 
-    // Resolve internal short branch target by exact byte offset.
-    vector<uint32_t> offs(jit.size(), 0u);
-    uint32_t cur_off = 0u;
-    for (size_t i = 0; i < jit.size(); ++i) {
-        offs[i] = cur_off;
-        cur_off += jit[i].zyinstr.info.length;
-    }
-    for (size_t i = 0; i < jit.size(); ++i) {
-        if (!jit[i].isjmpcall || !jit[i].has_relative)
-            continue;
-        int64_t rel = (jit[i].relative.size == 8)
-            ? *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset])
-            : *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-        int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
-        for (size_t j = 0; j < jit.size(); ++j) {
-            if ((int64_t)offs[j] == target_off) {
-                jit[i].relative.target_func_id = func_iter->func_id;
-                jit[i].relative.target_inst_id = jit[j].inst_id;
-                break;
-            }
-        }
+    emit_tamper_prologue(a);
+    emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
+    emit_lea_rip_patch(a, ch, x86::r8,  rip_patches, fb);
+
+    // 1. Check saved RFLAGS.TF (bit 8 = 0x100) for single-stepping
+    a.mov(x86::rax, x86::qword_ptr(x86::rsp, 56));
+    a.test(x86::eax, 0x100);
+    a.jnz(fail_lbl);
+
+    // 2. Userland PEB BeingDebugged & NtGlobalFlag trap
+    if (!is_kernel) {
+        asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
+        peb_m.setSegment(x86::gs);
+        a.mov(x86::rax, peb_m);
+        a.movzx(x86::ecx, x86::byte_ptr(x86::rax, 2));
+        a.test(x86::ecx, x86::ecx);
+        a.jnz(fail_lbl);
+        a.mov(x86::ecx, x86::dword_ptr(x86::rax, 0xBC));
+        a.and_(x86::ecx, 0x70);
+        a.jnz(fail_lbl);
     }
 
-    int bid = instr_iter->block_id;
-    for (auto& ji : jit)
-        ji.block_id = bid;
-    size_t jsz = jit.size();
-    instr_iter = func_iter->instructions.insert(
-        instr_iter,
-        make_move_iterator(jit.begin()),
-        make_move_iterator(jit.end()));
-    instr_iter += (ptrdiff_t)jsz;
-    return true;
+    // 3. Seal cookie & INT3/hook trap on .rsdata prologue + .text trampolines (flags & 2)
+    a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_len)));
+    a.test(x86::eax, x86::eax);
+    a.jz(fail_lbl);
+
+    a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
+    a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+    a.jne(fail_lbl);
+
+    a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
+    a.add(x86::r9, x86::r8);
+    a.cmp(x86::byte_ptr(x86::r9, 0), (int8_t)0xE8);
+    a.jne(fail_lbl);
+
+    a.mov(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, win_count)));
+    a.cmp(x86::ecx, 4);
+    a.ja(fail_lbl);
+    asmjit::Label t_loop = a.newLabel(), t_next = a.newLabel();
+    a.test(x86::ecx, x86::ecx);
+    a.jz(fail_lbl);
+    a.bind(t_loop);
+    a.dec(x86::ecx);
+    a.mov(x86::r11, x86::rcx);
+    a.shl(x86::r11, 4);
+    a.test(x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows) + 12), 2);
+    a.jz(t_next);
+    a.mov(x86::r9d, x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows)));
+    a.add(x86::r9, x86::r8);
+    a.cmp(x86::byte_ptr(x86::r9), (int8_t)0xE9);
+    a.jne(fail_lbl);
+    a.bind(t_next);
+    a.test(x86::ecx, x86::ecx);
+    a.jnz(t_loop);
+
+    a.jmp(ok_lbl);
+    emit_tamper_fail(a, fail_lbl, x86::r10, is_kernel);
+    emit_tamper_epilogue(a, ok_lbl);
+
+    return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
+
 bool obfuscator::insert_data_corruption_trap(
     vector<obfuscator::function_t>::iterator& func_iter,
     vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
-    if ((ent8_rand32() % 45u) != 0u)
+    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
         return false;
-    auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty())
+    if (pe->entry_rva() == 0)
         return false;
-    ZydisRegister rd = dead_list[0];
-    auto asmrd = resolve_reg(rd);
-    if (!asmrd.isValid())
-        return false;
-    if (!asmrd.isGpq())
-        return false;
-    uint64_t corrupt_val = ent8_rand64();
+
+    const bool is_kernel = (pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
+    const uint64_t fb    = (uint64_t)pe->buffer()->data();
+
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    a.pushfq();
-    a.push(asmrd);
-    a.mov(asmrd, (int64_t)corrupt_val);
-    a.not_(asmrd);
-    a.inc(asmrd);
-    a.pop(asmrd);
-    a.popfq();
-    size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0)
-        return false;
-    auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty())
-        return false;
-    int bid = instr_iter->block_id;
-    for (auto& ji : jit)
-        ji.block_id = bid;
-    size_t jsz = jit.size();
-    instr_iter = func_iter->instructions.insert(
-        instr_iter,
-        make_move_iterator(jit.begin()),
-        make_move_iterator(jit.end()));
-    instr_iter += (ptrdiff_t)jsz;
-    return true;
+    vector<pair<uint32_t, uint64_t>> rip_patches;
+
+    asmjit::Label ok_lbl   = a.newLabel();
+    asmjit::Label fail_lbl = a.newLabel();
+
+    emit_tamper_prologue(a);
+    emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
+    emit_lea_rip_patch(a, ch, x86::r8,  rip_patches, fb);
+
+    a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_len)));
+    a.test(x86::eax, x86::eax);
+    a.jz(fail_lbl);
+
+    a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
+    a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+    a.jne(fail_lbl);
+
+    // Verify PE header & section table structural hash against sealed_hdr_hash
+    a.cmp(x86::word_ptr(x86::r8), 0x5A4D);
+    a.jne(fail_lbl);
+    a.mov(x86::edx, x86::dword_ptr(x86::r8, 0x3C));
+    a.cmp(x86::edx, 0x1000);
+    a.jae(fail_lbl);
+    a.lea(x86::r9, x86::qword_ptr(x86::r8, x86::rdx));
+    a.cmp(x86::dword_ptr(x86::r9), 0x00004550);
+    a.jne(fail_lbl);
+
+    a.mov(x86::eax, (int32_t)0x811C9DC5u);
+    a.movzx(x86::ecx, x86::word_ptr(x86::r9, 0x06)); // NumberOfSections
+    a.test(x86::ecx, x86::ecx);
+    a.jz(fail_lbl);
+    a.cmp(x86::ecx, 96);
+    a.ja(fail_lbl);
+    emit_mix32_eax(a, x86::ecx);
+
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x28)); // AddressOfEntryPoint
+    emit_mix32_eax(a, x86::edx);
+
+    asmjit::Label d1_ok = a.newLabel(), d3_ok = a.newLabel();
+    a.xor_(x86::edx, x86::edx);
+    a.xor_(x86::r11d, x86::r11d);
+    a.cmp(x86::dword_ptr(x86::r9, 0x84), 2);
+    a.jb(d1_ok);
+    a.mov(x86::edx,  x86::dword_ptr(x86::r9, 0x90)); // IMPORT VA
+    a.mov(x86::r11d, x86::dword_ptr(x86::r9, 0x94)); // IMPORT Size
+    a.bind(d1_ok);
+    emit_mix32_eax(a, x86::edx);
+    emit_mix32_eax(a, x86::r11d);
+
+    a.xor_(x86::edx, x86::edx);
+    a.xor_(x86::r11d, x86::r11d);
+    a.cmp(x86::dword_ptr(x86::r9, 0x84), 4);
+    a.jb(d3_ok);
+    a.mov(x86::edx,  x86::dword_ptr(x86::r9, 0xA0)); // EXCEPTION VA
+    a.mov(x86::r11d, x86::dword_ptr(x86::r9, 0xA4)); // EXCEPTION Size
+    a.bind(d3_ok);
+    emit_mix32_eax(a, x86::edx);
+    emit_mix32_eax(a, x86::r11d);
+
+    a.movzx(x86::r11d, x86::word_ptr(x86::r9, 0x14)); // SizeOfOptionalHeader
+    a.lea(x86::r9, x86::qword_ptr(x86::r9, x86::r11, 0, 0x18));
+    asmjit::Label sec_loop = a.newLabel();
+    a.bind(sec_loop);
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0));  emit_mix32_eax(a, x86::edx);
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 4));  emit_mix32_eax(a, x86::edx);
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 12)); emit_mix32_eax(a, x86::edx);
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 36)); emit_mix32_eax(a, x86::edx);
+    a.add(x86::r9, 40);
+    a.dec(x86::ecx);
+    a.jnz(sec_loop);
+
+    a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.cmp(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, sealed_hdr_hash)));
+    a.jne(fail_lbl);
+
+    a.jmp(ok_lbl);
+    emit_tamper_fail(a, fail_lbl, x86::r10, is_kernel);
+    emit_tamper_epilogue(a, ok_lbl);
+
+    return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
 bool obfuscator::insert_dead_code_anti_analysis(
     vector<obfuscator::function_t>::iterator& func_iter,

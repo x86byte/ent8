@@ -270,6 +270,23 @@ public:
         uint32_t blen;
         int      priority;
     };
+    struct Ent8WindowSeal {
+        uint32_t rva;
+        uint32_t len;
+        uint32_t masked_fnv;
+        uint32_t flags;
+    };
+    struct Ent8SealHeader {
+        uint32_t session_salt;
+        uint32_t stub_rva;
+        uint32_t stub_len;
+        uint32_t sealed_stub_fnv;
+        uint32_t tamper_cookie;
+        uint32_t win_count;
+        uint32_t sealed_head_fnv;
+        uint32_t sealed_hdr_hash;
+        Ent8WindowSeal windows[4];
+    };
     explicit obfuscator(PeFile* pe);
     void register_function_table(vector<PdbReader::FuncInfo> syms);
     void run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub, bool patch_ep);
@@ -293,6 +310,7 @@ private:
     uint32_t total_size_used = 0;
     uint32_t last_enc_strings = 0;
     uint32_t last_hidden_imports = 0;
+    uint32_t ndata_seal_rva_ = 0;
     bool is_rust = false;
     size_t find_func_idx(int fid) const;
     static int32_t lookup_fast_slot(const function_t& fn, int iid);

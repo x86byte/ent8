@@ -121,8 +121,14 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
         const char* p = reinterpret_cast<const char*>(buf + rva);
         if (blen >= 7 && (memcmp(p, "/rustc/", 7) == 0 || memcmp(p, "library\\", 8) == 0))
             return 1;
-        for (uint32_t k = 0; k + 6 <= blen; ++k) {
-            if (memcmp(p + k, ".rs", 3) == 0 || memcmp(p + k, "cargo\\", 6) == 0)
+        for (uint32_t k = 0; k + 3 <= blen; ++k) {
+            if (memcmp(p + k, ".rs", 3) == 0)
+                return 1;
+            if (k + 6 <= blen && memcmp(p + k, "cargo\\", 6) == 0)
+                return 1;
+            if (k + 6 <= blen && (memcmp(p + k, "core::", 6) == 0 || memcmp(p + k, "std::", 5) == 0))
+                return 1;
+            if (k + 7 <= blen && memcmp(p + k, "alloc::", 7) == 0)
                 return 1;
         }
         return 0;
@@ -142,8 +148,8 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
             last_m == ZYDIS_MNEMONIC_IRET || last_m == ZYDIS_MNEMONIC_UD2 ||
             last_m == ZYDIS_MNEMONIC_HLT;
 
-        if (sec_rdata && rd_end > rd_start && cached_str_cands.size() < 4096u) {
-            for (size_t ii = 0; ii < tmp.size() && cached_str_cands.size() < 4096u; ++ii) {
+        if (sec_rdata && rd_end > rd_start && cached_str_cands.size() < 12288u) {
+            for (size_t ii = 0; ii < tmp.size() && cached_str_cands.size() < 12288u; ++ii) {
                 const auto& ins = tmp[ii];
                 if (ins.zyinstr.info.mnemonic != ZYDIS_MNEMONIC_LEA) continue;
                 if (ins.zyinstr.operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
@@ -159,17 +165,69 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
 
                 uint32_t slen = 0;
                 bool ascii_ok = true;
+                int alpha_cnt = 0;
                 while (rva + slen < rd_end && slen <= 220) {
                     uint8_t c = buf[rva + slen];
                     if (c == 0) break;
                     if (!is_printable_ascii(c)) { ascii_ok = false; break; }
+                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++alpha_cnt;
                     ++slen;
                 }
-                if (ascii_ok && slen >= 6 && slen <= 220 && rva + slen < rd_end &&
-                    buf[rva + slen] == 0) {
+                if (ascii_ok && slen <= 220 && rva + slen < rd_end && buf[rva + slen] == 0 &&
+                    (slen >= 6 || (slen >= 4 && alpha_cnt >= 2))) {
                     cached_str_cands.push_back({ rva, slen + 1, classify_priority(rva, slen) });
                     continue;
                 }
+
+                // Rust core::fmt::Arguments packed bytecode template: [lenByte][ASCII][0x00|>=0x80]...
+                if (rva + 5 <= rd_end && buf[rva] >= 3u && buf[rva] <= 120u) {
+                    const uint32_t L0 = buf[rva];
+                    if (rva + 1u + L0 < rd_end &&
+                        (buf[rva + 1u + L0] == 0u || (buf[rva + 1u + L0] & 0x80u) != 0u))
+                    {
+                        bool f_ok = true;
+                        int  f_alpha = 0;
+                        for (uint32_t k = 0; k < L0; ++k) {
+                            uint8_t c = buf[rva + 1u + k];
+                            if (!is_printable_ascii(c)) { f_ok = false; break; }
+                            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++f_alpha;
+                        }
+                        if (f_ok && f_alpha >= 2 && !(L0 >= 3 && memcmp(buf + rva + 1u, ".?A", 3) == 0)) {
+                            const int tpl_prio = classify_priority(rva + 1u, L0);
+                            if (seen_str_starts.insert(rva + 1u).second)
+                                cached_str_cands.push_back({ rva + 1u, L0, tpl_prio });
+
+                            const uint32_t tpl_end = min(rd_end, rva + 512u);
+                            uint32_t p = rva + 1u + L0;
+                            while (p + 4u < tpl_end && cached_str_cands.size() < 12288u) {
+                                const uint8_t prev_b = buf[p];
+                                const uint8_t lk     = buf[p + 1u];
+                                if ((prev_b == 0u || prev_b >= 0xC0u) && lk >= 3u && lk <= 120u &&
+                                    p + 2u + lk < tpl_end &&
+                                    (buf[p + 2u + lk] == 0u || buf[p + 2u + lk] >= 0xC0u))
+                                {
+                                    bool seg_ok = true;
+                                    int  seg_alpha = 0;
+                                    for (uint32_t k = 0; k < lk; ++k) {
+                                        uint8_t c = buf[p + 2u + k];
+                                        if (!is_printable_ascii(c)) { seg_ok = false; break; }
+                                        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++seg_alpha;
+                                    }
+                                    if (seg_ok && seg_alpha >= 1 && seen_str_starts.insert(p + 2u).second) {
+                                        cached_str_cands.push_back({ p + 2u, lk, tpl_prio });
+                                        p += 2u + lk;
+                                        continue;
+                                    }
+                                }
+                                if (p + 1u < tpl_end && buf[p] == 0u && buf[p + 1u] == 0u && prev_b == 0u)
+                                    break;
+                                ++p;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
                 if ((rva & 1u) == 0u && rva + 14 <= rd_end) {
                     uint32_t wlen = 0;
                     bool wide_ok = true;
@@ -181,7 +239,7 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                         ++wlen;
                     }
                     uint32_t wbytes = (wlen + 1) * 2;
-                    if (wide_ok && wlen >= 6 && wlen <= 110 && rva + wbytes <= rd_end &&
+                    if (wide_ok && wlen >= 4 && wlen <= 110 && rva + wbytes <= rd_end &&
                         buf[rva + wlen * 2] == 0 && buf[rva + wlen * 2 + 1] == 0) {
                         cached_str_cands.push_back({ rva, wbytes, 0 });
                         continue;
@@ -197,15 +255,15 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                         adj.zyinstr.operands[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
                         continue;
                     uint64_t ilen = adj.zyinstr.operands[1].imm.value.u;
-                    if (ilen < 6 || ilen > 220 || rva + ilen > rd_end) continue;
+                    if (ilen < 4 || ilen > 220 || rva + ilen > rd_end) continue;
                     bool slice_ok = true;
-                    int alpha_cnt = 0;
+                    int s_alpha = 0;
                     for (uint32_t k = 0; k < (uint32_t)ilen; ++k) {
                         uint8_t c = buf[rva + k];
                         if (!is_printable_ascii(c)) { slice_ok = false; break; }
-                        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++alpha_cnt;
+                        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++s_alpha;
                     }
-                    if (slice_ok && alpha_cnt >= 2) {
+                    if (slice_ok && s_alpha >= 2) {
                         cached_str_cands.push_back({ rva, (uint32_t)ilen, classify_priority(rva, (uint32_t)ilen) });
                         break;
                     }
@@ -489,7 +547,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     const uint64_t buf_sz64 = pe->buffer()->size();
     /* ---- Randomized ciphertext slot in [16..224] inside .ndata ---- */
     if (!sec_keys || !sec_stub ||
-        (uint64_t)sec_keys->VirtualAddress + 256u > buf_sz64 || sec_keys->SizeOfRawData < 256u)
+        (uint64_t)sec_keys->VirtualAddress + PE_NDATA_TABLES_OFFSET > buf_sz64 ||
+        sec_keys->SizeOfRawData < PE_NDATA_TABLES_OFFSET)
         throw runtime_error("inject_entry_trampoline: .ndata buffer out of bounds");
     uint32_t hidden_off = 16u + (((uint32_t)rand() % 52u) * 4u);
     const uint32_t ndata_rva      = sec_keys->VirtualAddress;
@@ -744,35 +803,57 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                     candidates.push_back({ sc.rva, sc.blen, sc.priority });
             }
 
-            // Source B: Rust indirect (ptr, len) slice descriptors in .rdata (fmt::Arguments / &[&str])
+            // Source B: Rust indirect (ptr, len) slices & static fmt::Arguments templates in .rdata
             for (uint32_t drva = rd_start; drva + 16u <= rd_end; drva += 8u) {
                 if (!reloc_dir64_rvas.count(drva))
                     continue;
-                if (reloc_dir64_rvas.count(drva + 8u))
-                    continue;
                 uint64_t ptr_va = *reinterpret_cast<const uint64_t*>(buf + drva);
-                uint64_t slen64 = *reinterpret_cast<const uint64_t*>(buf + drva + 8u);
-                if (slen64 < 6 || slen64 > 220)
-                    continue;
                 if (ptr_va < img_base + rd_start || ptr_va >= img_base + rd_end)
                     continue;
                 uint32_t srva = (uint32_t)(ptr_va - img_base);
-                uint32_t slen = (uint32_t)slen64;
-                if (srva + slen > rd_end)
-                    continue;
-                if (!seen_starts.insert(srva).second)
-                    continue;
-                if (srva + 4 < rd_end && memcmp(buf + srva, ".?A", 3) == 0)
-                    continue;
-                bool slice_ok = true;
-                int alpha_cnt = 0;
-                for (uint32_t k = 0; k < slen; ++k) {
-                    uint8_t c = buf[srva + k];
-                    if (!is_printable_ascii(c)) { slice_ok = false; break; }
-                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++alpha_cnt;
+
+                if (!reloc_dir64_rvas.count(drva + 8u)) {
+                    uint64_t slen64 = *reinterpret_cast<const uint64_t*>(buf + drva + 8u);
+                    if (slen64 >= 4 && slen64 <= 220) {
+                        uint32_t slen = (uint32_t)slen64;
+                        if (srva + slen <= rd_end &&
+                            !(srva + 4 < rd_end && memcmp(buf + srva, ".?A", 3) == 0) &&
+                            seen_starts.insert(srva).second)
+                        {
+                            bool slice_ok = true;
+                            int alpha_cnt = 0;
+                            for (uint32_t k = 0; k < slen; ++k) {
+                                uint8_t c = buf[srva + k];
+                                if (!is_printable_ascii(c)) { slice_ok = false; break; }
+                                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++alpha_cnt;
+                            }
+                            if (slice_ok && alpha_cnt >= 2 && !overlaps_excluded(srva, srva + slen))
+                                candidates.push_back({ srva, slen, classify_priority(srva, slen) });
+                        }
+                    }
                 }
-                if (slice_ok && alpha_cnt >= 2 && !overlaps_excluded(srva, srva + slen))
-                    candidates.push_back({ srva, slen, classify_priority(srva, slen) });
+
+                // Indirect static fmt::Arguments packed bytecode template: [L0][ASCII...][0x00 | >=0xC0]
+                if (srva + 7u <= rd_end && buf[srva] >= 5u && buf[srva] <= 120u) {
+                    const uint32_t L0 = buf[srva];
+                    if (srva + 1u + L0 < rd_end &&
+                        (buf[srva + 1u + L0] == 0u || buf[srva + 1u + L0] >= 0xC0u) &&
+                        !(L0 >= 3 && memcmp(buf + srva + 1u, ".?A", 3) == 0))
+                    {
+                        bool f_ok = true;
+                        int f_alpha = 0;
+                        for (uint32_t k = 0; k < L0; ++k) {
+                            uint8_t c = buf[srva + 1u + k];
+                            if (!is_printable_ascii(c)) { f_ok = false; break; }
+                            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++f_alpha;
+                        }
+                        if (f_ok && f_alpha >= 3 && !overlaps_excluded(srva + 1u, srva + 1u + L0) &&
+                            seen_starts.insert(srva + 1u).second)
+                        {
+                            candidates.push_back({ srva + 1u, L0, classify_priority(srva + 1u, L0) });
+                        }
+                    }
+                }
             }
 
             stable_sort(candidates.begin(), candidates.end(),
@@ -780,9 +861,14 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                             return a.priority < b.priority;
                         });
 
+            const uint32_t iat_tbl_bytes = (uint32_t)hidden_iats.size() * (uint32_t)sizeof(HiddenIatEntry);
+            const uint32_t max_str_cap = (sec_keys->SizeOfRawData > PE_NDATA_TABLES_OFFSET + iat_tbl_bytes)
+                ? ((sec_keys->SizeOfRawData - PE_NDATA_TABLES_OFFSET - iat_tbl_bytes) / (uint32_t)sizeof(EncStrEntry))
+                : 0u;
+
             vector<pair<uint32_t, uint32_t>> chosen_spans;
             for (const auto& cand : candidates) {
-                if (enc_strings.size() >= 384)
+                if (enc_strings.size() >= max_str_cap)
                     break;
                 bool clash = false;
                 for (const auto& sp : chosen_spans) {
@@ -858,9 +944,168 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     }
     last_enc_strings = (uint32_t)enc_strings.size();
 
+    // ---- 2b. Compute PE Structural Hash & Immutable Sealed Code Windows ----
+    const uint32_t stub_rva       = sec_stub->VirtualAddress;
+    const uint32_t stub_base      = stub_rva + 5u;
+    const uint32_t ndata_seal_rva = ndata_rva + PE_NDATA_SEAL_OFFSET;
+    opt->AddressOfEntryPoint      = stub_rva;
+
+    auto fnv1a_span = [](const uint8_t* p, size_t n) -> uint32_t {
+        uint32_t h = 0x811C9DC5u;
+        for (size_t i = 0; i < n; ++i) {
+            h ^= p[i];
+            h *= 0x01000193u;
+        }
+        return h;
+    };
+    auto mix32_hdr = [](uint32_t& h, uint32_t v) {
+        h ^= v;
+        h *= 0x01000193u;
+        h = _rotl(h, 5);
+    };
+
+    uint32_t real_hdr_hash = 0x811C9DC5u;
+    mix32_hdr(real_hdr_hash, (uint32_t)fh->NumberOfSections);
+    mix32_hdr(real_hdr_hash, opt->AddressOfEntryPoint);
+    if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT) {
+        mix32_hdr(real_hdr_hash, opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
+        mix32_hdr(real_hdr_hash, opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size);
+    } else {
+        mix32_hdr(real_hdr_hash, 0u);
+        mix32_hdr(real_hdr_hash, 0u);
+    }
+    if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+        mix32_hdr(real_hdr_hash, opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress);
+        mix32_hdr(real_hdr_hash, opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size);
+    } else {
+        mix32_hdr(real_hdr_hash, 0u);
+        mix32_hdr(real_hdr_hash, 0u);
+    }
+    {
+        auto* sh0 = IMAGE_FIRST_SECTION(nt);
+        const WORD nsec0 = min<WORD>(fh->NumberOfSections, 96);
+        for (WORD si = 0; si < nsec0; ++si) {
+            uint32_t n0 = 0, n1 = 0;
+            memcpy(&n0, sh0[si].Name, 4);
+            memcpy(&n1, sh0[si].Name + 4, 4);
+            mix32_hdr(real_hdr_hash, n0);
+            mix32_hdr(real_hdr_hash, n1);
+            mix32_hdr(real_hdr_hash, sh0[si].VirtualAddress);
+            mix32_hdr(real_hdr_hash, sh0[si].Characteristics);
+        }
+    }
+
+    vector<pair<uint32_t, uint32_t>> active_relocs;
+    if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
+        const uint32_t rel_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
+        const uint32_t rel_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+        if (rel_rva && rel_sz && (uint64_t)rel_rva + rel_sz <= buf_sz64) {
+            uint32_t pos = 0;
+            while ((uint64_t)pos + sizeof(IMAGE_BASE_RELOCATION) <= rel_sz) {
+                const auto* blk = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(buf + rel_rva + pos);
+                if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
+                    (uint64_t)pos + blk->SizeOfBlock > rel_sz)
+                    break;
+                const uint32_t cnt  = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
+                const auto*    ents = reinterpret_cast<const uint16_t*>(blk + 1);
+                for (uint32_t ei = 0; ei < cnt; ++ei) {
+                    const uint16_t typ = ents[ei] >> 12;
+                    if (typ == IMAGE_REL_BASED_ABSOLUTE)
+                        continue;
+                    const uint32_t tr = blk->VirtualAddress + (ents[ei] & 0x0FFFu);
+                    active_relocs.emplace_back(tr, tr + (typ == IMAGE_REL_BASED_DIR64 ? 8u : 4u));
+                }
+                pos += blk->SizeOfBlock;
+            }
+            sort(active_relocs.begin(), active_relocs.end());
+        }
+    }
+    auto clip_reloc_end = [&](uint32_t start, uint32_t cand_end) -> uint32_t {
+        if (cand_end <= start)
+            return start;
+        auto it = upper_bound(active_relocs.begin(), active_relocs.end(), start,
+                              [](uint32_t v, const pair<uint32_t, uint32_t>& iv) {
+                                  return v < iv.first;
+                              });
+        if (it != active_relocs.begin() && (it - 1)->second > start)
+            return start;
+        if (it != active_relocs.end() && it->first < cand_end)
+            cand_end = it->first;
+        return (cand_end > start) ? cand_end : start;
+    };
+
+    Ent8SealHeader seal_hdr{};
+    seal_hdr.session_salt = ((((uint32_t)rand() << 16) ^ (uint32_t)rand()) | 0x01010101u);
+
+    auto add_seal_window = [&](uint32_t rva, uint32_t len, uint32_t flags) {
+        if (seal_hdr.win_count >= 4u || rva == 0u || len < 16u || (uint64_t)rva + len > buf_sz64)
+            return;
+        for (uint32_t w = 0; w < seal_hdr.win_count; ++w) {
+            if (rva < seal_hdr.windows[w].rva + seal_hdr.windows[w].len &&
+                (rva + len) > seal_hdr.windows[w].rva)
+                return;
+        }
+        auto& dst = seal_hdr.windows[seal_hdr.win_count++];
+        dst.rva        = rva;
+        dst.len        = len;
+        dst.masked_fnv = 0u;
+        dst.flags      = flags;
+    };
+
+    auto* sec_textx = pe->section(".textx");
+    if (sec_textx && total_size_used >= 64u) {
+        const uint32_t max_w0 = (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE)
+            ? (256u * 1024u)
+            : (4u * 1024u * 1024u);
+        const uint32_t raw_end = (uint32_t)min<uint64_t>(
+            buf_sz64,
+            (uint64_t)sec_textx->VirtualAddress + min<uint32_t>(total_size_used, max_w0));
+        const uint32_t safe_end = clip_reloc_end(sec_textx->VirtualAddress, raw_end);
+        if (safe_end > sec_textx->VirtualAddress + 32u)
+            add_seal_window(sec_textx->VirtualAddress, safe_end - sec_textx->VirtualAddress, 1u);
+    }
+    if (auto* txt_s = pe->section(".text")) {
+        if ((txt_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u && txt_s->VirtualAddress < buf_sz64) {
+            vector<size_t> w_cands;
+            w_cands.reserve(min<size_t>(functions.size(), 512u));
+            for (size_t fi = 0; fi < functions.size(); ++fi) {
+                const auto& fn = functions[fi];
+                if (fn.has_jumptables || fn.reloc_base_va == 0 || fn.size < 24u)
+                    continue;
+                const uint32_t wrva = txt_s->VirtualAddress + fn.offset;
+                if (wrva < buf_sz64 && buf[wrva] == 0xE9)
+                    w_cands.push_back(fi);
+            }
+            sort(w_cands.begin(), w_cands.end(), [&](size_t a, size_t b) {
+                return functions[a].size > functions[b].size;
+            });
+            for (size_t fi : w_cands) {
+                if (seal_hdr.win_count >= 4u)
+                    break;
+                const auto& fn = functions[fi];
+                const uint32_t w_rva = txt_s->VirtualAddress + fn.offset;
+                const uint32_t w_lim = (uint32_t)min<uint64_t>(
+                    buf_sz64, (uint64_t)w_rva + min<uint32_t>(fn.size, 4096u));
+                const uint32_t w_end = clip_reloc_end(w_rva, w_lim);
+                if (w_end > w_rva + 16u)
+                    add_seal_window(w_rva, w_end - w_rva, 2u);
+            }
+        }
+    }
+
+    uint32_t real_win_mix = 0x811C9DC5u ^ real_hdr_hash;
+    for (uint32_t w = 0; w < seal_hdr.win_count; ++w) {
+        const uint32_t w_fnv = fnv1a_span(buf + seal_hdr.windows[w].rva, seal_hdr.windows[w].len);
+        seal_hdr.windows[w].masked_fnv = w_fnv ^ seal_hdr.session_salt;
+        real_win_mix ^= w_fnv;
+        real_win_mix *= 0x01000193u;
+        real_win_mix = _rotl(real_win_mix, 7);
+    }
+
     // ---- 3. Polymorphic .ndata descriptor table encryption (3 selectable modes) ----
     uint8_t  tbl_mode = (uint8_t)(rand() % 3u);
     uint32_t tbl_key  = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u);
+    const uint32_t tbl_key_obf = tbl_key ^ real_win_mix;
     uint8_t  tbl_rot  = (uint8_t)(7 + (rand() % 11));
     uint32_t tbl_mul  = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 1u) | 0x01000001u;
     uint32_t tbl_inv  = 1u;
@@ -889,7 +1134,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
 
     uint32_t iat_tbl_rva = 0, iat_cnt = (uint32_t)hidden_iats.size();
     uint32_t str_tbl_rva = 0, str_cnt = (uint32_t)enc_strings.size();
-    uint32_t nd_off = 256;
+    memset(buf + ndata_seal_rva, 0, PE_NDATA_TABLES_OFFSET - PE_NDATA_SEAL_OFFSET);
+    uint32_t nd_off = PE_NDATA_TABLES_OFFSET;
     if (iat_cnt > 0 && nd_off + iat_cnt * sizeof(HiddenIatEntry) <= sec_keys->SizeOfRawData) {
         iat_tbl_rva = ndata_rva + nd_off;
         for (uint32_t idx = 0; idx < iat_cnt; ++idx) {
@@ -919,20 +1165,313 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         str_cnt = 0;
     }
 
-    /* ---- Polymorphic multi-cipher decryptor stub (asmjit -> .rsdata) ---- */
-    const uint32_t stub_rva  = sec_stub->VirtualAddress;
-    const uint32_t stub_base = stub_rva + 5;
-
+    /* ---- Polymorphic key-chained decryptor & integrity verifier (.rsdata) ---- */
     asmjit::CodeHolder   ch; ch.init(rt.environment());
     asmjit::x86::Assembler a(&ch);
     a.embed("\xE8\x00\x00\x00\x00", 5);   // call $+5
     a.pop(x86::r11);                      // r11 = image_base + stub_base
     a.sub(x86::r11, (int32_t)stub_base);  // r11 = image_base
 
+    // Save all entry caller registers (DLL hinstDLL/fdwReason/lpvReserved, SYS DriverObject/RegistryPath)
+    a.push(x86::rcx); a.push(x86::rdx); a.push(x86::r8);  a.push(x86::r9);
+    a.push(x86::rbx); a.push(x86::rbp); a.push(x86::rsi); a.push(x86::rdi);
+    a.push(x86::r12); a.push(x86::r13); a.push(x86::r14); a.push(x86::r15);
+
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+        asmjit::Label dbg_ok = a.newLabel();
+        asmjit::x86::Mem peb_mem = x86::qword_ptr(0x60);
+        peb_mem.setSegment(x86::gs);
+        a.mov(x86::r10, peb_mem);
+        a.movzx(x86::r10d, x86::byte_ptr(x86::r10, 2));
+        a.test(x86::r10d, x86::r10d);
+        a.jz(dbg_ok);
+        a.ud2();
+        a.bind(dbg_ok);
+
+        asmjit::Label ngf_ok = a.newLabel();
+        a.mov(x86::r10, peb_mem);
+        a.mov(x86::r10d, x86::dword_ptr(x86::r10, 0xBC));
+        a.and_(x86::r10d, 0x70);
+        a.jz(ngf_ok);
+        a.ud2();
+        a.bind(ngf_ok);
+
+        asmjit::Label bp_ok = a.newLabel();
+        a.cmp(x86::byte_ptr(x86::r11, (int32_t)orig_ep), (int8_t)0xCC);
+        a.jne(bp_ok);
+        a.ud2();
+        a.bind(bp_ok);
+
+        // Runtime ntdll ProcessDebugPort (class 7) & Hardware Breakpoint (Dr0..Dr3) check
+        auto fnv_cstr = [](const char* s) -> uint32_t {
+            uint32_t h = 0x811C9DC5u;
+            for (; *s; ++s) { h ^= (uint8_t)*s; h *= 0x01000193u; }
+            return h;
+        };
+        const uint32_t h_nt_qip = fnv_cstr("NtQueryInformationProcess");
+        const uint32_t h_nt_gct = fnv_cstr("NtGetContextThread");
+        const int32_t  off_cflags = (int32_t)offsetof(CONTEXT, ContextFlags);
+        const int32_t  off_dr0    = (int32_t)offsetof(CONTEXT, Dr0);
+        const int32_t  off_dr1    = (int32_t)offsetof(CONTEXT, Dr1);
+        const int32_t  off_dr2    = (int32_t)offsetof(CONTEXT, Dr2);
+        const int32_t  off_dr3    = (int32_t)offsetof(CONTEXT, Dr3);
+
+        // Helper inline walker over PEB -> Ldr -> InMemoryOrderModuleList -> ntdll.dll (2nd entry)
+        asmjit::Label nt_find = a.newLabel(), nt_after = a.newLabel();
+        a.jmp(nt_after);
+        a.bind(nt_find);
+        {
+            asmjit::x86::Mem peb_nt = x86::qword_ptr(0x60);
+            peb_nt.setSegment(x86::gs);
+            a.mov(x86::rax, peb_nt);
+            a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18)); // Ldr
+            a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x20)); // InMemoryOrder.Flink (exe)
+            a.mov(x86::rax, x86::qword_ptr(x86::rax));       // ntdll.dll
+            a.mov(x86::r8,  x86::qword_ptr(x86::rax, 0x20)); // DllBase
+            a.mov(x86::edx, x86::dword_ptr(x86::r8,  0x3C));
+            a.add(x86::rdx, x86::r8);
+            a.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88));
+            a.add(x86::rdx, x86::r8);
+            a.mov(x86::r9d, x86::dword_ptr(x86::rdx, 0x18));
+            a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20));
+            a.add(x86::r10, x86::r8);
+            asmjit::Label nl = a.newLabel(), nf = a.newLabel(), hl = a.newLabel(), hd = a.newLabel();
+            a.bind(nl);
+            a.test(x86::r9d, x86::r9d);
+            a.jz(nf);
+            a.dec(x86::r9d);
+            a.mov(x86::r11d, x86::dword_ptr(x86::r10, x86::r9, 2));
+            a.add(x86::r11, x86::r8);
+            a.mov(x86::eax, 0x811C9DC5u);
+            a.bind(hl);
+            a.movzx(x86::esi, x86::byte_ptr(x86::r11));
+            a.test(x86::esi, x86::esi);
+            a.jz(hd);
+            a.xor_(x86::eax, x86::esi);
+            a.imul(x86::eax, x86::eax, 0x01000193u);
+            a.inc(x86::r11);
+            a.jmp(hl);
+            a.bind(hd);
+            a.cmp(x86::eax, x86::ecx);
+            a.jne(nl);
+            a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x24));
+            a.add(x86::r10, x86::r8);
+            a.movzx(x86::r9d, x86::word_ptr(x86::r10, x86::r9, 1));
+            a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C));
+            a.add(x86::r10, x86::r8);
+            a.mov(x86::eax, x86::dword_ptr(x86::r10, x86::r9, 2));
+            a.add(x86::rax, x86::r8);
+            a.ret();
+            a.bind(nf);
+            a.xor_(x86::eax, x86::eax);
+            a.ret();
+        }
+        a.bind(nt_after);
+
+        // Save r11 (image_base) & rsp in rbx (callee-saved across syscall)
+        a.push(x86::r11);
+        a.mov(x86::rbx, x86::rsp);
+        a.and_(x86::rsp, -16);
+        a.sub(x86::rsp, 0x540);
+
+        // 1) ProcessDebugPort check via NtQueryInformationProcess(-1, 7, &port, 8, 0)
+        {
+            asmjit::Label skip_qip = a.newLabel(), bp_qip_ok = a.newLabel();
+            a.mov(x86::ecx, (int32_t)h_nt_qip);
+            a.call(nt_find);
+            a.test(x86::rax, x86::rax);
+            a.jz(skip_qip);
+            a.cmp(x86::byte_ptr(x86::rax), (int8_t)0xCC);
+            a.jne(bp_qip_ok);
+            a.ud2();
+            a.bind(bp_qip_ok);
+            a.mov(x86::qword_ptr(x86::rsp, 0x30), 0); // dbg_port = 0
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), 0); // arg5: ReturnLength = NULL
+            a.mov(x86::r9d, 8);                       // arg4: len = 8
+            a.lea(x86::r8,  x86::qword_ptr(x86::rsp, 0x30)); // arg3: &dbg_port
+            a.mov(x86::edx, 7);                       // arg2: ProcessDebugPort
+            a.mov(x86::rcx, -1);                      // arg1: NtCurrentProcess()
+            a.call(x86::rax);
+            a.test(x86::eax, x86::eax);
+            a.jnz(skip_qip);
+            a.cmp(x86::qword_ptr(x86::rsp, 0x30), 0);
+            a.jz(skip_qip);
+            a.ud2();
+            a.bind(skip_qip);
+        }
+
+        // 2) Hardware Debug Registers (Dr0..Dr3) check via NtGetContextThread(-2, &ctx)
+        {
+            asmjit::Label skip_ctx = a.newLabel(), bp_ctx_ok = a.newLabel();
+            a.mov(x86::ecx, (int32_t)h_nt_gct);
+            a.call(nt_find);
+            a.test(x86::rax, x86::rax);
+            a.jz(skip_ctx);
+            a.cmp(x86::byte_ptr(x86::rax), (int8_t)0xCC);
+            a.jne(bp_ctx_ok);
+            a.ud2();
+            a.bind(bp_ctx_ok);
+            a.lea(x86::rdi, x86::qword_ptr(x86::rsp, 0x40)); // 16-aligned CONTEXT buffer
+            a.mov(x86::dword_ptr(x86::rdi, off_cflags), (int32_t)CONTEXT_DEBUG_REGISTERS);
+            a.xor_(x86::edx, x86::edx);
+            a.mov(x86::qword_ptr(x86::rdi, off_dr0), x86::rdx);
+            a.mov(x86::qword_ptr(x86::rdi, off_dr1), x86::rdx);
+            a.mov(x86::qword_ptr(x86::rdi, off_dr2), x86::rdx);
+            a.mov(x86::qword_ptr(x86::rdi, off_dr3), x86::rdx);
+            a.mov(x86::rdx, x86::rdi);                // arg2: &ctx
+            a.mov(x86::rcx, -2);                      // arg1: NtCurrentThread()
+            a.call(x86::rax);
+            a.test(x86::eax, x86::eax);
+            a.jnz(skip_ctx);
+            a.lea(x86::rdi, x86::qword_ptr(x86::rsp, 0x40));
+            a.mov(x86::rax, x86::qword_ptr(x86::rdi, off_dr0));
+            a.or_(x86::rax, x86::qword_ptr(x86::rdi, off_dr1));
+            a.or_(x86::rax, x86::qword_ptr(x86::rdi, off_dr2));
+            a.or_(x86::rax, x86::qword_ptr(x86::rdi, off_dr3));
+            a.test(x86::rax, x86::rax);
+            a.jz(skip_ctx);
+            a.ud2();
+            a.bind(skip_ctx);
+        }
+
+        a.mov(x86::rsp, x86::rbx);
+        a.pop(x86::r11);
+    }
+
+    // Compute live PE structural digest (hdr_hash -> r12d) matching compile-time real_hdr_hash
+    a.lea(x86::r15, x86::qword_ptr(x86::r11, (int32_t)ndata_seal_rva));
+    {
+        asmjit::Label d1_done = a.newLabel(), d3_done = a.newLabel(), sec_lp = a.newLabel();
+        auto mix_r32 = [&](const x86::Gp& r32) {
+            a.xor_(x86::eax, r32);
+            a.imul(x86::eax, x86::eax, (int32_t)0x01000193u);
+            a.rol(x86::eax, 5);
+        };
+        a.mov(x86::edx, x86::dword_ptr(x86::r11, 0x3C));
+        a.lea(x86::rsi, x86::qword_ptr(x86::r11, x86::rdx));
+        a.mov(x86::eax, (int32_t)0x811C9DC5u);
+        a.movzx(x86::edx, x86::word_ptr(x86::rsi, 0x06));
+        a.mov(x86::r14d, x86::edx);
+        mix_r32(x86::edx);
+
+        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x28));
+        mix_r32(x86::edx);
+
+        a.xor_(x86::edx, x86::edx);
+        a.xor_(x86::ecx, x86::ecx);
+        a.cmp(x86::dword_ptr(x86::rsi, 0x84), 2);
+        a.jb(d1_done);
+        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x90));
+        a.mov(x86::ecx, x86::dword_ptr(x86::rsi, 0x94));
+        a.bind(d1_done);
+        mix_r32(x86::edx);
+        mix_r32(x86::ecx);
+
+        a.xor_(x86::edx, x86::edx);
+        a.xor_(x86::ecx, x86::ecx);
+        a.cmp(x86::dword_ptr(x86::rsi, 0x84), 4);
+        a.jb(d3_done);
+        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0xA0));
+        a.mov(x86::ecx, x86::dword_ptr(x86::rsi, 0xA4));
+        a.bind(d3_done);
+        mix_r32(x86::edx);
+        mix_r32(x86::ecx);
+
+        a.movzx(x86::ecx, x86::word_ptr(x86::rsi, 0x14));
+        a.lea(x86::rcx, x86::qword_ptr(x86::rsi, x86::rcx, 0, 0x18));
+        a.bind(sec_lp);
+        a.test(x86::r14d, x86::r14d);
+        asmjit::Label sec_done = a.newLabel();
+        a.jz(sec_done);
+        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 0));  mix_r32(x86::edx);
+        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 4));  mix_r32(x86::edx);
+        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 12)); mix_r32(x86::edx);
+        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 36)); mix_r32(x86::edx);
+        a.add(x86::rcx, 40);
+        a.dec(x86::r14d);
+        a.jmp(sec_lp);
+        a.bind(sec_done);
+
+        a.mov(x86::r12d, x86::eax);
+        a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        asmjit::Label hdr_match = a.newLabel();
+        a.cmp(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, sealed_hdr_hash)));
+        a.je(hdr_match);
+        a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+        a.bind(hdr_match);
+        a.xor_(x86::r12d, (int32_t)0x811C9DC5u);
+    }
+
+    // Fold sealed code windows into runtime win_mix (r12d)
+    {
+        asmjit::Label wc_ok = a.newLabel(), w_lp = a.newLabel(), b_lp = a.newLabel();
+        asmjit::Label w_len_ok = a.newLabel(), w_match = a.newLabel(), w_done = a.newLabel();
+        asmjit::Label ck_ok = a.newLabel();
+
+        a.mov(x86::r13d, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, win_count)));
+        a.cmp(x86::r13d, (int32_t)seal_hdr.win_count);
+        a.je(wc_ok);
+        a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+        a.ud2();
+        a.bind(wc_ok);
+
+        a.xor_(x86::ebx, x86::ebx);
+        a.bind(w_lp);
+        a.cmp(x86::ebx, x86::r13d);
+        a.jae(w_done);
+        a.mov(x86::r14, x86::rbx);
+        a.shl(x86::r14, 4);
+        a.mov(x86::esi, x86::dword_ptr(x86::r15, x86::r14, 0, (int32_t)offsetof(Ent8SealHeader, windows)));
+        a.lea(x86::rdi, x86::qword_ptr(x86::r11, x86::rsi));
+        a.mov(x86::ecx, x86::dword_ptr(x86::r15, x86::r14, 0, (int32_t)offsetof(Ent8SealHeader, windows) + 4));
+        a.cmp(x86::ecx, 16);
+        a.jae(w_len_ok);
+        a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+        a.ud2();
+        a.bind(w_len_ok);
+
+        a.lea(x86::r14, x86::qword_ptr(x86::rdi, x86::rcx));
+        a.mov(x86::eax, (int32_t)0x811C9DC5u);
+        a.bind(b_lp);
+        a.movzx(x86::edx, x86::byte_ptr(x86::rdi));
+        a.xor_(x86::eax, x86::edx);
+        a.imul(x86::eax, x86::eax, (int32_t)0x01000193u);
+        a.inc(x86::rdi);
+        a.cmp(x86::rdi, x86::r14);
+        a.jb(b_lp);
+
+        a.mov(x86::r14, x86::rbx);
+        a.shl(x86::r14, 4);
+        a.mov(x86::edx, x86::dword_ptr(x86::r15, x86::r14, 0, (int32_t)offsetof(Ent8SealHeader, windows) + 8));
+        a.xor_(x86::edx, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.cmp(x86::eax, x86::edx);
+        a.je(w_match);
+        a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+        a.bind(w_match);
+
+        a.xor_(x86::r12d, x86::eax);
+        a.imul(x86::r12d, x86::r12d, (int32_t)0x01000193u);
+        a.rol(x86::r12d, 7);
+        a.inc(x86::ebx);
+        a.jmp(w_lp);
+        a.bind(w_done);
+
+        a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
+        a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+        a.je(ck_ok);
+        a.xor_(x86::r12d, (int32_t)0xBAD5EC01u);
+        a.bind(ck_ok);
+    }
+
+    // Derive runtime descriptor table key ebp = tbl_key_obf ^ win_mix
+    a.mov(x86::ebp, (int32_t)tbl_key_obf);
+    a.xor_(x86::ebp, x86::r12d);
+
     auto emit_tbl_mask = [&](const x86::Gp& idx_reg32) {
         if (tbl_mode == 1u) {
             a.imul(x86::eax, idx_reg32, (int32_t)0x85EBCA6Bu);
-            a.add(x86::eax, (int32_t)tbl_key);
+            a.add(x86::eax, x86::ebp);
             a.mov(x86::ecx, x86::eax);
             a.shr(x86::ecx, 16);
             a.xor_(x86::eax, x86::ecx);
@@ -946,7 +1485,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.xor_(x86::eax, x86::ecx);
         } else {
             a.imul(x86::eax, idx_reg32, (int32_t)0x9E3779B1u);
-            a.xor_(x86::eax, (int32_t)tbl_key);
+            a.xor_(x86::eax, x86::ebp);
             a.rol(x86::eax, tbl_rot);
             a.imul(x86::eax, x86::eax, (int32_t)tbl_mul);
         }
@@ -961,9 +1500,21 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
 
     asmjit::Label resolver_lbl = a.newLabel();
     if (str_cnt > 0 || iat_cnt > 0) {
-        a.push(x86::rcx); a.push(x86::rdx); a.push(x86::r8);  a.push(x86::r9);
-        a.push(x86::rbx); a.push(x86::rsi); a.push(x86::rdi); a.push(x86::r11);
-        a.push(x86::r12); a.push(x86::r13); a.push(x86::r14); a.push(x86::r15);
+        a.push(x86::r12);
+
+        // Atomic 0 -> 2 -> 1 init guard prevents repeat-attach double decryption on DLLs
+        asmjit::Label init_wait = a.newLabel(), init_skip = a.newLabel(), init_go = a.newLabel();
+        a.lea(x86::r14, x86::qword_ptr(x86::r11, (int32_t)(ndata_rva + PE_NDATA_INIT_FLAG_OFF)));
+        a.bind(init_wait);
+        a.xor_(x86::eax, x86::eax);
+        a.mov(x86::ecx, 2);
+        a.lock().cmpxchg(x86::dword_ptr(x86::r14), x86::ecx);
+        a.jz(init_go);
+        a.cmp(x86::eax, 1);
+        a.je(init_skip);
+        a.pause();
+        a.jmp(init_wait);
+        a.bind(init_go);
 
         if (str_cnt > 0) {
             a.lea(x86::rsi, x86::qword_ptr(x86::r11, (int32_t)str_tbl_rva));
@@ -1142,11 +1693,31 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.jb(iloop);
         }
 
-        a.pop(x86::r15); a.pop(x86::r14); a.pop(x86::r13); a.pop(x86::r12);
-        a.pop(x86::r11); a.pop(x86::rdi); a.pop(x86::rsi); a.pop(x86::rbx);
-        a.pop(x86::r9);  a.pop(x86::r8);  a.pop(x86::rdx); a.pop(x86::rcx);
+        a.lea(x86::r14, x86::qword_ptr(x86::r11, (int32_t)(ndata_rva + PE_NDATA_INIT_FLAG_OFF)));
+        a.mov(x86::dword_ptr(x86::r14), 1);
+        a.bind(init_skip);
+        a.pop(x86::r12);
     }
+
+    // Key-chained self-verification over all stub code emitted before this point
+    const uint32_t tail_hash_off = ch.textSection() ? (uint32_t)ch.textSection()->buffer().size() : 0u;
+    {
+        asmjit::Label th_loop = a.newLabel();
+        a.mov(x86::ebx, (int32_t)0x811C9DC5u);
+        a.lea(x86::rsi, x86::qword_ptr(x86::r11, (int32_t)stub_rva));
+        a.xor_(x86::edx, x86::edx);
+        a.bind(th_loop);
+        a.movzx(x86::eax, x86::byte_ptr(x86::rsi, x86::rdx));
+        a.xor_(x86::ebx, x86::eax);
+        a.imul(x86::ebx, x86::ebx, (int32_t)0x01000193u);
+        a.inc(x86::edx);
+        a.cmp(x86::edx, (int32_t)tail_hash_off);
+        a.jb(th_loop);
+    }
+
     a.mov(x86::eax, x86::dword_ptr(x86::r11, (int32_t)hidden_off_rva));
+    a.xor_(x86::eax, x86::r12d);
+    a.xor_(x86::eax, x86::ebx);
     if (ep_mode == 0u) {
         a.xor_(x86::eax, (int32_t)k2);
         a.sub(x86::eax, (int32_t)k1);
@@ -1169,29 +1740,16 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     {
         asmjit::Label ok_ = a.newLabel();
         a.test(x86::eax, x86::eax);
-        a.jnz(ok_);                       // self-check: entry RVA is never zero
-        a.ud2();                          // decoy trap for wrong-guess tools
+        a.jnz(ok_);
+        a.ud2();
         a.bind(ok_);
     }
-    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
-        asmjit::Label dbg_ok = a.newLabel();
-        asmjit::x86::Mem peb_mem = x86::qword_ptr(0x60);
-        peb_mem.setSegment(x86::gs);
-        a.mov(x86::r10, peb_mem);                                    // PEB
-        a.movzx(x86::r10d, x86::byte_ptr(x86::r10, 2));            // BeingDebugged
-        a.test(x86::r10d, x86::r10d);
-        a.jz(dbg_ok);
-        a.ud2();
-        a.bind(dbg_ok);
 
-        asmjit::Label ngf_ok = a.newLabel();
-        a.mov(x86::r10, peb_mem);                                    // PEB
-        a.mov(x86::r10d, x86::dword_ptr(x86::r10, 0xBC));            // NtGlobalFlag
-        a.and_(x86::r10d, 0x70);
-        a.jz(ngf_ok);
-        a.ud2();
-        a.bind(ngf_ok);
-    }
+    // Restore caller entry registers and transfer to recovered OEP
+    a.pop(x86::r15); a.pop(x86::r14); a.pop(x86::r13); a.pop(x86::r12);
+    a.pop(x86::rdi); a.pop(x86::rsi); a.pop(x86::rbp); a.pop(x86::rbx);
+    a.pop(x86::r9);  a.pop(x86::r8);  a.pop(x86::rdx); a.pop(x86::rcx);
+
     a.add(x86::rax, x86::r11);            // rax = image_base + ep
     a.jmp(x86::rax);
     if (iat_cnt > 0) {
@@ -1250,20 +1808,24 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         throw runtime_error("Entry stub exceeded .rsdata reserved region");
     memcpy(buf + stub_rva, sb, ssz);
 
-    // Compute 32-bit FNV-1a integrity digest of the emitted .rsdata entry stub
-    // so .textx functions can verify the stub has not been patched in memory.
-    uint32_t stub_fnv = 0x811C9DC5u;
-    for (size_t i = 0; i < ssz; ++i) {
-        stub_fnv ^= sb[i];
-        stub_fnv *= 0x01000193u;
-    }
-    if (hidden_off + 8 <= sec_keys->SizeOfRawData) {
-        memcpy(buf + ndata_rva + hidden_off + 4, &stub_fnv, sizeof(stub_fnv));
-    }
+    // Seal key-chained OEP ciphertext with real_win_mix ^ real_tail_fnv
+    const uint32_t real_tail_fnv = fnv1a_span(sb, tail_hash_off);
+    const uint32_t final_enc     = enc ^ real_win_mix ^ real_tail_fnv;
+    memcpy(buf + hidden_off_rva, &final_enc, sizeof(final_enc));
 
-    opt->AddressOfEntryPoint = stub_rva;
-    dbg_log("[dbg] layered entry: hidden_off=%u stub_size=%zu stub_fnv=0x%08X\n",
-            hidden_off, ssz, stub_fnv);
+    // Populate Ent8SealHeader in .ndata for cross-function runtime tamper checks
+    const uint32_t full_stub_fnv = fnv1a_span(sb, ssz);
+    const uint32_t head_fnv      = fnv1a_span(sb, min<size_t>(ssz, 128u));
+    seal_hdr.stub_rva        = stub_rva;
+    seal_hdr.stub_len        = (uint32_t)ssz;
+    seal_hdr.sealed_stub_fnv = full_stub_fnv ^ seal_hdr.session_salt;
+    seal_hdr.tamper_cookie   = ENT8_TAMPER_COOKIE_OK ^ seal_hdr.session_salt;
+    seal_hdr.sealed_head_fnv = head_fnv ^ seal_hdr.session_salt;
+    seal_hdr.sealed_hdr_hash = real_hdr_hash ^ seal_hdr.session_salt;
+    memcpy(buf + ndata_seal_rva, &seal_hdr, sizeof(seal_hdr));
+
+    dbg_log("[dbg] layered entry: hidden_off=%u stub_size=%zu stub_fnv=0x%08X windows=%u hdr=0x%08X\n",
+            hidden_off, ssz, full_stub_fnv, seal_hdr.win_count, real_hdr_hash);
 
     // Emit position-independent PEB + Export Table FNV-1a API resolver into .rsdata
     // (after the entry stub, before kNullUnwindOffset=4096) so runtime checks can resolve
@@ -2604,6 +3166,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
     });
     if (!index_reloc_refs())
         throw runtime_error("couldn't index relative references");
+    ndata_seal_rva_ = sec_keys ? (sec_keys->VirtualAddress + PE_NDATA_SEAL_OFFSET) : 0u;
     auto* opt = &pe->nt()->OptionalHeader;
     const bool is_kernel = (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE);
     const size_t cff_instr_limit = is_kernel ? 400u : 600u;
@@ -2944,6 +3507,17 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
                             ++cnt_cmov; inserted_before = true;
                         }
                         if (!inserted_before && fa && ii) {
+                            const int fn_tamper_cnt =
+                                slot.integrity + slot.canary + slot.cfi +
+                                slot.anti_patch + slot.data_corrupt;
+                            const int fn_tamper_cap = is_kernel ? 1 : (targeted_fn ? 4 : 2);
+                            const bool allow_tamper = func->antidisassembly && (fn_tamper_cnt < fn_tamper_cap);
+                            const bool g_int = is_kernel ? OBF_GATE(48) : (targeted_fn ? OBF_GATE(8)  : OBF_GATE(14));
+                            const bool g_can = is_kernel ? OBF_GATE(56) : (targeted_fn ? OBF_GATE(10) : OBF_GATE(18));
+                            const bool g_cfi = is_kernel ? OBF_GATE(56) : (targeted_fn ? OBF_GATE(10) : OBF_GATE(18));
+                            const bool g_pat = is_kernel ? OBF_GATE(48) : (targeted_fn ? OBF_GATE(8)  : OBF_GATE(16));
+                            const bool g_cor = is_kernel ? OBF_GATE(64) : (targeted_fn ? OBF_GATE(12) : OBF_GATE(20));
+
                             if (func->antidisassembly && OBF_GATE(8) && inject_garbage_junk(func, ins, *ii)) {
                                 ++cnt_junk; inserted_before = true;
                             } else if (func->antidisassembly && OBF_GATE(8) && inject_register_confusion(func, ins, *ii)) {
@@ -2954,17 +3528,17 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
                                 ++cnt_dead; inserted_before = true;
                             } else if (func->mutateobf && OBF_GATE(25) && obfuscate_loop_instr(func, ins, *ii)) {
                                 ++cnt_loop_obf; inserted_before = true;
-                            } else if (func->antidisassembly && OBF_GATE(16) && inject_code_integrity_check(func, ins, *ii)) {
+                            } else if (allow_tamper && g_int && inject_code_integrity_check(func, ins, *ii)) {
                                 ++cnt_integrity; inserted_before = true;
                             } else if (func->antidisassembly && OBF_GATE(22) && insert_timing_check(func, ins, *ii)) {
                                 ++cnt_timing; inserted_before = true;
-                            } else if (func->antidisassembly && OBF_GATE(18) && insert_stack_canary(func, ins, *ii)) {
+                            } else if (allow_tamper && g_can && insert_stack_canary(func, ins, *ii)) {
                                 ++cnt_canary; inserted_before = true;
-                            } else if (func->antidisassembly && OBF_GATE(20) && insert_control_flow_guard(func, ins, *ii)) {
+                            } else if (allow_tamper && g_cfi && insert_control_flow_guard(func, ins, *ii)) {
                                 ++cnt_cfi; inserted_before = true;
-                            } else if (func->antidisassembly && OBF_GATE(22) && insert_anti_patch_trap(func, ins, *ii)) {
+                            } else if (allow_tamper && g_pat && insert_anti_patch_trap(func, ins, *ii)) {
                                 ++cnt_anti_patch; inserted_before = true;
-                            } else if (func->antidisassembly && OBF_GATE(24) && insert_data_corruption_trap(func, ins, *ii)) {
+                            } else if (allow_tamper && g_cor && insert_data_corruption_trap(func, ins, *ii)) {
                                 ++cnt_data_corrupt; inserted_before = true;
                             } else if (func->mutateobf && OBF_GATE(30) && inject_fake_dependency(func, ins, *ii)) {
                                 ++cnt_fake_dep; inserted_before = true;

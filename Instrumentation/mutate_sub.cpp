@@ -44,9 +44,13 @@ static bool splice_replacement(
     jit.front().inst_id = orig_id;
 
     size_t idx = (size_t)(ins - func->instructions.begin());
+    size_t jsz = jit.size();
     func->instructions.erase(func->instructions.begin() + idx);
-    ins = func->instructions.insert(func->instructions.begin() + idx, jit.begin(), jit.end());
-    ins += (int)jit.size() - 1;
+    ins = func->instructions.insert(
+        func->instructions.begin() + idx,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    ins += (ptrdiff_t)jsz - 1;
     return true;
 }
 
@@ -65,8 +69,7 @@ bool obfuscator::mangle_sub(
     if (!base0.isValid() || base0.id() == x86::rsp.id())
         return false;
 
-    asmjit::CodeHolder ch;
-    ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
 
     if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op1.size == op0.size) {
@@ -91,7 +94,7 @@ bool obfuscator::mangle_sub(
         if (imm <= INT32_MIN / 2 || imm >= INT32_MAX / 2)
             return false;
         int32_t neg_imm = -(int32_t)imm;
-        int32_t k       = (int32_t)((rand() % 0x1FFFFFFFu) + 1u);
+        int32_t k       = (int32_t)((ent8_rand32() % 0x1FFFFFFFu) + 1u);
         int32_t rest    = neg_imm - k;
         if (op0.size == 64) {
             a.add(base0.r64(), k);
@@ -119,8 +122,7 @@ bool obfuscator::mangle_neg(
     if (!base0.isValid() || base0.id() == x86::rsp.id())
         return false;
 
-    asmjit::CodeHolder ch;
-    ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     if (op0.size == 64) {
         a.not_(base0.r64());
@@ -145,9 +147,8 @@ bool obfuscator::mangle_not(
     if (!base0.isValid() || base0.id() == x86::rsp.id())
         return false;
 
-    int32_t k = (int32_t)(((uint32_t)rand() << 16) ^ (uint32_t)rand());
-    asmjit::CodeHolder ch;
-    ch.init(rt.environment());
+    int32_t k = (int32_t)ent8_rand32();
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.pushfq();
     if (op0.size == 64) {
@@ -176,11 +177,10 @@ bool obfuscator::mangle_incdec(
 
     bool    is_inc = (ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_INC);
     int32_t target = is_inc ? 1 : -1;
-    int32_t k      = (int32_t)(rand() % 4095 + 17);
+    int32_t k      = (int32_t)(ent8_rand32() % 4095u + 17u);
     int32_t rest   = target - k;
 
-    asmjit::CodeHolder ch;
-    ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     if (op0.size == 64) {
         a.add(base0.r64(), k);

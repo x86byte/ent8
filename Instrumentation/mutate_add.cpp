@@ -42,8 +42,7 @@ bool obfuscator::mangle_add(
     if (!first.isValid() || first.id() == x86::rsp.id())
         return false;
 
-    asmjit::CodeHolder ch;
-    ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
 
     if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op0.size == op1.size &&
@@ -67,7 +66,7 @@ bool obfuscator::mangle_add(
         int64_t imm = op1.imm.is_signed ? op1.imm.value.s : (int64_t)op1.imm.value.u;
         if (imm < INT32_MIN / 2 || imm > INT32_MAX / 2)
             return false;
-        int32_t k = (int32_t)((rand() % 0x1FFFFFFFu) + 0x135u);
+        int32_t k = (int32_t)((ent8_rand32() % 0x1FFFFFFFu) + 0x135u);
         int32_t rest = (int32_t)imm - k;
         if (op0.size == 64) {
             a.add(first.r64(), k);
@@ -94,10 +93,13 @@ bool obfuscator::mangle_add(
         ji.block_id = orig_bid;
     jit.front().inst_id = orig_id;
 
+    size_t jsz = jit.size();
     size_t idx = (size_t)(instruction - function->instructions.begin());
     function->instructions.erase(function->instructions.begin() + idx);
-    instruction = function->instructions.insert(function->instructions.begin() + idx,
-                                                jit.begin(), jit.end());
-    instruction += (int)jit.size() - 1;
+    instruction = function->instructions.insert(
+        function->instructions.begin() + idx,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instruction += (ptrdiff_t)jsz - 1;
     return true;
 }

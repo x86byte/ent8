@@ -13,7 +13,7 @@ static bool never_falls_through(const obfuscator::instruction_t& ins) {
 // Emits an unreachable overlapping-opcode dead barrier placed ONLY after an
 // unconditional JMP/RET/UD2 at the end of a shuffled chain, breaking linear
 // sweep and function-boundary heuristics between chains.
-static obfuscator::instruction_t make_inter_chain_barrier(int fid, int bid, mt19937& rng) {
+static obfuscator::instruction_t make_inter_chain_barrier(int fid, int bid, const Ent8FastRng& rng) {
     static const vector<uint8_t> barriers[] = {
         { 0x0F, 0x0B, 0x48, 0xB8 },                         // ud2 + rogue mov rax, imm64
         { 0xCC, 0xE8, 0x11, 0x22, 0x33, 0x00, 0x48, 0x81 }, // int3 + fake call + rogue prefix
@@ -129,7 +129,7 @@ bool obfuscator::shuffle_basic_blocks(
     int entry_bid = instr_block[0];
     chains.push_back(build_chain(entry_bid));
 
-    mt19937 rng(random_device{}());
+    Ent8FastRng rng{};
 
     vector<int> roots;
     for (int bid = 0; bid < n_blocks; ++bid) {
@@ -191,10 +191,6 @@ bool obfuscator::shuffle_basic_blocks(
         }
     }
     func_iter->instructions = move(new_instrs);
-
-    func_iter->inst_id_index.clear();
-    for (size_t i = 0; i < func_iter->instructions.size(); ++i)
-        func_iter->inst_id_index[func_iter->instructions[i].inst_id] = i;
 
     return chains.size() > 1;
 }

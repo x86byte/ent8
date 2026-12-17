@@ -12,13 +12,16 @@ public:
     explicit PeFile(const string& path);
     vector<uint8_t>* buffer();
     vector<uint8_t>* raw_buffer();
+    void             release_raw();
     PIMAGE_DOS_HEADER        dos();
     PIMAGE_NT_HEADERS64      nt();
     PIMAGE_FILE_HEADER       file_hdr();
     PIMAGE_OPTIONAL_HEADER64 opt_hdr();
-    PeType      type() const;
-    PeArch      arch() const;
-    string path() const;
+    PeType        type() const;
+    PeArch        arch() const;
+    string        path() const;
+    const string& pdb_hint() const;
+    void          reserve_buffer(uint32_t capacity);
     PIMAGE_SECTION_HEADER section(const string& name);
     PIMAGE_SECTION_HEADER section_at_rva(uint32_t rva);
     int                   section_count();
@@ -39,6 +42,7 @@ public:
               uint32_t actual_used);
 private:
     string          path_;
+    string          pdb_hint_;
     vector<uint8_t> buf_;
     vector<uint8_t> raw_;
     PeType               type_ = PeType::UNKNOWN;

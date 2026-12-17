@@ -5,18 +5,24 @@ using namespace std;
 FuncBlockView obfuscator::build_block_view(int func_id) {
     FuncBlockView view;
     const function_t* fn_ptr = nullptr;
-    for (const auto& fn : functions)
-        if (fn.func_id == func_id) { fn_ptr = &fn; break; }
+    auto fit = func_id_to_idx.find(func_id);
+    if (fit != func_id_to_idx.end() && fit->second < functions.size())
+        fn_ptr = &functions[fit->second];
     if (!fn_ptr || fn_ptr->has_jumptables)
         return view;
     const function_t& fn = *fn_ptr;
     const int n = (int)fn.instructions.size();
     if (n == 0)
         return view;
-    auto fa_it = func_analyses.find(func_id);
-    if (fa_it == func_analyses.end())
+    const FuncAnalysis* fa_ptr = get_active_fa(func_id);
+    if (!fa_ptr) {
+        auto fa_it = func_analyses.find(func_id);
+        if (fa_it != func_analyses.end())
+            fa_ptr = &fa_it->second;
+    }
+    if (!fa_ptr)
         return view;
-    const FuncAnalysis& fa = fa_it->second;
+    const FuncAnalysis& fa = *fa_ptr;
     if (!fa.valid || fa.blocks.empty())
         return view;
     const uint64_t buf_base = (uint64_t)pe->buffer()->data();

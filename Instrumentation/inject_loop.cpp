@@ -23,18 +23,18 @@ bool obfuscator::obfuscate_loop_instr(
         return false;
     int depth = max(1, info.loop_depth);
     bool use_fake_induction = (info.rva / 4) % 2 == 0;
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.pushfq();
     a.push(asmrd1);
     if (use_fake_induction) {
-        int32_t stride = (int32_t)((rand() % 16 + 1) * depth);
+        int32_t stride = (int32_t)((ent8_rand32() % 16u + 1u) * (uint32_t)depth);
         uint8_t mix    = (uint8_t)(7 * depth % 62 + 1);
         a.mov(asmrd1, asmrl);
         a.add(asmrd1, (int64_t)stride);
         a.ror(asmrd1, mix);
     } else {
-        int32_t k1 = (int32_t)(rand() % 0x3FFF00 + depth * 0x13);
+        int32_t k1 = (int32_t)(ent8_rand32() % 0x3FFF00u + (uint32_t)(depth * 0x13));
         a.mov (asmrd1, asmrl);
         a.xor_(asmrd1, (int64_t)k1);
         a.add (asmrd1, asmrl);
@@ -52,7 +52,11 @@ bool obfuscator::obfuscate_loop_instr(
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
-    instruction += (int)jit.size();
+    size_t jsz = jit.size();
+    instruction = func->instructions.insert(
+        instruction,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instruction += (ptrdiff_t)jsz;
     return true;
 }

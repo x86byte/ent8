@@ -21,10 +21,10 @@ bool obfuscator::inject_dead_code(
         return false;
     if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asmrl.isGpq())
         return false;
-    int32_t k1  = (int32_t)(rand() % 0x3FFFFF + 1);
-    int32_t k2  = (int32_t)(rand() % 0x3FFFFF + 1);
-    uint8_t rot = (uint8_t)(rand() % 62 + 1);
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    int32_t k1  = (int32_t)(ent8_rand32() % 0x3FFFFFu + 1u);
+    int32_t k2  = (int32_t)(ent8_rand32() % 0x3FFFFFu + 1u);
+    uint8_t rot = (uint8_t)(ent8_rand32() % 62u + 1u);
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.pushfq();
     a.push(asmrd1);
@@ -51,7 +51,11 @@ bool obfuscator::inject_dead_code(
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
-    instruction += (int)jit.size();
+    size_t jsz = jit.size();
+    instruction = func->instructions.insert(
+        instruction,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instruction += (ptrdiff_t)jsz;
     return true;
 }

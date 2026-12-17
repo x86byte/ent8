@@ -19,7 +19,7 @@ bool obfuscator::interleave_instructions(
     auto asmdst = resolve_reg(dst);
     if (!asmdst.isValid() || !asmdst.isGpq() || asmdst.id() == x86::rsp.id())
         return false;
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     // Preserve RFLAGS: MOV never modifies flags and often sits between CMP/TEST and Jcc.
     a.pushfq();
@@ -39,7 +39,11 @@ bool obfuscator::interleave_instructions(
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-    instr_iter += (int)jit.size();
+    size_t jsz = jit.size();
+    instr_iter = func_iter->instructions.insert(
+        instr_iter,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instr_iter += (ptrdiff_t)jsz;
     return true;
 }

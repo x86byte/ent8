@@ -18,38 +18,9 @@
 #include <PDB_DBITypes.h>
 using namespace std;
 
-struct codeviewInfo_t {
-    ULONG CvSignature;
-    GUID  Signature;
-    ULONG Age;
-    char  PdbFileName[ANYSIZE_ARRAY];
-};
-
 static string find_pdb_path(PeFile* pe) {
-    const auto& dbg_dir = pe->nt()->OptionalHeader
-                              .DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
-    const uint32_t debug_directory = dbg_dir.VirtualAddress;
-    const uint32_t debug_size      = dbg_dir.Size;
-    const size_t   img_size        = pe->buffer()->size();
-    const size_t   raw_size        = pe->raw_buffer()->size();
-    if (debug_directory && debug_size >= sizeof(IMAGE_DEBUG_DIRECTORY) &&
-        debug_directory + debug_size <= img_size) {
-        const size_t count = debug_size / sizeof(IMAGE_DEBUG_DIRECTORY);
-        const auto* dirs = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(
-            pe->buffer()->data() + debug_directory);
-        for (size_t i = 0; i < count; ++i) {
-            if (dirs[i].Type != IMAGE_DEBUG_TYPE_CODEVIEW)
-                continue;
-            if (dirs[i].PointerToRawData == 0 ||
-                dirs[i].SizeOfData <= offsetof(codeviewInfo_t, PdbFileName) ||
-                static_cast<size_t>(dirs[i].PointerToRawData) + dirs[i].SizeOfData > raw_size)
-                continue;
-            const auto* cv = reinterpret_cast<const codeviewInfo_t*>(
-                pe->raw_buffer()->data() + dirs[i].PointerToRawData);
-            if (filesystem::exists(cv->PdbFileName))
-                return cv->PdbFileName;
-        }
-    }
+    if (!pe->pdb_hint().empty() && filesystem::exists(pe->pdb_hint()))
+        return pe->pdb_hint();
     filesystem::path ppdb = pe->path();
     ppdb.replace_extension(".pdb");
     if (filesystem::exists(ppdb.string()))
@@ -74,7 +45,9 @@ static vector<PdbReader::FuncInfo> enumerate_from_pdata(PeFile* pe) {
     const uint32_t txt_start = txt->VirtualAddress;
     const uint32_t txt_end   = txt->VirtualAddress + max(txt->Misc.VirtualSize, txt->SizeOfRawData);
     const uint32_t n = pdata_sz / 12u;
+    functions.reserve(n);
     unordered_set<uint32_t> seen_offsets;
+    seen_offsets.reserve(n * 2u + 1u);
     for (uint32_t i = 0; i < n; ++i) {
         const auto* e = reinterpret_cast<const uint32_t*>(pe->buffer()->data() + pdata_rva + i * 12u);
         const uint32_t begin_rva = e[0];
@@ -169,6 +142,8 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
         }
 
         unordered_set<uint32_t> seen_offsets;
+        seen_offsets.reserve(max<size_t>(pdata_fns.size() * 2u, 4096u));
+        functions.reserve(max<size_t>(pdata_fns.size(), 4096u));
 
         {
             const PDB::ArrayView<PDB::ModuleInfoStream::Module> modules =
@@ -222,7 +197,7 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                         fn.offset    = offset;
                         fn.name      = name;
                         fn.code_size = size;
-                        functions.push_back(fn);
+                        functions.push_back(move(fn));
                     });
             }
         }
@@ -255,7 +230,7 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                 fn.name      = record->data.S_PUB32.name;
                 auto pit     = pdata_sizes.find(offset);
                 fn.code_size = (pit != pdata_sizes.end()) ? pit->second : 0u;
-                functions.push_back(fn);
+                functions.push_back(move(fn));
             }
         }
 

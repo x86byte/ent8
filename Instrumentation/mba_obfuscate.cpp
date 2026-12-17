@@ -1,13 +1,11 @@
 #include "../Core/ent8_engine.hpp"
-#include <random>
 using namespace asmjit;
 using namespace std;
 
 namespace {
 
-mt19937& mba_rng() {
-    static mt19937 gen(random_device{}());
-    return gen;
+inline uint32_t mba_rng() {
+    return ent8_rand32();
 }
 
 // Conservative RFLAGS liveness check: returns false ONLY if a subsequent
@@ -95,22 +93,20 @@ bool replace_ins_with_code(obfuscator* self,
     if (jit.empty())
         return false;
 
+    const size_t idx = (size_t)(ins - func->instructions.begin());
     const int orig_id  = ins->inst_id;
     const int orig_bid = ins->block_id;
     for (auto& ji : jit)
         ji.block_id = orig_bid;
-    ins = func->instructions.erase(ins);
-    if (ins != func->instructions.begin()) {
-        --ins;
-        jit.front().inst_id = orig_id;
-        for (auto& ji : jit)
-            ins = func->instructions.insert(ins + 1, ji);
-    } else {
-        jit.front().inst_id = orig_id;
-        for (int k = static_cast<int>(jit.size()) - 1; k >= 0; --k)
-            ins = func->instructions.insert(ins, jit[k]);
-        ins += static_cast<int>(jit.size()) - 1;
-    }
+    jit.front().inst_id = orig_id;
+
+    const size_t count = jit.size();
+    func->instructions.erase(func->instructions.begin() + (ptrdiff_t)idx);
+    ins = func->instructions.insert(
+        func->instructions.begin() + (ptrdiff_t)idx,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    ins += (ptrdiff_t)count - 1;
     return true;
 }
 
@@ -135,9 +131,9 @@ bool obfuscator::mba_mutate_add(
         return false;
     x86::Gp t = as_width(t64, is64);
 
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng()() % 3u;
+    const uint32_t variant = mba_rng() % 3u;
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
@@ -151,7 +147,7 @@ bool obfuscator::mba_mutate_add(
         a.or_(x, y);
         a.add(x, t);
     } else {
-        const int32_t k = static_cast<int32_t>((mba_rng()() & 0x3FFFFFFFu) + 1u);
+        const int32_t k = static_cast<int32_t>((mba_rng() & 0x3FFFFFFFu) + 1u);
         a.mov(t, x);
         a.and_(t, y);
         a.xor_(x, y);
@@ -182,9 +178,9 @@ bool obfuscator::mba_mutate_sub(
         return false;
     x86::Gp t1 = as_width(t1_64, is64);
 
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng()() % 2u;
+    const uint32_t variant = mba_rng() % 2u;
     if (variant == 0u) {
         a.push(t1_64);
         a.mov(t1, x);
@@ -232,9 +228,9 @@ bool obfuscator::mba_mutate_xor(
         return false;
     x86::Gp t = as_width(t64, is64);
 
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = is64 ? (mba_rng()() % 3u) : (mba_rng()() % 2u);
+    const uint32_t variant = is64 ? (mba_rng() % 3u) : (mba_rng() % 2u);
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
@@ -281,9 +277,9 @@ bool obfuscator::mba_mutate_and(
         return false;
     x86::Gp t = as_width(t64, is64);
 
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng()() % 2u;
+    const uint32_t variant = mba_rng() % 2u;
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
@@ -319,9 +315,9 @@ bool obfuscator::mba_mutate_or(
         return false;
     x86::Gp t = as_width(t64, is64);
 
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng()() % 2u;
+    const uint32_t variant = mba_rng() % 2u;
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
@@ -359,11 +355,11 @@ bool obfuscator::mba_mutate_imul(
     if (!t64.isValid())
         return false;
     x86::Gp t = as_width(t64, is64);
-    int32_t k = (int32_t)((mba_rng()() & 0x7FFFu) | 0x135u);
+    int32_t k = (int32_t)((mba_rng() & 0x7FFFu) | 0x135u);
 
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng()() % 2u;
+    const uint32_t variant = mba_rng() % 2u;
     a.push(t64);
     if (variant == 0u) {
         // ((x + k) * y) - (k * y)

@@ -18,8 +18,7 @@ bool obfuscator::mangle_push(
     if (!r.isValid() || !r.isGpq())
         return false;
 
-    asmjit::CodeHolder ch;
-    ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     // Use LEA to adjust RSP without clobbering RFLAGS (PUSH never modifies flags).
     a.lea(x86::rsp, x86::ptr(x86::rsp, -8));
@@ -37,10 +36,14 @@ bool obfuscator::mangle_push(
         ji.block_id = orig_bid;
     jit.front().inst_id = orig_id;
 
+    size_t jsz = jit.size();
     size_t idx = (size_t)(ins - func->instructions.begin());
     func->instructions.erase(func->instructions.begin() + idx);
-    ins = func->instructions.insert(func->instructions.begin() + idx, jit.begin(), jit.end());
-    ins += (int)jit.size() - 1;
+    ins = func->instructions.insert(
+        func->instructions.begin() + idx,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    ins += (ptrdiff_t)jsz - 1;
     return true;
 }
 
@@ -61,8 +64,7 @@ bool obfuscator::mangle_pop(
     if (!r.isValid() || !r.isGpq())
         return false;
 
-    asmjit::CodeHolder ch;
-    ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     // Use LEA to adjust RSP without clobbering RFLAGS (POP never modifies flags).
     a.mov(r, x86::ptr(x86::rsp));
@@ -80,9 +82,13 @@ bool obfuscator::mangle_pop(
         ji.block_id = orig_bid;
     jit.front().inst_id = orig_id;
 
+    size_t jsz = jit.size();
     size_t idx = (size_t)(ins - func->instructions.begin());
     func->instructions.erase(func->instructions.begin() + idx);
-    ins = func->instructions.insert(func->instructions.begin() + idx, jit.begin(), jit.end());
-    ins += (int)jit.size() - 1;
+    ins = func->instructions.insert(
+        func->instructions.begin() + idx,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    ins += (ptrdiff_t)jsz - 1;
     return true;
 }

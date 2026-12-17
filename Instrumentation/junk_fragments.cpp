@@ -42,7 +42,7 @@ bool obfuscator::inject_code_integrity_check(
     vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
-    if (rand() % 20 != 0)
+    if ((ent8_rand32() % 20u) != 0u)
         return false;
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.empty())
@@ -69,8 +69,8 @@ bool obfuscator::inject_code_integrity_check(
         return false;
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
-    uint32_t magic = (uint32_t)(rand() ^ (rd * 0x9E3779B9));
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    uint32_t magic = ent8_rand32() ^ ((uint32_t)rd * 0x9E3779B9u);
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.pushfq();
     a.push(asmrd);
@@ -91,8 +91,12 @@ bool obfuscator::inject_code_integrity_check(
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-    instr_iter += (int)jit.size();
+    size_t jsz = jit.size();
+    instr_iter = func_iter->instructions.insert(
+        instr_iter,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instr_iter += (ptrdiff_t)jsz;
     return true;
 }
 bool obfuscator::insert_timing_check(
@@ -100,12 +104,12 @@ bool obfuscator::insert_timing_check(
     vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
-    if (rand() % 30 != 0)
+    if ((ent8_rand32() % 30u) != 0u)
         return false;
     (void)info;
     // Real RDTSC timing-delta anti-single-step check (100% flag/reg neutral):
     // Measures cycle delta across a short window; > 4M cycles triggers ud2.
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
     a.pushfq();
@@ -159,8 +163,12 @@ bool obfuscator::insert_timing_check(
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-    instr_iter += (int)jit.size();
+    size_t jsz = jit.size();
+    instr_iter = func_iter->instructions.insert(
+        instr_iter,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instr_iter += (ptrdiff_t)jsz;
     return true;
 }
 bool obfuscator::insert_stack_canary(
@@ -168,7 +176,7 @@ bool obfuscator::insert_stack_canary(
     vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
-    if (rand() % 25 != 0)
+    if ((ent8_rand32() % 25u) != 0u)
         return false;
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.empty())
@@ -179,8 +187,8 @@ bool obfuscator::insert_stack_canary(
         return false;
     if (!asmrd.isGpq())
         return false;
-    int32_t canary = (int32_t)(rand() ^ 0xDEADBEEF);
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    int32_t canary = (int32_t)(ent8_rand32() ^ 0xDEADBEEFu);
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.pushfq();
     a.push(asmrd);
@@ -198,8 +206,12 @@ bool obfuscator::insert_stack_canary(
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-    instr_iter += (int)jit.size();
+    size_t jsz = jit.size();
+    instr_iter = func_iter->instructions.insert(
+        instr_iter,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instr_iter += (ptrdiff_t)jsz;
     return true;
 }
 bool obfuscator::insert_control_flow_guard(
@@ -207,7 +219,7 @@ bool obfuscator::insert_control_flow_guard(
     vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
-    if (rand() % 35 != 0)
+    if ((ent8_rand32() % 35u) != 0u)
         return false;
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.empty())
@@ -228,9 +240,9 @@ bool obfuscator::insert_control_flow_guard(
         return false;
     if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq())
         return false;
-    int32_t k1 = (int32_t)(rand() % 0xFFFF + 1);
-    int32_t k2 = (int32_t)(rand() % 0xFFFF + 1);
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    int32_t k1 = (int32_t)(ent8_rand32() % 0xFFFFu + 1u);
+    int32_t k2 = (int32_t)(ent8_rand32() % 0xFFFFu + 1u);
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.pushfq();
     a.push(asmrd1);
@@ -252,8 +264,12 @@ bool obfuscator::insert_control_flow_guard(
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-    instr_iter += (int)jit.size();
+    size_t jsz = jit.size();
+    instr_iter = func_iter->instructions.insert(
+        instr_iter,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instr_iter += (ptrdiff_t)jsz;
     return true;
 }
 bool obfuscator::insert_anti_patch_trap(
@@ -261,7 +277,7 @@ bool obfuscator::insert_anti_patch_trap(
     vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
-    if (rand() % 40 != 0)
+    if ((ent8_rand32() % 40u) != 0u)
         return false;
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.empty())
@@ -274,7 +290,7 @@ bool obfuscator::insert_anti_patch_trap(
     // Anti-patching + anti-single-step trap:
     // Checks RFLAGS.TF (bit 8 = 0x100) and verifies return-address canonicality;
     // branches over ud2 on clean execution.
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
     a.pushfq();
@@ -320,8 +336,12 @@ bool obfuscator::insert_anti_patch_trap(
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-    instr_iter += (int)jit.size();
+    size_t jsz = jit.size();
+    instr_iter = func_iter->instructions.insert(
+        instr_iter,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instr_iter += (ptrdiff_t)jsz;
     return true;
 }
 bool obfuscator::insert_data_corruption_trap(
@@ -329,7 +349,7 @@ bool obfuscator::insert_data_corruption_trap(
     vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
-    if (rand() % 45 != 0)
+    if ((ent8_rand32() % 45u) != 0u)
         return false;
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.empty())
@@ -340,8 +360,8 @@ bool obfuscator::insert_data_corruption_trap(
         return false;
     if (!asmrd.isGpq())
         return false;
-    uint64_t corrupt_val = ((uint64_t)rand() << 32) | rand();
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    uint64_t corrupt_val = ent8_rand64();
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.pushfq();
     a.push(asmrd);
@@ -359,8 +379,12 @@ bool obfuscator::insert_data_corruption_trap(
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-    instr_iter += (int)jit.size();
+    size_t jsz = jit.size();
+    instr_iter = func_iter->instructions.insert(
+        instr_iter,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instr_iter += (ptrdiff_t)jsz;
     return true;
 }
 bool obfuscator::insert_dead_code_anti_analysis(
@@ -368,7 +392,7 @@ bool obfuscator::insert_dead_code_anti_analysis(
     vector<obfuscator::instruction_t>::iterator& instr_iter,
     const InstrInfo& info)
 {
-    if (rand() % 15 != 0)
+    if ((ent8_rand32() % 15u) != 0u)
         return false;
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.empty())
@@ -389,10 +413,10 @@ bool obfuscator::insert_dead_code_anti_analysis(
         return false;
     if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq())
         return false;
-    int32_t k1 = (int32_t)(rand() % 0x3FFFFF + 1);
-    int32_t k2 = (int32_t)(rand() % 0x3FFFFF + 1);
-    uint8_t rot = (uint8_t)(rand() % 62 + 1);
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    int32_t k1 = (int32_t)(ent8_rand32() % 0x3FFFFFu + 1u);
+    int32_t k2 = (int32_t)(ent8_rand32() % 0x3FFFFFu + 1u);
+    uint8_t rot = (uint8_t)(ent8_rand32() % 62u + 1u);
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.pushfq();
     a.push(asmrd1);
@@ -417,8 +441,12 @@ bool obfuscator::insert_dead_code_anti_analysis(
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-    instr_iter += (int)jit.size();
+    size_t jsz = jit.size();
+    instr_iter = func_iter->instructions.insert(
+        instr_iter,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instr_iter += (ptrdiff_t)jsz;
     return true;
 }
 bool obfuscator::insert_branch_predictor_poison(
@@ -442,9 +470,9 @@ bool obfuscator::insert_branch_predictor_poison(
         return false;
     if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq())
         return false;
-    int32_t k1 = (int32_t)(rand() % 0xFFFF + 1);
-    int32_t k2 = (int32_t)(rand() % 0xFFFF + 1);
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    int32_t k1 = (int32_t)(ent8_rand32() % 0xFFFFu + 1u);
+    int32_t k2 = (int32_t)(ent8_rand32() % 0xFFFFu + 1u);
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.pushfq();
     a.push(asmrd1);
@@ -467,7 +495,11 @@ bool obfuscator::insert_branch_predictor_poison(
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-    instr_iter += (int)jit.size();
+    size_t jsz = jit.size();
+    instr_iter = func_iter->instructions.insert(
+        instr_iter,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instr_iter += (ptrdiff_t)jsz;
     return true;
 }

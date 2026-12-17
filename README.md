@@ -10,10 +10,11 @@ It operates directly on compiled x64 PE binaries without source code modificatio
 ## Protections
 
 - Control flow flattening with randomized ARX-multiplicative state encoding, decoy dispatcher states, and basic block shuffling.
+- Register-based bytecode virtualization with randomized per-site opcodes and encrypted bytecode streams.
 - Mixed Boolean-Arithmetic (MBA) rewrites, invertible constant encoding, LEA mangling, and flag-preserving stack expansion.
 - Runtime input-dependent number-theoretic opaque predicates.
-- Recursive-descent anti-disassembly (complementary-branch overlapping instruction desync, nested desync pyramids, fake stack-frame corruption traps) and layered entry-point encryption.
-- Full PDB symbol support with automatic PDB-less `.pdata` fallback, MSVC and LLVM jump-table handling, `.pdata` / `UNWIND_INFO` preservation, and DLL `.reloc` preservation.
+- Recursive-descent anti-disassembly, layered entry-point encryption, static string encryption, and PEB-based import hiding for usermode binaries.
+- Full PDB symbol support with automatic PDB-less `.pdata` fallback, multi-core streaming compaction for large kernel and system binaries (`ntoskrnl.exe`, `cmd.exe`, `.sys` drivers), `.pdata` / `UNWIND_INFO` preservation, and DLL `.reloc` preservation.
 
 For full technical details, see [doc/features.md](doc/features.md).
 
@@ -72,7 +73,7 @@ ent8 automatically detects Rust binaries, separates statically-linked runtime an
 
 ## Testing and Acknowledgments
 
-ent8 is verified across C++ and Rust x64 executables and DLLs (both with PDB symbols and stripped PDB-less binaries) as well as real-world Windows PE and SEH test binaries from [aftermathlabs/bintests](https://github.com/aftermathlabs/bintests). Thanks to AftermathLabs for maintaining an open Windows PE binary rewriting test suite.
+ent8 is continuously verified in CI across C++ and Rust x64 executables and DLLs (with PDB symbols and stripped PDB-less binaries), open-source PDB-less native `.sys` and CLI samples in `tests/SysBins/`, Windows system and kernel binaries (`C:\Windows\System32\cmd.exe` dynamic baseline parity and `C:\Windows\System32\ntoskrnl.exe` full protection and PE integrity validation across 13,562 protected `.text` functions), and real-world Windows PE and SEH test binaries from [aftermathlabs/bintests](https://github.com/aftermathlabs/bintests). Thanks to AftermathLabs for maintaining an open Windows PE binary rewriting test suite.
 
 Thanks also to the maintainers of the open-source libraries powering ent8:
 - [zyantific/zydis](https://github.com/zyantific/zydis) for x86-64 disassembly and instruction decoding.

@@ -58,17 +58,36 @@ asmjit::CodeHolder& obfuscator::acquire_code_holder() {
     tl_ch.init(rt.environment());
     return tl_ch;
 }
-bool obfuscator::fast_decode(const uint8_t* ptr, size_t len, uint64_t va,
-                             ZydisDisassembledInstruction& out)
+bool obfuscator::fast_decode(const uint8_t* ptr, size_t len, uint64_t /*va*/,
+                             DecodedInsn& out)
 {
-    out.runtime_address = va;
     return ZYAN_SUCCESS(ZydisDecoderDecodeFull(
         get_tl_engine_decoder(), ptr, len, &out.info, out.operands));
 }
 static inline bool fast_decode_insn(const uint8_t* ptr, size_t len, uint64_t va,
-                                    ZydisDisassembledInstruction& out)
+                                    obfuscator::DecodedInsn& out)
 {
     return obfuscator::fast_decode(ptr, len, va, out);
+}
+size_t obfuscator::find_func_idx(int fid) const {
+    if (functions.empty())
+        return 0u;
+    const int64_t delta = (int64_t)fid - (int64_t)functions[0].func_id;
+    if (delta >= 0 && (size_t)delta < functions.size() &&
+        functions[(size_t)delta].func_id == fid)
+        return (size_t)delta;
+    auto it = lower_bound(functions.begin(), functions.end(), fid,
+                          [](const function_t& fn, int id) { return fn.func_id < id; });
+    if (it != functions.end() && it->func_id == fid)
+        return (size_t)(it - functions.begin());
+    return functions.size();
+}
+int32_t obfuscator::lookup_fast_slot(const function_t& fn, int iid) {
+    auto it = lower_bound(fn.fast_inst_lut.begin(), fn.fast_inst_lut.end(), iid,
+                          [](const pair<int32_t, uint32_t>& kv, int id) { return kv.first < id; });
+    if (it != fn.fast_inst_lut.end() && it->first == iid)
+        return (int32_t)it->second;
+    return -1;
 }
 
 void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
@@ -261,7 +280,7 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
         const uint8_t* fn_base = buf + sec->VirtualAddress + sym.offset;
         function_t fn(function_iterator++, sym.name, sym.offset, sym.code_size);
         tmp_insns.clear();
-        ZydisDisassembledInstruction z{};
+        DecodedInsn z{};
         uint32_t cursor = 0;
         bool first      = true;
         while (cursor < sym.code_size &&
@@ -292,7 +311,7 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
             fn.leaobf          = true;
             fn.antidisassembly = true;
             tmp_insns.clear();
-            ZydisDisassembledInstruction z{};
+            DecodedInsn z{};
             uint32_t cursor = 0;
             bool first = true;
             while (cursor < max_len &&
@@ -349,10 +368,7 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
         }
     }
 
-    func_id_to_idx.clear();
-    func_id_to_idx.reserve(functions.size() * 2u + 1u);
     for (size_t fi = 0; fi < functions.size(); ++fi) {
-        func_id_to_idx[functions[fi].func_id] = fi;
         const string& n = functions[fi].name;
         if (n.find("core::fmt") != string::npos ||
             n.find("core::ops::") != string::npos ||
@@ -390,17 +406,18 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
 }
 
 void obfuscator::rebuild_fast_lookup(function_t& fn) {
-    fn.fast_inst_lut.clear();
-    fn.fast_inst_lut.reserve(fn.instructions.size() * 2 + 1);
-    for (size_t i = 0; i < fn.instructions.size(); ++i)
-        fn.fast_inst_lut[fn.instructions[i].inst_id] = i;
+    const size_t n = fn.instructions.size();
+    fn.fast_inst_lut.resize(n);
+    for (size_t i = 0; i < n; ++i)
+        fn.fast_inst_lut[i] = { fn.instructions[i].inst_id, (uint32_t)i };
+    sort(fn.fast_inst_lut.begin(), fn.fast_inst_lut.end(),
+         [](const pair<int32_t, uint32_t>& a, const pair<int32_t, uint32_t>& b) {
+             return a.first < b.first;
+         });
 }
 
 void obfuscator::rebuild_all_fast_lookups() {
-    func_id_to_idx.clear();
-    func_id_to_idx.reserve(functions.size() * 2 + 1);
     for (size_t fi = 0; fi < functions.size(); ++fi) {
-        func_id_to_idx[functions[fi].func_id] = fi;
         if (!functions[fi].has_jumptables)
             rebuild_fast_lookup(functions[fi]);
     }
@@ -1188,7 +1205,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     // (after the entry stub, before kNullUnwindOffset=256) so runtime checks can resolve
     // kernel32/ntdll APIs dynamically without static .idata entries.
     const uint32_t resolver_rva = stub_rva + (uint32_t)((ssz + 15) & ~15ull);
-    if (resolver_rva + 128 <= sec_stub->VirtualAddress + 4096) {
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE &&
+        resolver_rva + 128 <= sec_stub->VirtualAddress + 4096) {
         asmjit::CodeHolder rch;
         rch.init(rt.environment());
         asmjit::x86::Assembler ra(&rch);
@@ -1259,9 +1277,9 @@ bool obfuscator::resolve_va_to_instr(uint64_t va,
     if (it == va_table.end() || it->va != va)
         return false;
     function_t* fp = nullptr;
-    auto fit = func_id_to_idx.find(it->func_id);
-    if (fit != func_id_to_idx.end() && fit->second < functions.size())
-        fp = &functions[fit->second];
+    size_t fidx = find_func_idx(it->func_id);
+    if (fidx < functions.size())
+        fp = &functions[fidx];
     if (!fp || fp->has_jumptables)
         return false;
     for (auto& ins : fp->instructions) {
@@ -1432,9 +1450,8 @@ bool obfuscator::index_reloc_refs() {
                 pi.target_func_id = -1;
                 continue;
             }
-            auto fit = func_id_to_idx.find(it->func_id);
-            if (fit == func_id_to_idx.end() || fit->second >= functions.size() ||
-                functions[fit->second].has_jumptables)
+            auto fit = find_func_idx(it->func_id);
+            if (fit >= functions.size() || functions[fit].has_jumptables)
             {
                 if (pi.rel_size == 8) {
                     drop_fn = true;
@@ -1447,7 +1464,7 @@ bool obfuscator::index_reloc_refs() {
             pi.target_inst_id = it->inst_id;
             pi.target_func_id = it->func_id;
             if (it->func_id != fn.func_id)
-                cross_target_iids.insert(it->inst_id);
+                cross_target_iids.push_back(it->inst_id);
         }
         if (drop_fn) {
             fn.has_jumptables = true;
@@ -1455,6 +1472,10 @@ bool obfuscator::index_reloc_refs() {
         }
     }
 
+    sort(cross_target_iids.begin(), cross_target_iids.end());
+    cross_target_iids.erase(unique(cross_target_iids.begin(), cross_target_iids.end()),
+                            cross_target_iids.end());
+    cross_target_iids.shrink_to_fit();
     vector<va_entry_t>().swap(va_table);
     return true;
 }
@@ -1505,7 +1526,8 @@ bool obfuscator::rehydrate_function(function_t& fn) {
     return !fn.instructions.empty();
 }
 void obfuscator::compact_function(function_t& fn, vector<pair<int, cross_target_t>>& local_cross) {
-    rebuild_fast_lookup(fn);
+    if (fn.fast_inst_lut.size() != fn.instructions.size())
+        rebuild_fast_lookup(fn);
     const size_t n = fn.instructions.size();
     vector<uint32_t> slot_off(n, 0u);
     uint32_t total_bytes = 0u;
@@ -1513,8 +1535,11 @@ void obfuscator::compact_function(function_t& fn, vector<pair<int, cross_target_
         slot_off[i] = total_bytes;
         const auto& ins = fn.instructions[i];
         total_bytes += (uint32_t)ins.zyinstr.info.length;
-        if (!cross_target_iids.empty() && cross_target_iids.count(ins.inst_id) != 0)
+        if (!cross_target_iids.empty() &&
+            binary_search(cross_target_iids.begin(), cross_target_iids.end(), ins.inst_id))
+        {
             local_cross.push_back({ ins.inst_id, { fn.func_id, slot_off[i], ins.is_first_instruction } });
+        }
     }
 
     fn.compacted_code.assign(total_bytes, 0x90);
@@ -1534,36 +1559,40 @@ void obfuscator::compact_function(function_t& fn, vector<pair<int, cross_target_
             continue;
 
         compact_reloc_t cr{};
-        cr.code_off             = slot_off[i];
-        cr.orig_runtime_address = ins.runtime_address;
-        cr.location_of_data     = ins.location_of_data;
-        cr.target_func_id       = ins.relative.target_func_id;
-        cr.target_inst_id       = ins.relative.target_inst_id;
-        cr.len                  = (uint8_t)len;
-        cr.rel_off              = (uint8_t)ins.relative.offset;
-        cr.rel_size             = (uint8_t)ins.relative.size;
-        cr.flags                = ins.isjmpcall ? 1u : 0u;
+        cr.code_off = slot_off[i];
+        cr.len      = (uint8_t)len;
+        cr.rel_off  = (uint8_t)ins.relative.offset;
+        cr.rel_size = (uint8_t)ins.relative.size;
+        cr.flags    = ins.isjmpcall ? 1u : 0u;
 
-        if (ins.isjmpcall && ins.relative.target_inst_id != -1 &&
-            ins.relative.target_func_id == fn.func_id)
-        {
-            auto iit = fn.fast_inst_lut.find(ins.relative.target_inst_id);
-            if (iit == fn.fast_inst_lut.end() || iit->second >= n ||
-                fn.instructions[iit->second].inst_id != ins.relative.target_inst_id)
+        if (!ins.isjmpcall) {
+            cr.addr = ins.location_of_data;
+        } else if (ins.relative.target_inst_id == -1) {
+            cr.addr = ins.runtime_address;
+        } else if (ins.relative.target_func_id == fn.func_id) {
+            const int32_t slot = lookup_fast_slot(fn, ins.relative.target_inst_id);
+            if (slot < 0 || (size_t)slot >= n ||
+                fn.instructions[(size_t)slot].inst_id != ins.relative.target_inst_id)
             {
                 continue;
             }
-            cr.tgt_byte_off = slot_off[iit->second];
-            cr.flags |= 2u;
-            if (fn.instructions[iit->second].is_first_instruction)
+            cr.tgt_byte_off = slot_off[(size_t)slot];
+            cr.flags |= 2u | 8u;
+            if (fn.instructions[(size_t)slot].is_first_instruction)
                 cr.flags |= 4u;
+        } else {
+            cr.flags |= 8u;
+            cr.ext.func_id = ins.relative.target_func_id;
+            cr.ext.inst_id = ins.relative.target_inst_id;
         }
         fn.compacted_relocs.push_back(cr);
     }
 
+    if (fn.compacted_relocs.capacity() > fn.compacted_relocs.size() + 32u)
+        fn.compacted_relocs.shrink_to_fit();
     fn.compacted_size = total_bytes;
     vector<instruction_t>().swap(fn.instructions);
-    unordered_map<int, size_t>().swap(fn.fast_inst_lut);
+    vector<pair<int32_t, uint32_t>>().swap(fn.fast_inst_lut);
 }
 void obfuscator::assign_vmoffsets(PIMAGE_SECTION_HEADER sec) {
     uint8_t* vm_base    = pe->buffer()->data();
@@ -1605,27 +1634,16 @@ void obfuscator::assign_vmoffsets(PIMAGE_SECTION_HEADER sec) {
            consumed, sec_limit, n_overflow);
 }
 bool obfuscator::query_instr_by_id(int fid, int iid, instruction_t* out) {
-    auto fit = func_id_to_idx.find(fid);
-    if (fit != func_id_to_idx.end() && fit->second < functions.size()) {
-        const auto& fn = functions[fit->second];
-        auto iit = fn.fast_inst_lut.find(iid);
-        if (iit != fn.fast_inst_lut.end() && iit->second < fn.instructions.size() &&
-            fn.instructions[iit->second].inst_id == iid)
+    const size_t fidx = find_func_idx(fid);
+    if (fidx < functions.size()) {
+        const auto& fn = functions[fidx];
+        const int32_t slot = lookup_fast_slot(fn, iid);
+        if (slot >= 0 && (size_t)slot < fn.instructions.size() &&
+            fn.instructions[(size_t)slot].inst_id == iid)
         {
-            *out = fn.instructions[iit->second];
+            *out = fn.instructions[(size_t)slot];
             return true;
         }
-        for (const auto& ins : fn.instructions) {
-            if (ins.inst_id == iid) {
-                *out = ins;
-                return true;
-            }
-        }
-        return false;
-    }
-    for (const auto& fn : functions) {
-        if (fn.func_id != fid)
-            continue;
         for (const auto& ins : fn.instructions) {
             if (ins.inst_id == iid) {
                 *out = ins;
@@ -1647,8 +1665,58 @@ static uint16_t expand_cc_opcode(ZydisMnemonic mn) {
     return (uint16_t)((0x80 + cc[idx]) << 8 | 0x0F);
 }
 bool obfuscator::widen_short_branches(function_t* fn) {
+    // Fast single-pass widening: every non-jcxz rel8 branch inside or leaving
+    // a relocated function must become rel32 (patch_vmcode overwrites final rel32).
+    // Only recompute linear relocated_address if a rare J*CXZ instruction exists.
+    bool has_jcxz = false;
+    for (const auto& ins : fn->instructions) {
+        const auto mn = ins.zyinstr.info.mnemonic;
+        if (mn == ZYDIS_MNEMONIC_JRCXZ || mn == ZYDIS_MNEMONIC_JCXZ || mn == ZYDIS_MNEMONIC_JECXZ) {
+            has_jcxz = true;
+            break;
+        }
+    }
+
+    if (!has_jcxz) {
+        for (auto& ins : fn->instructions) {
+            if (!ins.isjmpcall || ins.relative.target_inst_id == -1 || ins.relative.size != 8)
+                continue;
+            if (ins.relative.target_func_id == fn->func_id) {
+                const int32_t slot = lookup_fast_slot(*fn, ins.relative.target_inst_id);
+                if (slot < 0 || (size_t)slot >= fn->instructions.size())
+                    continue;
+            } else {
+                const size_t fidx = find_func_idx(ins.relative.target_func_id);
+                if (fidx >= functions.size() || functions[fidx].has_jumptables)
+                    continue;
+            }
+            if (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
+                ins.raw_bytes = { 0xE9, 0,0,0,0 };
+                ins.reload();
+            } else {
+                uint16_t op = expand_cc_opcode(ins.zyinstr.info.mnemonic);
+                if (!op) {
+                    println("[warn] widen: cannot expand %s in '%s' — skipped",
+                           ZydisMnemonicGetString(ins.zyinstr.info.mnemonic),
+                           fn->name.c_str());
+                    continue;
+                }
+                ins.raw_bytes.resize(6);
+                *(uint16_t*)(ins.raw_bytes.data()) = op;
+                *(int32_t*)(&ins.raw_bytes[2]) = 0;
+                ins.reload();
+            }
+        }
+        return true;
+    }
+
     static constexpr int kMaxPasses = 8192;
     for (int pass = 0; pass < kMaxPasses; ++pass) {
+        uint64_t tmp_off = 0;
+        for (auto& ins : fn->instructions) {
+            ins.relocated_address = 0x10000000ULL + tmp_off;
+            tmp_off += ins.zyinstr.info.length;
+        }
         bool any_widened = false;
         for (auto it = fn->instructions.begin();
              it != fn->instructions.end(); ++it)
@@ -1663,19 +1731,18 @@ bool obfuscator::widen_short_branches(function_t* fn) {
                             it->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JECXZ);
             bool must_widen = true;
             if (it->relative.target_func_id == fn->func_id) {
-                auto iit = fn->fast_inst_lut.find(it->relative.target_inst_id);
-                if (iit == fn->fast_inst_lut.end() || iit->second >= fn->instructions.size())
+                const int32_t slot = lookup_fast_slot(*fn, it->relative.target_inst_id);
+                if (slot < 0 || (size_t)slot >= fn->instructions.size())
                     continue;
-                const auto& tgt = fn->instructions[iit->second];
+                const auto& tgt = fn->instructions[(size_t)slot];
                 dist = (int64_t)tgt.relocated_address
                      - (int64_t)it->relocated_address
                      - (int64_t)it->zyinstr.info.length;
                 if (is_jcxz && dist >= -128 && dist <= 127)
                     must_widen = false;
             } else {
-                auto fit = func_id_to_idx.find(it->relative.target_func_id);
-                if (fit == func_id_to_idx.end() || fit->second >= functions.size() ||
-                    functions[fit->second].has_jumptables)
+                const size_t fidx = find_func_idx(it->relative.target_func_id);
+                if (fidx >= functions.size() || functions[fidx].has_jumptables)
                     continue;
             }
             if (!must_widen)
@@ -1684,8 +1751,6 @@ bool obfuscator::widen_short_branches(function_t* fn) {
                 it->raw_bytes = { 0xE9, 0,0,0,0 };
                 *(int32_t*)(&it->raw_bytes[1]) = (int32_t)dist;
                 it->reload();
-                for (auto jt = it + 1; jt != fn->instructions.end(); ++jt)
-                    jt->relocated_address += 3;
                 any_widened = true;
             } else {
                 uint16_t op = expand_cc_opcode(it->zyinstr.info.mnemonic);
@@ -1703,12 +1768,10 @@ bool obfuscator::widen_short_branches(function_t* fn) {
                     short_bytes.push_back(0xE3);
                     short_bytes.push_back(0x02);
                     size_t    idx       = distance(fn->instructions.begin(), it);
-                    uint64_t  orig_addr = it->relocated_address;
                     int       tgt_iid   = it->relative.target_inst_id;
                     int       tgt_fid   = it->relative.target_func_id;
                     int       fid       = it->func_id;
                     int       orig_iid  = it->inst_id;
-                    uint32_t  growth    = (uint32_t)(short_bytes.size() + 2 + 5) - orig_len;
                     instruction_t ins_short, ins_skip, ins_long;
                     ins_short.load(fid, short_bytes);
                     ins_short.inst_id      = orig_iid;
@@ -1725,14 +1788,10 @@ bool obfuscator::widen_short_branches(function_t* fn) {
                     ins_long.relative.offset            = 1;
                     ins_long.relative.size              = 32;
                     fn->instructions.erase(fn->instructions.begin() + (ptrdiff_t)idx);
-                    fn->instructions.insert(fn->instructions.begin() + (ptrdiff_t)idx + 0, ins_short);
-                    fn->instructions.insert(fn->instructions.begin() + (ptrdiff_t)idx + 1, ins_skip);
-                    fn->instructions.insert(fn->instructions.begin() + (ptrdiff_t)idx + 2, ins_long);
-                    fn->instructions[idx + 0].relocated_address = orig_addr;
-                    fn->instructions[idx + 1].relocated_address = orig_addr + (uint32_t)short_bytes.size();
-                    fn->instructions[idx + 2].relocated_address = orig_addr + (uint32_t)short_bytes.size() + 2;
-                    for (size_t j = idx + 3; j < fn->instructions.size(); ++j)
-                        fn->instructions[j].relocated_address += growth;
+                    instruction_t repl[3] = { move(ins_short), move(ins_skip), move(ins_long) };
+                    fn->instructions.insert(fn->instructions.begin() + (ptrdiff_t)idx,
+                                            make_move_iterator(begin(repl)),
+                                            make_move_iterator(end(repl)));
                     rebuild_fast_lookup(*fn);
                     it = fn->instructions.begin() + (ptrdiff_t)idx + 2;
                     any_widened = true;
@@ -1742,8 +1801,6 @@ bool obfuscator::widen_short_branches(function_t* fn) {
                 *(uint16_t*)(it->raw_bytes.data()) = op;
                 *(int32_t*)(&it->raw_bytes[2]) = (int32_t)dist;
                 it->reload();
-                for (auto jt = it + 1; jt != fn->instructions.end(); ++jt)
-                    jt->relocated_address += 4;
                 any_widened = true;
             }
         }
@@ -1759,6 +1816,10 @@ bool obfuscator::fixup_all_branches() {
 }
 bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
     assign_vmoffsets(sec);
+    sort(cross_target_offs.begin(), cross_target_offs.end(),
+         [](const pair<int32_t, cross_target_t>& a, const pair<int32_t, cross_target_t>& b) {
+             return a.first < b.first;
+         });
     auto write_disp_mem = [](uint8_t* ptr, uint32_t width, int64_t disp) -> bool {
         switch (width) {
             case 8:  *(int8_t* )ptr = (int8_t )disp; return true;
@@ -1791,11 +1852,12 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
             const uint64_t ins_va = fn.reloc_base_va + cr.code_off;
             uint8_t* const disp_ptr = dst + cr.code_off + cr.rel_off;
             const bool isjmpcall = (cr.flags & 1u) != 0;
+            const bool has_tid   = (cr.flags & 8u) != 0;
             int64_t new_disp = 0;
 
             if (isjmpcall) {
-                if (cr.target_inst_id == -1) {
-                    uint64_t orig_ea = cr.orig_runtime_address + cr.len;
+                if (!has_tid) {
+                    uint64_t orig_ea = cr.addr + cr.len;
                     switch (cr.rel_size) {
                         case 8:  orig_ea += (int64_t)*(const int8_t* )disp_ptr; break;
                         case 16: orig_ea += (int64_t)*(const int16_t*)disp_ptr; break;
@@ -1812,12 +1874,15 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
                             ? fn.first_runtime_va
                             : (fn.reloc_base_va + cr.tgt_byte_off);
                     } else {
-                        auto cit = cross_target_offs.find(cr.target_inst_id);
-                        if (cit != cross_target_offs.end()) {
-                            auto fit = func_id_to_idx.find(cit->second.func_id);
-                            if (fit == func_id_to_idx.end() || fit->second >= functions.size())
+                        auto cit = lower_bound(cross_target_offs.begin(), cross_target_offs.end(), cr.ext.inst_id,
+                                               [](const pair<int32_t, cross_target_t>& kv, int32_t id) {
+                                                   return kv.first < id;
+                                               });
+                        if (cit != cross_target_offs.end() && cit->first == cr.ext.inst_id) {
+                            const size_t tfi = find_func_idx(cit->second.func_id);
+                            if (tfi >= functions.size())
                                 continue;
-                            const auto& tfn = functions[fit->second];
+                            const auto& tfn = functions[tfi];
                             tgt_is_first = cit->second.is_first;
                             if (cr.rel_size == 32 && tgt_is_first) {
                                 tgt_va = tfn.first_runtime_va;
@@ -1827,11 +1892,11 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
                                 continue;
                             }
                         } else {
-                            auto fit = func_id_to_idx.find(cr.target_func_id);
-                            if (fit == func_id_to_idx.end() || fit->second >= functions.size())
+                            const size_t tfi = find_func_idx(cr.ext.func_id);
+                            if (tfi >= functions.size())
                                 continue;
-                            const auto& tfn = functions[fit->second];
-                            if (cr.rel_size == 32 && cr.target_inst_id == tfn.first_inst_id &&
+                            const auto& tfn = functions[tfi];
+                            if (cr.rel_size == 32 && cr.ext.inst_id == tfn.first_inst_id &&
                                 tfn.first_runtime_va != 0)
                             {
                                 tgt_is_first = true;
@@ -1853,13 +1918,13 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
                                    (long long)new_disp,
                                    (unsigned long long)computed_target,
                                    (unsigned long long)tgt_va,
-                                   cr.target_func_id, cr.target_inst_id);
+                                   cr.ext.func_id, cr.ext.inst_id);
                             fflush(stdout);
                         }
                     }
                 }
             } else {
-                new_disp = (int64_t)(cr.location_of_data - ins_va - cr.len);
+                new_disp = (int64_t)(cr.addr - ins_va - cr.len);
             }
 
             write_disp_mem(disp_ptr, cr.rel_size, new_disp);
@@ -1868,8 +1933,8 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
         vector<uint8_t>().swap(fn.compacted_code);
         vector<compact_reloc_t>().swap(fn.compacted_relocs);
     }
-    unordered_set<int>().swap(cross_target_iids);
-    unordered_map<int, cross_target_t>().swap(cross_target_offs);
+    vector<int32_t>().swap(cross_target_iids);
+    vector<pair<int32_t, cross_target_t>>().swap(cross_target_offs);
     return true;
 }
 void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
@@ -2038,10 +2103,9 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
         dbg_log("[dbg] PE headers sanitized:\n");
         dbg_log("       FileHeader.Characteristics now: 0x%04X (IMAGE_FILE_SYSTEM cleared)\n",
                fh->Characteristics);
-        dbg_log("       DllCharacteristics now:         0x%04X (DYNAMIC_BASE + HIGH_ENTROPY_VA + GUARD_CF cleared)\n",
+        dbg_log("       DllCharacteristics now:         0x%04X (GUARD_CF cleared, ASLR preserved)\n",
                opt->DllCharacteristics);
         dbg_log("       SizeOfHeaders:                  0x%08X\n", opt->SizeOfHeaders);
-        dbg_log("       .reloc dir zeroed (no relocation pass)\n");
         fflush(stdout);
     }
     auto* txt  = pe->section(".text");
@@ -2311,7 +2375,7 @@ void obfuscator::run_semantic_scan() {
         int         consts   = 0;
     };
     vector<FnStat> fn_stats;
-    fn_stats.reserve(functions.size());
+    fn_stats.reserve(6);
     auto t_start = chrono::high_resolution_clock::now();
     for (auto& fn : functions) {
         if (fn.size > 32768) { ++n_skip; ++n_cfg_large; continue; }
@@ -2343,7 +2407,7 @@ void obfuscator::run_semantic_scan() {
         }
         int callees = 0;
         for (const auto& pi : fn.pre_insns) {
-            ZydisDisassembledInstruction z{};
+            DecodedInsn z{};
             if (fast_decode_insn(txt_base + fn.offset + pi.off_in_fn, pi.len,
                                  base_rva + pi.off_in_fn, z) &&
                 z.info.mnemonic == ZYDIS_MNEMONIC_CALL) {
@@ -2351,9 +2415,15 @@ void obfuscator::run_semantic_scan() {
             }
         }
         total_callsites += callees;
-        fn_stats.push_back({ fn.name,
-                             (uint64_t)sec->VirtualAddress + fn.offset,
-                             nb, fa.total_instrs, callees, fa.crypto_count });
+        if (fn_stats.size() < 5u || nb > fn_stats.back().blocks) {
+            fn_stats.push_back({ fn.name,
+                                 (uint64_t)sec->VirtualAddress + fn.offset,
+                                 nb, fa.total_instrs, callees, fa.crypto_count });
+            sort(fn_stats.begin(), fn_stats.end(),
+                 [](const FnStat& a, const FnStat& b) { return a.blocks > b.blocks; });
+            if (fn_stats.size() > 5u)
+                fn_stats.pop_back();
+        }
         ++n_ok;
     }
     auto t_end   = chrono::high_resolution_clock::now();
@@ -2376,8 +2446,6 @@ void obfuscator::run_semantic_scan() {
     println("  Crypto constants:       %d",   total_consts);
     println("  Call sites:             %d",   total_callsites);
     println("  Total wall time:        %.2f ms\n", ms);
-    sort(fn_stats.begin(), fn_stats.end(),
-              [](const FnStat& a, const FnStat& b){ return a.blocks > b.blocks; });
     println("Top 5 largest functions:");
     for (int i = 0; i < min(5, (int)fn_stats.size()); ++i) {
         auto& fs = fn_stats[i];
@@ -2428,50 +2496,36 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
     const uint32_t ep_text_off = ep_in_text ? (original_ep_rva - text_sec->VirtualAddress) : 0;
     bool ep_focus_announced = false;
     bool ep_function_found = false;
-    int cnt_cff             = 0;
-    int cnt_opaque          = 0;
-    int cnt_dead            = 0;
-    int cnt_fake_dep        = 0;
-    int cnt_fake_call_graph = 0;
-    int cnt_fake_ctrl       = 0;
-    int cnt_reg_pressure    = 0;
-    int cnt_loop_obf        = 0;
-    int cnt_data_corrupt    = 0;
-    int cnt_dead_aa         = 0;
-    int cnt_mov             = 0;
-    int cnt_add             = 0;
-    int cnt_sub             = 0;
-    int cnt_neg             = 0;
-    int cnt_not             = 0;
-    int cnt_incdec          = 0;
-    int cnt_xor             = 0;
-    int cnt_and             = 0;
-    int cnt_or              = 0;
-    int cnt_mba_ops         = 0;
-    int cnt_vm_ops          = 0;
-    int cnt_lea             = 0;
-    int cnt_reg_rand        = 0;
-    int cnt_junk            = 0;
-    int cnt_widen           = 0;
-    int cnt_ff              = 0;
-    int cnt_mem_fence       = 0;
-    int cnt_integrity       = 0;
-    int cnt_timing          = 0;
-    int cnt_canary          = 0;
-    int cnt_cfi             = 0;
-    int cnt_anti_patch      = 0;
-    int cnt_poly_inst       = 0;
-    int cnt_anti_disasm     = 0;
-    int cnt_push_expand     = 0;
-    int cnt_pop_expand      = 0;
-    int cnt_shuffle         = 0;
-    int cnt_junk_splice     = 0;
-    int cnt_interleave      = 0;
-    int cnt_cmov            = 0;
-    int cnt_division_opaque = 0;
-    int cnt_advanced_opaque = 0;
-    int cnt_branch_poison   = 0;
-    int cnt_fns_done        = 0;
+    struct FnWorkStats {
+        int cff = 0, opaque = 0, dead = 0, fake_dep = 0, fake_cg = 0, fake_ctrl = 0;
+        int reg_pressure = 0, loop_obf = 0, data_corrupt = 0, dead_aa = 0;
+        int mov = 0, add = 0, sub = 0, neg = 0, not_ = 0, incdec = 0;
+        int xor_ = 0, and_ = 0, or_ = 0, mba = 0, vm = 0, lea = 0, reg_rand = 0;
+        int junk = 0, widen = 0, ff = 0, mem_fence = 0, integrity = 0, timing = 0;
+        int canary = 0, cfi = 0, anti_patch = 0, poly = 0, anti_disasm = 0;
+        int push_exp = 0, pop_exp = 0, shuffle = 0, junk_splice = 0, interleave = 0;
+        int cmov = 0, div_opaque = 0, adv_opaque = 0, branch_poison = 0;
+        void add_from(const FnWorkStats& s) {
+            cff += s.cff; opaque += s.opaque; dead += s.dead;
+            fake_dep += s.fake_dep; fake_cg += s.fake_cg; fake_ctrl += s.fake_ctrl;
+            reg_pressure += s.reg_pressure; loop_obf += s.loop_obf;
+            data_corrupt += s.data_corrupt; dead_aa += s.dead_aa;
+            mov += s.mov; add += s.add; sub += s.sub; neg += s.neg;
+            not_ += s.not_; incdec += s.incdec; xor_ += s.xor_;
+            and_ += s.and_; or_ += s.or_; mba += s.mba; vm += s.vm;
+            lea += s.lea; reg_rand += s.reg_rand; junk += s.junk;
+            widen += s.widen; ff += s.ff; mem_fence += s.mem_fence;
+            integrity += s.integrity; timing += s.timing; canary += s.canary;
+            cfi += s.cfi; anti_patch += s.anti_patch; poly += s.poly;
+            anti_disasm += s.anti_disasm; push_exp += s.push_exp;
+            pop_exp += s.pop_exp; shuffle += s.shuffle;
+            junk_splice += s.junk_splice; interleave += s.interleave;
+            cmov += s.cmov; div_opaque += s.div_opaque;
+            adv_opaque += s.adv_opaque; branch_poison += s.branch_poison;
+        }
+    };
+    FnWorkStats total_stats{};
+    int cnt_fns_done = 0;
 
     auto is_targeted_vm_fn = [](const string& nm) -> bool {
         if (nm == "main" || nm == "wmain" ||
@@ -2494,128 +2548,25 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
             work_indices.push_back(fi);
     }
 
-    struct FnWorkSlot {
-        vector<pair<int, cross_target_t>> local_cross;
-        int cff = 0, opaque = 0, dead = 0, fake_dep = 0, fake_cg = 0, fake_ctrl = 0;
-        int reg_pressure = 0, loop_obf = 0, data_corrupt = 0, dead_aa = 0;
-        int mov = 0, add = 0, sub = 0, neg = 0, not_ = 0, incdec = 0;
-        int xor_ = 0, and_ = 0, or_ = 0, mba = 0, vm = 0, lea = 0, reg_rand = 0;
-        int junk = 0, widen = 0, ff = 0, mem_fence = 0, integrity = 0, timing = 0;
-        int canary = 0, cfi = 0, anti_patch = 0, poly = 0, anti_disasm = 0;
-        int push_exp = 0, pop_exp = 0, shuffle = 0, junk_splice = 0, interleave = 0;
-        int cmov = 0, div_opaque = 0, adv_opaque = 0, branch_poison = 0;
-        int ep_block_id = -1, ep_focus_cnt = -1;
-        bool ep_found = false;
-        bool failed = false;
-        string fail_phase;
-        string fail_msg;
-        atomic<bool> done{false};
+    auto fn_priority = [&](size_t fi) -> uint64_t {
+        const auto& fn = functions[fi];
+        const bool is_ep = ep_in_text &&
+            fn.offset <= ep_text_off && ep_text_off < (fn.offset + fn.size);
+        const bool is_tgt = is_ep || is_targeted_vm_fn(fn.name);
+        return (is_tgt ? (1ULL << 60) : 0ULL) | (uint64_t)fn.pre_insns.size();
     };
+    sort(work_indices.begin(), work_indices.end(),
+         [&](size_t a, size_t b) { return fn_priority(a) > fn_priority(b); });
 
     const size_t total_work = work_indices.size();
-    vector<FnWorkSlot> slots(total_work);
     vector<size_t> failed_or_skipped;
     atomic<size_t> next_k{0};
-    atomic<size_t> commit_k{0};
     atomic<uint32_t> approx_consumed{0};
     uint32_t textx_consumed = 0;
     uint8_t* const textx_base = (sec_code && pe->buffer())
         ? (pe->buffer()->data() + sec_code->VirtualAddress)
         : nullptr;
     mutex commit_mtx;
-
-    auto drain_commits = [&]() {
-        lock_guard<mutex> lk(commit_mtx);
-        while (commit_k.load(memory_order_relaxed) < total_work) {
-            const size_t ck = commit_k.load(memory_order_relaxed);
-            auto& sl = slots[ck];
-            if (!sl.done.load(memory_order_acquire))
-                break;
-            const size_t fi = work_indices[ck];
-            auto& fn = functions[fi];
-            if (!sl.failed && !fn.compacted_code.empty()) {
-                if (textx_base && (uint64_t)textx_consumed + fn.compacted_size <= (uint64_t)textx_cap) {
-                    uint8_t* dst = textx_base + textx_consumed;
-                    memcpy(dst, fn.compacted_code.data(), fn.compacted_code.size());
-                    fn.reloc_base_va = (uint64_t)dst;
-                    textx_consumed += fn.compacted_size;
-                    approx_consumed.store(textx_consumed, memory_order_relaxed);
-
-                    for (const auto& kv : sl.local_cross)
-                        cross_target_offs.emplace(kv.first, kv.second);
-
-                    ++cnt_fns_done;
-                    if (cnt_fns_done <= 3 || (cnt_fns_done % progress_interval) == 0) {
-                        dbg_log("[dbg] obf progress: fn %d/%zu '%s' (%u bytes)\n",
-                            cnt_fns_done, total_work, fn.name.c_str(), fn.compacted_size);
-                    }
-                    if (sl.ep_found) {
-                        ep_function_found = true;
-                        if (!ep_focus_announced && sl.ep_focus_cnt >= 0) {
-                            dbg_log("[EP-FOCUS] fn='%s' ep_rva=0x%08X block=%d focus_blocks=%d\n",
-                                fn.name.c_str(), original_ep_rva, sl.ep_block_id, sl.ep_focus_cnt);
-                            ep_focus_announced = true;
-                        }
-                    }
-
-                    cnt_cff             += sl.cff;
-                    cnt_opaque          += sl.opaque;
-                    cnt_dead            += sl.dead;
-                    cnt_fake_dep        += sl.fake_dep;
-                    cnt_fake_call_graph += sl.fake_cg;
-                    cnt_fake_ctrl       += sl.fake_ctrl;
-                    cnt_reg_pressure    += sl.reg_pressure;
-                    cnt_loop_obf        += sl.loop_obf;
-                    cnt_data_corrupt    += sl.data_corrupt;
-                    cnt_dead_aa         += sl.dead_aa;
-                    cnt_mov             += sl.mov;
-                    cnt_add             += sl.add;
-                    cnt_sub             += sl.sub;
-                    cnt_neg             += sl.neg;
-                    cnt_not             += sl.not_;
-                    cnt_incdec          += sl.incdec;
-                    cnt_xor             += sl.xor_;
-                    cnt_and             += sl.and_;
-                    cnt_or              += sl.or_;
-                    cnt_mba_ops         += sl.mba;
-                    cnt_vm_ops          += sl.vm;
-                    cnt_lea             += sl.lea;
-                    cnt_reg_rand        += sl.reg_rand;
-                    cnt_junk            += sl.junk;
-                    cnt_widen           += sl.widen;
-                    cnt_ff              += sl.ff;
-                    cnt_mem_fence       += sl.mem_fence;
-                    cnt_integrity       += sl.integrity;
-                    cnt_timing          += sl.timing;
-                    cnt_canary          += sl.canary;
-                    cnt_cfi             += sl.cfi;
-                    cnt_anti_patch      += sl.anti_patch;
-                    cnt_poly_inst       += sl.poly;
-                    cnt_anti_disasm     += sl.anti_disasm;
-                    cnt_push_expand     += sl.push_exp;
-                    cnt_pop_expand      += sl.pop_exp;
-                    cnt_shuffle         += sl.shuffle;
-                    cnt_junk_splice     += sl.junk_splice;
-                    cnt_interleave      += sl.interleave;
-                    cnt_cmov            += sl.cmov;
-                    cnt_division_opaque += sl.div_opaque;
-                    cnt_advanced_opaque += sl.adv_opaque;
-                    cnt_branch_poison   += sl.branch_poison;
-                } else {
-                    failed_or_skipped.push_back(fi);
-                }
-            } else {
-                if (!sl.fail_msg.empty()) {
-                    dbg_log("[warn] obfuscation exception in fn '%s' phase=%s: %s\n",
-                        fn.name.c_str(), sl.fail_phase.c_str(), sl.fail_msg.c_str());
-                }
-                failed_or_skipped.push_back(fi);
-            }
-            vector<uint8_t>().swap(fn.compacted_code);
-            vector<pair<int, cross_target_t>>().swap(sl.local_cross);
-            commit_k.store(ck + 1u, memory_order_release);
-        }
-    };
 
     auto worker_main = [&]() {
         _set_se_translator([](unsigned int code, EXCEPTION_POINTERS* ep) {
@@ -2629,27 +2580,23 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
             throw runtime_error(buf);
         });
 
+        vector<pair<int, cross_target_t>> local_cross;
+        local_cross.reserve(16);
+
         while (true) {
             const size_t k = next_k.fetch_add(1u, memory_order_relaxed);
             if (k >= total_work)
                 break;
 
-            while (k > commit_k.load(memory_order_acquire) + 256u) {
-                drain_commits();
-                this_thread::yield();
-            }
-
             const size_t fi = work_indices[k];
             auto func = functions.begin() + (ptrdiff_t)fi;
-            auto& slot = slots[k];
 
             if (textx_cap > 0 &&
                 (uint64_t)approx_consumed.load(memory_order_relaxed) + func->size + 4096u > (textx_cap * 97u) / 100u)
             {
                 vector<pre_insn_t>().swap(func->pre_insns);
-                slot.failed = true;
-                slot.done.store(true, memory_order_release);
-                drain_commits();
+                lock_guard<mutex> lk(commit_mtx);
+                failed_or_skipped.push_back(fi);
                 continue;
             }
             const bool budget_light = (textx_cap > 0 &&
@@ -2657,12 +2604,12 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
 
             const char* phase = "rehydrate";
             if (!rehydrate_function(*func)) {
-                slot.failed = true;
-                slot.done.store(true, memory_order_release);
-                drain_commits();
+                lock_guard<mutex> lk(commit_mtx);
+                failed_or_skipped.push_back(fi);
                 continue;
             }
 
+            FnWorkStats slot{};
             int& cnt_cff             = slot.cff;
             int& cnt_opaque          = slot.opaque;
             int& cnt_dead            = slot.dead;
@@ -2707,6 +2654,12 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
             int& cnt_advanced_opaque = slot.adv_opaque;
             int& cnt_branch_poison   = slot.branch_poison;
 
+            int ep_block_id = -1, ep_focus_cnt = -1;
+            bool ep_found = false;
+            bool failed = false;
+            string fail_phase, fail_msg;
+            local_cross.clear();
+
             try {
                 const uint64_t buf_base    = (uint64_t)pe->buffer()->data();
                 const uint64_t fn_va_start = text_sec
@@ -2736,9 +2689,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
                     func->offset <= ep_text_off &&
                     ep_text_off < (func->offset + func->size);
                 if (is_ep_function)
-                    slot.ep_found = true;
+                    ep_found = true;
 
-                int ep_block_id = -1;
                 unordered_set<int> ep_focus_blocks;
                 if (is_ep_function && fa) {
                     const InstrInfo* ep_ii = fa->get(original_ep_rva);
@@ -2751,14 +2703,13 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
                                     ep_focus_blocks.insert(succ);
                             }
                         }
-                        slot.ep_block_id  = ep_block_id;
-                        slot.ep_focus_cnt = (int)ep_focus_blocks.size();
+                        ep_focus_cnt = (int)ep_focus_blocks.size();
                     }
                 }
 
-            bool complex_fn = false;
-            if (fa && (int)fa->blocks.size() > 60)
-                complex_fn = true;
+            const bool targeted_fn = is_ep_function || is_targeted_vm_fn(func->name);
+            bool complex_fn = (fa && (int)fa->blocks.size() > 60) ||
+                              (!targeted_fn && func->instructions.size() > 1500u);
 
             // 1. Control-flow flattening runs first while instruction slots match FuncAnalysis 1:1.
             phase = "cff";
@@ -2808,6 +2759,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
             // 4. Single-replacement instruction mutation loop (never stacks replacements on one slot).
             phase = "mutation_loop";
             if (!complex_fn) {
+                int fn_vm_sites = 0;
+                const int fn_vm_cap = targeted_fn ? 64 : 6;
                 for (auto ins = func->instructions.begin();
                      ins != func->instructions.end(); ++ins)
                 {
@@ -2816,6 +2769,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
                     if (func->prolog_size > 0 && (ins->runtime_address - fn_va_start) < func->prolog_size)
                         continue;
 
+                    const bool cap_heavy = !targeted_fn && func->instructions.size() > 6000u;
                     const auto mnem = ins->zyinstr.info.mnemonic;
                     const bool fragile_point =
                         mnem == ZYDIS_MNEMONIC_CALL  || mnem == ZYDIS_MNEMONIC_JMP ||
@@ -2829,7 +2783,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
 
                     // At most one insert-before gadget per original non-head instruction.
                     bool inserted_before = false;
-                    if (!budget_light && !is_block_head && !fragile_point) {
+                    if (!budget_light && !cap_heavy && !is_block_head && !fragile_point) {
                         if (!inserted_before && func->antidisassembly && !ins->isjmpcall &&
                             ins->raw_bytes[0] == 0xFF && mangle_ff(func, ins)) {
                             ++cnt_ff; inserted_before = true;
@@ -2900,9 +2854,11 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
                     }
 
                     // At most one instruction-replacement or expansion pass per original instruction.
-                    if (!budget_light && func->mutateobf && !func->is_virtualized && OBF_GATE(12)) {
+                    if (!budget_light && func->mutateobf && !func->is_virtualized &&
+                        fn_vm_sites < fn_vm_cap && OBF_GATE(12)) {
                         if (vm_virtualize_sequence(func, ins)) {
                             ++cnt_vm_ops;
+                            ++fn_vm_sites;
                             continue;
                         }
                     }
@@ -3042,14 +2998,9 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
             }
             set_active_fa(nullptr, -1);
 
-            // 8. Assign local offsets, build intra-function LUT, and widen rel8 branches.
+            // 8. Build intra-function LUT and widen rel8 branches in a single pass.
             phase = "widen_branches";
             {
-                uint64_t tmp_off = 0;
-                for (auto& ins : func->instructions) {
-                    ins.relocated_address = 0x10000000ULL + tmp_off;
-                    tmp_off += ins.zyinstr.info.length;
-                }
                 rebuild_fast_lookup(*func);
                 if (!widen_short_branches(&*func))
                     throw runtime_error("widen_short_branches failed");
@@ -3129,36 +3080,72 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
                 }
             }
 
-            // 10. Serialize finalized machine bytes and free instruction_t memory.
+            // 10. Serialize finalized machine bytes and free instruction_t memory immediately.
             phase = "compact";
-            compact_function(*func, slot.local_cross);
+            compact_function(*func, local_cross);
         } catch (const exception& ex) {
             set_active_fa(nullptr, -1);
             vector<pre_insn_t>().swap(func->pre_insns);
             vector<instruction_t>().swap(func->instructions);
             vector<uint8_t>().swap(func->compacted_code);
             vector<compact_reloc_t>().swap(func->compacted_relocs);
-            unordered_map<int, size_t>().swap(func->fast_inst_lut);
+            vector<pair<int32_t, uint32_t>>().swap(func->fast_inst_lut);
             func->compacted_size = 0;
             func->reloc_base_va = 0;
-            slot.failed = true;
-            slot.fail_phase = phase;
-            slot.fail_msg = ex.what();
+            failed = true;
+            fail_phase = phase;
+            fail_msg = ex.what();
         } catch (...) {
             set_active_fa(nullptr, -1);
             vector<pre_insn_t>().swap(func->pre_insns);
             vector<instruction_t>().swap(func->instructions);
             vector<uint8_t>().swap(func->compacted_code);
             vector<compact_reloc_t>().swap(func->compacted_relocs);
-            unordered_map<int, size_t>().swap(func->fast_inst_lut);
+            vector<pair<int32_t, uint32_t>>().swap(func->fast_inst_lut);
             func->compacted_size = 0;
             func->reloc_base_va = 0;
-            slot.failed = true;
-            slot.fail_phase = phase;
-            slot.fail_msg = "unknown";
+            failed = true;
+            fail_phase = phase;
+            fail_msg = "unknown";
         }
-        slot.done.store(true, memory_order_release);
-        drain_commits();
+        {
+            lock_guard<mutex> lk(commit_mtx);
+            if (!failed && !func->compacted_code.empty() &&
+                textx_base && (uint64_t)textx_consumed + func->compacted_size <= (uint64_t)textx_cap)
+            {
+                uint8_t* dst = textx_base + textx_consumed;
+                memcpy(dst, func->compacted_code.data(), func->compacted_code.size());
+                func->reloc_base_va = (uint64_t)dst;
+                textx_consumed += func->compacted_size;
+                approx_consumed.store(textx_consumed, memory_order_relaxed);
+
+                for (const auto& kv : local_cross)
+                    cross_target_offs.push_back(kv);
+
+                ++cnt_fns_done;
+                if (cnt_fns_done <= 3 || (cnt_fns_done % progress_interval) == 0) {
+                    dbg_log("[dbg] obf progress: fn %d/%zu '%s' (%u bytes)\n",
+                        cnt_fns_done, total_work, func->name.c_str(), func->compacted_size);
+                }
+                if (ep_found) {
+                    ep_function_found = true;
+                    if (!ep_focus_announced && ep_focus_cnt >= 0) {
+                        dbg_log("[EP-FOCUS] fn='%s' ep_rva=0x%08X block=%d focus_blocks=%d\n",
+                            func->name.c_str(), original_ep_rva, ep_block_id, ep_focus_cnt);
+                        ep_focus_announced = true;
+                    }
+                }
+
+                total_stats.add_from(slot);
+            } else {
+                if (!fail_msg.empty()) {
+                    dbg_log("[warn] obfuscation exception in fn '%s' phase=%s: %s\n",
+                        func->name.c_str(), fail_phase.c_str(), fail_msg.c_str());
+                }
+                failed_or_skipped.push_back(fi);
+            }
+            vector<uint8_t>().swap(func->compacted_code);
+        }
         }
     };
 
@@ -3177,7 +3164,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
         for (auto& wt : workers)
             wt.join();
     }
-    drain_commits();
+    vector<int32_t>().swap(cross_target_iids);
 
     for (size_t fi : failed_or_skipped) {
         auto& fn = functions[fi];
@@ -3188,7 +3175,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
         vector<instruction_t>().swap(fn.instructions);
         vector<uint8_t>().swap(fn.compacted_code);
         vector<compact_reloc_t>().swap(fn.compacted_relocs);
-        unordered_map<int, size_t>().swap(fn.fast_inst_lut);
+        vector<pair<int32_t, uint32_t>>().swap(fn.fast_inst_lut);
     }
     total_size_used = textx_consumed;
 
@@ -3196,7 +3183,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
     fflush(stdout);
     dbg_log("[EP-FOCUS] ep_rva=0x%08X in_text=%d func_found=%d\n",
         original_ep_rva, ep_in_text ? 1 : 0, ep_function_found ? 1 : 0);
-    dbg_log("[dbg] shuffle_basic_blocks: %d functions shuffled\n", cnt_shuffle);
+    dbg_log("[dbg] shuffle_basic_blocks: %d functions shuffled\n", total_stats.shuffle);
 
     println("\njoined");
     if (!fixup_all_branches())
@@ -3241,49 +3228,49 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
     }
     dbg_log("\n=== Obfuscation Summary ===\n");
     dbg_log("  Functions processed:      %d\n", cnt_fns_done);
-    dbg_log("  CFF applied:              %d\n", cnt_cff);
-    dbg_log("  Block shuffles:           %d\n", cnt_shuffle);
-    dbg_log("  VM virtualized ops:       %d\n", cnt_vm_ops);
-    dbg_log("  MBA operations:           %d\n", cnt_mba_ops);
-    dbg_log("  MOV manglings:            %d\n", cnt_mov);
-    dbg_log("  LEA manglings:            %d\n", cnt_lea);
-    dbg_log("  ADD manglings:            %d\n", cnt_add);
-    dbg_log("  SUB manglings:            %d\n", cnt_sub);
-    dbg_log("  NEG manglings:            %d\n", cnt_neg);
-    dbg_log("  NOT manglings:            %d\n", cnt_not);
-    dbg_log("  INC/DEC manglings:        %d\n", cnt_incdec);
-    dbg_log("  XOR manglings:            %d\n", cnt_xor);
-    dbg_log("  AND manglings:            %d\n", cnt_and);
-    dbg_log("  OR  manglings:            %d\n", cnt_or);
-    dbg_log("  PUSH expansions:          %d\n", cnt_push_expand);
-    dbg_log("  POP  expansions:          %d\n", cnt_pop_expand);
-    dbg_log("  Register randomizations:  %d\n", cnt_reg_rand);
-    dbg_log("  Opaque predicates:        %d\n", cnt_opaque);
-    dbg_log("  Division opaque:          %d\n", cnt_division_opaque);
-    dbg_log("  Advanced opaque:          %d\n", cnt_advanced_opaque);
-    dbg_log("  Dead injections:          %d\n", cnt_dead);
-    dbg_log("  Fake dependency inj:      %d\n", cnt_fake_dep);
-    dbg_log("  Fake call graph inj:      %d\n", cnt_fake_call_graph);
-    dbg_log("  Fake ctrl dependence:     %d\n", cnt_fake_ctrl);
-    dbg_log("  Register pressure:        %d\n", cnt_reg_pressure);
-    dbg_log("  Loop obfuscations:        %d\n", cnt_loop_obf);
-    dbg_log("  Data corruption traps:    %d\n", cnt_data_corrupt);
-    dbg_log("  Dead-code anti-analysis:  %d\n", cnt_dead_aa);
-    dbg_log("  Junk splices:             %d\n", cnt_junk);
-    dbg_log("  Anti-disasm insertions:   %d\n", cnt_widen);
-    dbg_log("  FF manglings:             %d\n", cnt_ff);
-    dbg_log("  Memory fences:            %d\n", cnt_mem_fence);
-    dbg_log("  Code integrity checks:    %d\n", cnt_integrity);
-    dbg_log("  Timing checks:            %d\n", cnt_timing);
-    dbg_log("  Stack canaries:           %d\n", cnt_canary);
-    dbg_log("  Control flow guards:      %d\n", cnt_cfi);
-    dbg_log("  Anti-patch traps:         %d\n", cnt_anti_patch);
-    dbg_log("  Polymorphic instr:        %d\n", cnt_poly_inst);
-    dbg_log("  Anti-disasm tricks:       %d\n", cnt_anti_disasm);
-    dbg_log("  Junk splices (overlap):   %d\n", cnt_junk_splice);
-    dbg_log("  Interleave transforms:    %d\n", cnt_interleave);
-    dbg_log("  CMOV transforms:          %d\n", cnt_cmov);
-    dbg_log("  Branch poison:            %d\n", cnt_branch_poison);
+    dbg_log("  CFF applied:              %d\n", total_stats.cff);
+    dbg_log("  Block shuffles:           %d\n", total_stats.shuffle);
+    dbg_log("  VM virtualized ops:       %d\n", total_stats.vm);
+    dbg_log("  MBA operations:           %d\n", total_stats.mba);
+    dbg_log("  MOV manglings:            %d\n", total_stats.mov);
+    dbg_log("  LEA manglings:            %d\n", total_stats.lea);
+    dbg_log("  ADD manglings:            %d\n", total_stats.add);
+    dbg_log("  SUB manglings:            %d\n", total_stats.sub);
+    dbg_log("  NEG manglings:            %d\n", total_stats.neg);
+    dbg_log("  NOT manglings:            %d\n", total_stats.not_);
+    dbg_log("  INC/DEC manglings:        %d\n", total_stats.incdec);
+    dbg_log("  XOR manglings:            %d\n", total_stats.xor_);
+    dbg_log("  AND manglings:            %d\n", total_stats.and_);
+    dbg_log("  OR  manglings:            %d\n", total_stats.or_);
+    dbg_log("  PUSH expansions:          %d\n", total_stats.push_exp);
+    dbg_log("  POP  expansions:          %d\n", total_stats.pop_exp);
+    dbg_log("  Register randomizations:  %d\n", total_stats.reg_rand);
+    dbg_log("  Opaque predicates:        %d\n", total_stats.opaque);
+    dbg_log("  Division opaque:          %d\n", total_stats.div_opaque);
+    dbg_log("  Advanced opaque:          %d\n", total_stats.adv_opaque);
+    dbg_log("  Dead injections:          %d\n", total_stats.dead);
+    dbg_log("  Fake dependency inj:      %d\n", total_stats.fake_dep);
+    dbg_log("  Fake call graph inj:      %d\n", total_stats.fake_cg);
+    dbg_log("  Fake ctrl dependence:     %d\n", total_stats.fake_ctrl);
+    dbg_log("  Register pressure:        %d\n", total_stats.reg_pressure);
+    dbg_log("  Loop obfuscations:        %d\n", total_stats.loop_obf);
+    dbg_log("  Data corruption traps:    %d\n", total_stats.data_corrupt);
+    dbg_log("  Dead-code anti-analysis:  %d\n", total_stats.dead_aa);
+    dbg_log("  Junk splices:             %d\n", total_stats.junk);
+    dbg_log("  Anti-disasm insertions:   %d\n", total_stats.widen);
+    dbg_log("  FF manglings:             %d\n", total_stats.ff);
+    dbg_log("  Memory fences:            %d\n", total_stats.mem_fence);
+    dbg_log("  Code integrity checks:    %d\n", total_stats.integrity);
+    dbg_log("  Timing checks:            %d\n", total_stats.timing);
+    dbg_log("  Stack canaries:           %d\n", total_stats.canary);
+    dbg_log("  Control flow guards:      %d\n", total_stats.cfi);
+    dbg_log("  Anti-patch traps:         %d\n", total_stats.anti_patch);
+    dbg_log("  Polymorphic instr:        %d\n", total_stats.poly);
+    dbg_log("  Anti-disasm tricks:       %d\n", total_stats.anti_disasm);
+    dbg_log("  Junk splices (overlap):   %d\n", total_stats.junk_splice);
+    dbg_log("  Interleave transforms:    %d\n", total_stats.interleave);
+    dbg_log("  CMOV transforms:          %d\n", total_stats.cmov);
+    dbg_log("  Branch poison:            %d\n", total_stats.branch_poison);
     dbg_log("  Encrypted strings:        %u\n", last_enc_strings);
     dbg_log("  Hidden IAT imports:       %u\n", last_hidden_imports);
 }
@@ -3292,7 +3279,7 @@ vector<obfuscator::instruction_t>
 obfuscator::disassemble_blob(const uint8_t* buf, uint32_t len) {
     vector<instruction_t> out;
     uint32_t off = 0;
-    ZydisDisassembledInstruction z{};
+    DecodedInsn z{};
     while (off < len &&
            fast_decode_insn(buf + off, len - off, (uint64_t)(buf + off), z))
     {
@@ -3343,15 +3330,21 @@ void obfuscator::instruction_t::parse_reloc_field() {
         }
     }
 }
-void obfuscator::instruction_t::load(int fid, vector<uint8_t> data) {
-    inst_id   = alloc_inst_id();
-    func_id   = fid;
-    raw_bytes = move(data);
+void obfuscator::instruction_t::load(int fid, const vector<uint8_t>& data) {
+    load(fid, data.data(), data.size());
+}
+void obfuscator::instruction_t::load(int fid, initializer_list<uint8_t> data) {
+    load(fid, data.begin(), data.size());
+}
+void obfuscator::instruction_t::load(int fid, const uint8_t* ptr, size_t len) {
+    inst_id = alloc_inst_id();
+    func_id = fid;
+    raw_bytes.assign(ptr, len);
     fast_decode_insn(raw_bytes.data(), raw_bytes.size(), (uint64_t)raw_bytes.data(), zyinstr);
     parse_reloc_field();
 }
 void obfuscator::instruction_t::load(int fid,
-                                     ZydisDisassembledInstruction z,
+                                     const DecodedInsn& z,
                                      uint64_t va)
 {
     inst_id = alloc_inst_id();
@@ -3598,7 +3591,7 @@ bool obfuscator::insert_memory_fence(
     for (size_t i = 0; i < count; ++i) {
         const auto& fb = fence_table[ent8_rand32() % 3u];
         instruction_t fence_ins;
-        fence_ins.load(func_iter->func_id, vector<uint8_t>(fb, fb + 3));
+        fence_ins.load(func_iter->func_id, fb, 3u);
         fence_ins.block_id        = bid;
         fence_ins.runtime_address = 0;
         batch.push_back(move(fence_ins));

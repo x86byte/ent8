@@ -25,6 +25,8 @@ static inline void dbg_log(const char* fmt, ...) {
 #include <unordered_map>
 #include <vector>
 #include <atomic>
+#include <cstring>
+#include <initializer_list>
 #include <mutex>
 #include <thread>
 #include <asmjit/asmjit.h>
@@ -57,15 +59,121 @@ static inline x86::Gp resolve_reg(ZydisRegister zy) {
 
 class obfuscator {
 public:
+    struct DecodedInsn {
+        ZydisDecodedInstruction info{};
+        ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT]{};
+    };
+    struct SmallBytes {
+        static constexpr uint32_t kInlineCap = 16u;
+        uint32_t sz_  = 0;
+        uint32_t cap_ = kInlineCap;
+        union Storage {
+            uint8_t  inline_buf[kInlineCap];
+            uint8_t* heap_buf;
+            Storage() noexcept : inline_buf{} {}
+        } st_;
+
+        SmallBytes() noexcept = default;
+        ~SmallBytes() {
+            if (cap_ > kInlineCap && st_.heap_buf)
+                delete[] st_.heap_buf;
+        }
+        SmallBytes(const SmallBytes& o) { assign(o.data(), o.sz_); }
+        SmallBytes(SmallBytes&& o) noexcept : sz_(o.sz_), cap_(o.cap_) {
+            if (cap_ > kInlineCap) {
+                st_.heap_buf = o.st_.heap_buf;
+                o.st_.heap_buf = nullptr;
+                o.cap_ = kInlineCap;
+                o.sz_  = 0;
+            } else {
+                if (sz_) memcpy(st_.inline_buf, o.st_.inline_buf, sz_);
+                o.sz_ = 0;
+            }
+        }
+        SmallBytes& operator=(const SmallBytes& o) {
+            if (this != &o) assign(o.data(), o.sz_);
+            return *this;
+        }
+        SmallBytes& operator=(SmallBytes&& o) noexcept {
+            if (this == &o) return *this;
+            if (cap_ > kInlineCap && st_.heap_buf)
+                delete[] st_.heap_buf;
+            sz_  = o.sz_;
+            cap_ = o.cap_;
+            if (cap_ > kInlineCap) {
+                st_.heap_buf = o.st_.heap_buf;
+                o.st_.heap_buf = nullptr;
+                o.cap_ = kInlineCap;
+                o.sz_  = 0;
+            } else {
+                if (sz_) memcpy(st_.inline_buf, o.st_.inline_buf, sz_);
+                o.sz_ = 0;
+            }
+            return *this;
+        }
+        SmallBytes(const vector<uint8_t>& v) { assign(v.data(), v.size()); }
+        SmallBytes(initializer_list<uint8_t> il) { assign(il.begin(), il.size()); }
+        SmallBytes& operator=(const vector<uint8_t>& v) {
+            assign(v.data(), v.size());
+            return *this;
+        }
+        SmallBytes& operator=(initializer_list<uint8_t> il) {
+            assign(il.begin(), il.size());
+            return *this;
+        }
+
+        void resize(size_t n) {
+            if (n <= cap_) {
+                if (n > sz_) memset(data() + sz_, 0, n - sz_);
+                sz_ = (uint32_t)n;
+                return;
+            }
+            uint8_t* p = new uint8_t[n];
+            if (sz_) memcpy(p, data(), sz_);
+            memset(p + sz_, 0, n - sz_);
+            if (cap_ > kInlineCap && st_.heap_buf)
+                delete[] st_.heap_buf;
+            st_.heap_buf = p;
+            cap_ = (uint32_t)n;
+            sz_  = (uint32_t)n;
+        }
+        void assign(const uint8_t* b, size_t n) {
+            if (n == 0) {
+                sz_ = 0;
+                return;
+            }
+            if (n <= cap_) {
+                if (b != data()) memmove(data(), b, n);
+                sz_ = (uint32_t)n;
+                return;
+            }
+            uint8_t* p = new uint8_t[n];
+            memcpy(p, b, n);
+            if (cap_ > kInlineCap && st_.heap_buf)
+                delete[] st_.heap_buf;
+            st_.heap_buf = p;
+            cap_ = (uint32_t)n;
+            sz_  = (uint32_t)n;
+        }
+        void assign(const uint8_t* b, const uint8_t* e) {
+            assign(b, (e > b) ? (size_t)(e - b) : 0u);
+        }
+        uint8_t*       data()       noexcept { return (cap_ > kInlineCap) ? st_.heap_buf : st_.inline_buf; }
+        const uint8_t* data() const noexcept { return (cap_ > kInlineCap) ? st_.heap_buf : st_.inline_buf; }
+        size_t         size() const noexcept { return sz_; }
+        bool           empty() const noexcept { return sz_ == 0; }
+        uint8_t&       operator[](size_t i)       noexcept { return data()[i]; }
+        const uint8_t& operator[](size_t i) const noexcept { return data()[i]; }
+    };
     struct instruction_t {
         int inst_id = 0;
         int func_id = 0;
         int block_id = -1;
         bool is_first_instruction = false;
-        vector<uint8_t> raw_bytes;
+        SmallBytes raw_bytes;
         uint64_t runtime_address = 0;
         uint64_t relocated_address = 0;
-        ZydisDisassembledInstruction zyinstr = {};
+        DecodedInsn zyinstr = {};
         bool has_relative = false;
         bool isjmpcall = false;
         struct {
@@ -76,8 +184,10 @@ public:
         } relative;
         uint64_t location_of_data = 0;
         void load_relative_info();
-        void load(int funcid, vector<uint8_t> raw_data);
-        void load(int funcid, ZydisDisassembledInstruction zyinstruction, uint64_t runtime_address);
+        void load(int funcid, const vector<uint8_t>& raw_data);
+        void load(int funcid, initializer_list<uint8_t> raw_data);
+        void load(int funcid, const uint8_t* ptr, size_t len);
+        void load(int funcid, const DecodedInsn& zyinstruction, uint64_t runtime_address);
         void reload();
         void print();
         void parse_reloc_field();
@@ -99,15 +209,18 @@ public:
     };
     struct compact_reloc_t {
         uint32_t code_off;
-        uint32_t tgt_byte_off;
-        uint64_t orig_runtime_address;
-        uint64_t location_of_data;
-        int32_t  target_func_id;
-        int32_t  target_inst_id;
         uint8_t  len;
         uint8_t  rel_off;
         uint8_t  rel_size;
-        uint8_t  flags; // bit0=isjmpcall, bit1=intra_resolved, bit2=tgt_is_first
+        uint8_t  flags; // bit0=isjmpcall, bit1=intra_resolved, bit2=tgt_is_first, bit3=has_target_id
+        union {
+            uint64_t addr;         // orig_runtime_address (bit0 && !bit3) or location_of_data (!bit0)
+            uint32_t tgt_byte_off; // bit0 && bit1
+            struct {
+                int32_t func_id;
+                int32_t inst_id;
+            } ext;                 // bit0 && !bit1 && bit3
+        };
     };
     struct function_t {
         int func_id = 0;
@@ -135,7 +248,7 @@ public:
         bool is_flattened = false;
         bool ends_terminating = false;
         uint8_t prolog_size = 0;
-        unordered_map<int, size_t> fast_inst_lut;
+        vector<pair<int32_t, uint32_t>> fast_inst_lut;
     };
     struct va_entry_t {
         uint64_t va;
@@ -162,16 +275,15 @@ public:
     bool query_instr_by_id(int fid, int iid, instruction_t* out);
     static int alloc_inst_id();
     static bool fast_decode(const uint8_t* ptr, size_t len, uint64_t va,
-                            ZydisDisassembledInstruction& out);
+                            DecodedInsn& out);
     static atomic<int> instruction_id;
     static int function_iterator;
 private:
     PeFile* pe;
     vector<function_t> functions;
-    unordered_map<int, size_t> func_id_to_idx;
     vector<va_entry_t> va_table;
-    unordered_set<int> cross_target_iids;
-    unordered_map<int, cross_target_t> cross_target_offs;
+    vector<int32_t> cross_target_iids;
+    vector<pair<int32_t, cross_target_t>> cross_target_offs;
     vector<str_cand_t> cached_str_cands;
     map<int, FuncAnalysis> func_analyses;
     JitRuntime rt;
@@ -179,6 +291,8 @@ private:
     uint32_t last_enc_strings = 0;
     uint32_t last_hidden_imports = 0;
     bool is_rust = false;
+    size_t find_func_idx(int fid) const;
+    static int32_t lookup_fast_slot(const function_t& fn, int iid);
     void set_active_fa(const FuncAnalysis* fa, int fid);
     const FuncAnalysis* get_active_fa(int fid) const;
     asmjit::CodeHolder& acquire_code_holder();

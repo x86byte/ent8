@@ -41,14 +41,12 @@ static int inject_blob(
         return 0;
     vector<obfuscator::instruction_t> recs;
     uint32_t off = 0;
-    ZydisDisassembledInstruction zy{};
+    obfuscator::DecodedInsn zy{};
     while (off < (uint32_t)blob.size() &&
            obfuscator::fast_decode(blob.data() + off, blob.size() - off,
                                    (uint64_t)(blob.data() + off), zy)) {
         obfuscator::instruction_t ni{};
-        vector<uint8_t> raw(blob.data() + off,
-                            blob.data() + off + zy.info.length);
-        ni.load(fid, move(raw));
+        ni.load(fid, blob.data() + off, zy.info.length);
         ni.block_id     = it->block_id;
         ni.has_relative = false;
         ni.isjmpcall    = false;

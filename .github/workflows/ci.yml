@@ -145,24 +145,91 @@ jobs:
               exit /b 1
             )
           )
-          if exist C:\Windows\System32\cmd.exe (
-            copy /y C:\Windows\System32\cmd.exe ci_work\cmd.exe >nul
-            ci_work\cmd.exe /c "echo CMD_OK" > ci_work\cmd_base.txt
-            if errorlevel 1 exit /b 1
-            build\bin\Release\ent8.exe ci_work\cmd.exe
-            if errorlevel 1 exit /b 1
-            if not exist ci_work\cmd.ent8.exe (
-              echo [ERROR] Failed to protect PDB-less system binary cmd.exe
-              exit /b 1
-            )
-            ci_work\cmd.ent8.exe /c "echo CMD_OK" > ci_work\cmd_obf.txt
-            if errorlevel 1 exit /b 1
-            fc /b ci_work\cmd_base.txt ci_work\cmd_obf.txt
-            if errorlevel 1 (
-              echo [ERROR] Obfuscated cmd.exe output did not match baseline
-              exit /b 1
-            )
+          cl /nologo /O2 /GS- /EHs-c- /Gy tests\SysBins\driver_native.cpp /Fo:ci_work\driver_native.obj /Fe:ci_work\driver_native.sys /link /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /NODEFAULTLIB /DYNAMICBASE /NXCOMPAT /FIXED:NO /OPT:REF /OPT:ICF
+          if errorlevel 1 exit /b 1
+          build\bin\Release\ent8.exe ci_work\driver_native.sys
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /Gy /MD tests\SysBins\pdbless_tool.cpp /Fo:ci_work\pdbless_tool.obj /Fe:ci_work\pdbless_tool.exe /link /OPT:REF /OPT:ICF
+          if errorlevel 1 exit /b 1
+          ci_work\pdbless_tool.exe > ci_work\pdbless_base.txt
+          if errorlevel 1 exit /b 1
+          build\bin\Release\ent8.exe ci_work\pdbless_tool.exe
+          if errorlevel 1 exit /b 1
+          ci_work\pdbless_tool.ent8.exe > ci_work\pdbless_obf.txt
+          if errorlevel 1 exit /b 1
+          fc /b ci_work\pdbless_base.txt ci_work\pdbless_obf.txt
+          if errorlevel 1 (
+            echo [ERROR] Obfuscated PDB-less tool output did not match baseline
+            exit /b 1
           )
+
+      - name: Verify system & kernel binaries (cmd.exe, ntoskrnl.exe, driver_native.sys)
+        if: matrix.config == 'Release'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path ci_work)) { New-Item -ItemType Directory ci_work | Out-Null }
+          function Assert-NativePe([string]$path, [string]$label) {
+            if (-not (Test-Path $path)) { throw "Missing $label ($path)" }
+            $fs = [System.IO.File]::OpenRead($path)
+            try {
+              $br = [System.IO.BinaryReader]::new($fs)
+              if ($br.ReadUInt16() -ne 0x5A4D) { throw "Bad MZ signature in $label" }
+              $fs.Position = 0x3C; $lfanew = $br.ReadInt32()
+              $fs.Position = $lfanew
+              if ($br.ReadUInt32() -ne 0x4550) { throw "Bad PE signature in $label" }
+              $fs.Position = $lfanew + 6;  $nsec = $br.ReadUInt16()
+              $fs.Position = $lfanew + 20; $szOpt = $br.ReadUInt16()
+              $optOff = $lfanew + 24
+              $fs.Position = $optOff + 56; $szImg = $br.ReadUInt32()
+              $fs.Position = $optOff + 68; $subsys = $br.ReadUInt16()
+              if ($subsys -ne 1) { throw "$label expected NATIVE subsystem, got $subsys" }
+              if ($fs.Length -ne $szImg) { throw "$label file length $($fs.Length) != SizeOfImage $szImg" }
+              $fs.Position = $optOff + $szOpt
+              $lastVA = 0L; $lastRaw = 0L; $names = @()
+              for ($i = 0; $i -lt $nsec; $i++) {
+                $sname = ([System.Text.Encoding]::ASCII.GetString($br.ReadBytes(8))).TrimEnd([char]0)
+                $vsz = $br.ReadUInt32(); $va = $br.ReadUInt32(); $rsz = $br.ReadUInt32(); $rptr = $br.ReadUInt32()
+                $br.ReadBytes(16) | Out-Null
+                if ($va -lt $lastVA -or ($rptr -gt 0 -and $rptr -lt $lastRaw)) {
+                  throw "$label overlapping section $sname"
+                }
+                $lastVA = $va + $vsz
+                if ($rptr -gt 0 -and $rsz -gt 0) { $lastRaw = $rptr + $rsz }
+                $names += $sname
+              }
+              foreach ($req in @('.ndata', '.rsdata', '.textx')) {
+                if ($req -notin $names) { throw "$label missing section $req" }
+              }
+              Write-Output ("Verified {0}: nsec={1} SizeOfImage=0x{2:X} fileLen={3}" -f $label, $nsec, $szImg, $fs.Length)
+            } finally {
+              $fs.Dispose()
+            }
+          }
+
+          Assert-NativePe "$PWD\ci_work\driver_native.ent8.sys" "driver_native.ent8.sys"
+
+          if (Test-Path C:\Windows\System32\cmd.exe) {
+            Copy-Item C:\Windows\System32\cmd.exe ci_work\cmd.exe -Force
+            $cmdBase = & .\ci_work\cmd.exe /c "echo CMD_OK"
+            if ($LASTEXITCODE -ne 0) { throw "Baseline cmd.exe failed" }
+            & .\build\bin\Release\ent8.exe ci_work\cmd.exe
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path ci_work\cmd.ent8.exe)) {
+              throw "Failed to protect PDB-less system binary cmd.exe"
+            }
+            $cmdObf = & .\ci_work\cmd.ent8.exe /c "echo CMD_OK"
+            if ($LASTEXITCODE -ne 0 -or ($cmdObf -join "`n") -ne ($cmdBase -join "`n")) {
+              throw "Obfuscated cmd.exe output did not match baseline"
+            }
+          }
+          if (Test-Path C:\Windows\System32\ntoskrnl.exe) {
+            Copy-Item C:\Windows\System32\ntoskrnl.exe ci_work\ntoskrnl.exe -Force
+            & .\build\bin\Release\ent8.exe ci_work\ntoskrnl.exe
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to protect PDB-less kernel binary ntoskrnl.exe"
+            }
+            Assert-NativePe "$PWD\ci_work\ntoskrnl.ent8.exe" "ntoskrnl.ent8.exe"
+          }
 
       - name: Upload Release artifact
         if: matrix.config == 'Release' && github.event_name == 'push'

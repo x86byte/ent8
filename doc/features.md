@@ -81,3 +81,11 @@ Translates native x64 instruction sequences into randomized per-site 256-slot by
 - `Instrumentation/instr_interleave.cpp`: interleaves flag-preserving register operations before `mov` instructions (wrapped in `pushfq`/`popfq`, excluding `RSP`).
 - `Instrumentation/junk_fragments.cpp` and `Instrumentation/inject_dead.cpp`: injects dead-register computations, integrity-check decoys, and serializing fences (`SFENCE`, `LFENCE`, `MFENCE`).
 - `Core/ent8_engine.cpp` (`inject_entry_trampoline` and `emit_textx_pdata`): encodes the original entry point with a multi-round key schedule derived from PE header fields into a scrambled offset in `.ndata`, installs a runtime decryptor stub at `.rsdata+0`, and emits 24 standalone cross-calling decoy x64 functions at the tail of `.textx` with valid `.pdata` `RUNTIME_FUNCTION` entries.
+
+## System and Kernel Binary Protection
+
+ent8 scales to large PDB-less Windows system binaries (`cmd.exe`) and `IMAGE_SUBSYSTEM_NATIVE` kernel images (`ntoskrnl.exe`, `.sys` drivers) using `.pdata` exception directory fallback discovery and zero-backlog multi-core streaming compaction directly into a dynamically sized `.textx` section.
+
+- Native subsystem safety (`Core/ent8_engine.cpp`): automatically bypasses usermode PEB anti-debug probes, PEB export-table resolvers, and usermode `.idata`/`.rdata` rewriting on `IMAGE_SUBSYSTEM_NATIVE` images while preserving native `.pdata` unwind directories and `SecurityCookie` slots.
+- CFG and relocation hygiene (`Core/ent8_engine.cpp`): neutralizes `.reloc` fixups targeting rewritten `.text` bodies or zeroed LoadConfig CFG/XFG/DVRT slots so relocated images preserve ASLR (`DYNAMIC_BASE` and `HIGH_ENTROPY_VA`) without loader corruption.
+- Compact streaming pipeline (`Core/ent8_engine.cpp`, `PE/pe_parser.cpp`): uses inline small-buffer instruction storage, longest-first parallel scheduling, immediate `.textx` streaming without commit-queue backlogs, and post-patch relocation cleanup to process 13,562 functions (`31.6 MB` protected code) of Windows `ntoskrnl.exe` in ~16.7 seconds under 240 MB peak commit.

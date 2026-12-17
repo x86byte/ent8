@@ -91,90 +91,97 @@ static vector<uint8_t> enc_ror32(int i, uint8_t r) {
 bool obfuscator::flatten_control_flow(
         vector<obfuscator::function_t>::iterator& func)
 {
+    if (func->instructions.size() > 600u)
+        return false;
+
     struct block_t {
-        int block_id;
-        vector<obfuscator::instruction_t> instructions;
-        int next_block;
-        int dst_block = -1;
+        int    block_id      = -1;
+        size_t start_slot    = 0;
+        size_t end_slot      = 0;
+        int    first_inst_id = -1;
+        int    last_inst_id  = -1;
+        int    next_block    = -1;
+        int    dst_block     = -1;
     };
+    const size_t n_orig = func->instructions.size();
     vector<block_t> blocks;
     int block_iterator = 0;
     FuncBlockView view = build_block_view(func->func_id);
-    if (view.valid && view.blocks.size() >= 2) {
+    if (view.valid && view.blocks.size() >= 2 && view.blocks.size() <= 128) {
         vector<const ObfBlock*> ordered;
         ordered.reserve(view.blocks.size());
         for (const auto& ob : view.blocks)
-            if (ob.first_slot >= 0 && ob.first_slot < (int)func->instructions.size())
+            if (ob.first_slot >= 0 && ob.first_slot < (int)n_orig)
                 ordered.push_back(&ob);
         sort(ordered.begin(), ordered.end(),
                   [](const ObfBlock* a, const ObfBlock* b){
                       return a->first_slot < b->first_slot; });
+        blocks.reserve(ordered.size());
         for (const auto* ob : ordered) {
-            block_t blk;
-            blk.block_id = block_iterator++;
-            for (int s = ob->first_slot;
-                 s <= ob->last_slot && s < (int)func->instructions.size(); ++s)
-                blk.instructions.push_back(func->instructions[s]);
-            if (!blk.instructions.empty())
-                blocks.push_back(move(blk));
+            size_t lo = (size_t)ob->first_slot;
+            size_t hi = min<size_t>((size_t)ob->last_slot, n_orig - 1);
+            if (lo > hi)
+                continue;
+            block_t blk{};
+            blk.block_id      = block_iterator++;
+            blk.start_slot    = lo;
+            blk.end_slot      = hi;
+            blk.first_inst_id = func->instructions[lo].inst_id;
+            blk.last_inst_id  = func->instructions[hi].inst_id;
+            blocks.push_back(blk);
         }
     }
     if (blocks.size() < 2) {
+        if (view.valid && view.blocks.size() > 128)
+            return false;
         blocks.clear();
         block_iterator = 0;
         vector<int> block_starts;
-        for (auto ins = func->instructions.begin();
-             ins != func->instructions.end(); ins++)
-        {
-            if (is_jmp_conditional(ins->zyinstr.info) ||
-                (ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP &&
-                 ins->zyinstr.info.raw.imm->size == 8))
+        for (const auto& ins : func->instructions) {
+            if (is_jmp_conditional(ins.zyinstr.info) ||
+                (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP &&
+                 ins.zyinstr.info.raw.imm->size == 8))
             {
-                if (ins->relative.target_func_id == func->func_id)
-                    block_starts.push_back(ins->relative.target_inst_id);
+                if (ins.relative.target_func_id == func->func_id)
+                    block_starts.push_back(ins.relative.target_inst_id);
             }
         }
-        block_t block;
-        for (auto ins = func->instructions.begin();
-             ins != func->instructions.end(); ins++)
-        {
-            block.instructions.push_back(*ins);
-            auto next = ins + 1;
-            if (next != func->instructions.end()) {
+        size_t cur_start = 0;
+        for (size_t si = 0; si < n_orig; ++si) {
+            const auto& ins = func->instructions[si];
+            bool split = false;
+            if (si + 1 < n_orig) {
                 if (find(block_starts.begin(), block_starts.end(),
-                              next->inst_id) != block_starts.end())
-                {
-                    block.block_id = block_iterator++;
-                    blocks.push_back(block);
-                    block.instructions.clear();
-                    continue;
+                         func->instructions[si + 1].inst_id) != block_starts.end()) {
+                    split = true;
+                } else if (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_RET ||
+                           (ins.isjmpcall &&
+                            ins.zyinstr.info.mnemonic != ZYDIS_MNEMONIC_CALL)) {
+                    split = true;
                 }
             } else {
-                block.block_id = block_iterator++;
-                blocks.push_back(block);
-                block.instructions.clear();
-                continue;
+                split = true;
             }
-            if (ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_RET ||
-                (ins->isjmpcall &&
-                 ins->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_CALL))
-            {
-                block.block_id = block_iterator++;
-                blocks.push_back(block);
-                block.instructions.clear();
+            if (split) {
+                block_t blk{};
+                blk.block_id      = block_iterator++;
+                blk.start_slot    = cur_start;
+                blk.end_slot      = si;
+                blk.first_inst_id = func->instructions[cur_start].inst_id;
+                blk.last_inst_id  = func->instructions[si].inst_id;
+                blocks.push_back(blk);
+                cur_start = si + 1;
             }
         }
     }
-    if (blocks.size() < 2)
+    if (blocks.size() < 2 || blocks.size() > 128)
         return false;
-    for (auto cur = blocks.begin(); cur != blocks.end(); cur++) {
-        auto& last = cur->instructions.back();
+    for (auto cur = blocks.begin(); cur != blocks.end(); ++cur) {
+        const auto& last = func->instructions[cur->end_slot];
         cur->next_block = cur->block_id + 1;
         if (last.isjmpcall && is_jmp_conditional(last.zyinstr.info)) {
-            for (auto cur2 = blocks.begin(); cur2 != blocks.end(); cur2++) {
-                if (cur2->instructions.front().inst_id ==
-                    last.relative.target_inst_id)
-                {
+            for (auto cur2 = blocks.begin(); cur2 != blocks.end(); ++cur2) {
+                if (cur2->first_inst_id == last.relative.target_inst_id) {
                     cur->dst_block = cur2->block_id;
                     break;
                 }
@@ -194,7 +201,7 @@ bool obfuscator::flatten_control_flow(
     // Per-function 4-stage bijective ARX + odd-multiply state cipher:
     //   encode(tok) = ((rotl32(tok, rot) ^ k1) * mul) ^ k2
     //   decode(s)   = ror32(((s ^ k2) * mul_inv) ^ k1, rot)
-    mt19937 rng(random_device{}());
+    Ent8FastRng rng{};
     uint32_t k1  = rng(); if (k1 == 0u) k1 = 0xA5C35A3Cu;
     uint32_t k2  = rng(); if (k2 == 0u) k2 = 0x3C5AA5C3u;
     uint32_t mul = rng() | 1u;
@@ -214,10 +221,13 @@ bool obfuscator::flatten_control_flow(
         state_tokens[bi] = tok;
     }
 
-    int first_inst_id = func->instructions.begin()->inst_id;
-    int new_id        = this->instruction_id++;
-    func->instructions.begin()->inst_id              = new_id;
-    func->instructions.begin()->is_first_instruction = false;
+    int first_inst_id = func->instructions[0].inst_id;
+    int new_id        = alloc_inst_id();
+    func->instructions[0].inst_id              = new_id;
+    func->instructions[0].is_first_instruction = false;
+    blocks[0].first_inst_id                    = new_id;
+    if (blocks[0].start_slot == blocks[0].end_slot)
+        blocks[0].last_inst_id = new_id;
 
     // Build dispatcher entries: all real blocks + 2..4 bogus decoy cases
     // whose tokens are never produced at runtime. Half of the decoys route
@@ -231,7 +241,7 @@ bool obfuscator::flatten_control_flow(
     vector<disp_entry_t> disp_entries;
     disp_entries.reserve(blocks.size() + 4);
     for (const auto& blk : blocks) {
-        int tid = (blk.block_id == 0) ? new_id : blk.instructions.front().inst_id;
+        int tid = (blk.block_id == 0) ? new_id : blk.first_inst_id;
         disp_entries.push_back({ state_tokens[blk.block_id], tid, -1 });
     }
     size_t num_decoys = min<size_t>(4, max<size_t>(2, blocks.size() / 2));
@@ -243,29 +253,33 @@ bool obfuscator::flatten_control_flow(
             disp_entries.push_back({ fake_tok, -1, fake_blocks_needed++ });
         } else {
             const auto& target_blk = blocks[rng() % blocks.size()];
-            int tid = (target_blk.block_id == 0) ? new_id : target_blk.instructions.front().inst_id;
+            int tid = (target_blk.block_id == 0) ? new_id : target_blk.first_inst_id;
             disp_entries.push_back({ fake_tok, tid, -1 });
         }
     }
     shuffle(disp_entries.begin(), disp_entries.end(), rng);
 
-    const int entry_bid = func->instructions.front().block_id >= 0
-                        ? func->instructions.front().block_id : 0;
+    const int entry_bid = func->instructions[0].block_id >= 0
+                        ? func->instructions[0].block_id : 0;
 
-    instruction_t push_disp{};
-    push_disp.load(func->func_id, enc_push(disp_idx));
-    push_disp.inst_id              = first_inst_id;
-    push_disp.block_id             = entry_bid;
-    push_disp.is_first_instruction = false;
-    auto it = func->instructions.insert(func->instructions.begin(), push_disp);
-    instruction_t push_f{};
-    push_f.load(func->func_id, { 0x66, 0x9C });
-    push_f.block_id = entry_bid;
-    it = func->instructions.insert(it + 1, push_f);
-    instruction_t mov_disp_0{};
-    mov_disp_0.load(func->func_id, enc_mov32(disp_idx, encode_state(state_tokens[0])));
-    mov_disp_0.block_id = entry_bid;
-    it = func->instructions.insert(it + 1, mov_disp_0);
+    vector<obfuscator::instruction_t> out;
+    out.reserve(n_orig + disp_entries.size() * 5u + (size_t)fake_blocks_needed * 7u + blocks.size() * 8u + 16u);
+
+    auto push_ins = [&](vector<uint8_t> bytes, int bid, int forced_id = -1) -> int {
+        instruction_t ins{};
+        ins.load(func->func_id, move(bytes));
+        if (forced_id != -1)
+            ins.inst_id = forced_id;
+        ins.block_id             = bid;
+        ins.is_first_instruction = false;
+        int id = ins.inst_id;
+        out.push_back(move(ins));
+        return id;
+    };
+
+    push_ins(enc_push(disp_idx), entry_bid, first_inst_id);
+    push_ins({ 0x66, 0x9C }, entry_bid);
+    push_ins(enc_mov32(disp_idx, encode_state(state_tokens[0])), entry_bid);
 
     // Dispatcher entry: atomic complementary-Jcc overlapping anti-disasm gadget
     // followed by the 4-stage inverse state cipher (XOR -> IMUL -> XOR -> ROR).
@@ -284,45 +298,29 @@ bool obfuscator::flatten_control_flow(
     disp_desync.isjmpcall               = false;
     disp_desync.relative.target_inst_id = -1;
     const int dispatcher_entry_id = disp_desync.inst_id;
-    it = func->instructions.insert(it + 1, disp_desync);
+    out.push_back(move(disp_desync));
 
-    instruction_t dec_xor2{};  dec_xor2.load(func->func_id, enc_xor32(disp_idx, k2));   dec_xor2.block_id = entry_bid;
-    instruction_t dec_imul{};  dec_imul.load(func->func_id, enc_imul32(disp_idx, mul_inv)); dec_imul.block_id = entry_bid;
-    instruction_t dec_xor1{};  dec_xor1.load(func->func_id, enc_xor32(disp_idx, k1));   dec_xor1.block_id = entry_bid;
-    instruction_t dec_ror{};   dec_ror.load(func->func_id, enc_ror32(disp_idx, rot));   dec_ror.block_id  = entry_bid;
-    it = func->instructions.insert(it + 1, { dec_xor2, dec_imul, dec_xor1, dec_ror });
-    it = it + 3;
+    push_ins(enc_xor32(disp_idx, k2), entry_bid);
+    push_ins(enc_imul32(disp_idx, mul_inv), entry_bid);
+    push_ins(enc_xor32(disp_idx, k1), entry_bid);
+    push_ins(enc_ror32(disp_idx, rot), entry_bid);
 
-    const size_t cases_start_idx = (size_t)(it - func->instructions.begin()) + 1;
+    const size_t cases_start_idx = out.size();
     for (const auto& entry : disp_entries) {
-        instruction_t cmp_disp{};
-        cmp_disp.load(func->func_id, enc_cmp32(disp_idx, entry.token));
-        cmp_disp.block_id = entry_bid;
+        push_ins(enc_cmp32(disp_idx, entry.token), entry_bid);
         uint8_t jne_ofs = (uint8_t)(2 + (disp_idx < 8 ? 1 : 2) + 5);
-        instruction_t jne{};
-        jne.load(func->func_id, { 0x75, jne_ofs });
-        jne.block_id = entry_bid;
-        instruction_t pop_f{};
-        pop_f.load(func->func_id, { 0x66, 0x9D });
-        pop_f.block_id = entry_bid;
-        instruction_t pop_disp{};
-        pop_disp.load(func->func_id, enc_pop(disp_idx));
-        pop_disp.block_id = entry_bid;
+        push_ins({ 0x75, jne_ofs }, entry_bid);
+        push_ins({ 0x66, 0x9D }, entry_bid);
+        push_ins(enc_pop(disp_idx), entry_bid);
         instruction_t jmp{};
         jmp.load(func->func_id, { 0xE9, 0x00, 0x00, 0x00, 0x00 });
         jmp.block_id                = entry_bid;
         jmp.relative.target_func_id = func->func_id;
         jmp.relative.target_inst_id = entry.target_inst_id;
-        it = func->instructions.insert(it + 1,
-                                       { cmp_disp, jne, pop_f, pop_disp, jmp });
-        it = it + 4;
+        out.push_back(move(jmp));
     }
-    // Trap sentinel after the last dispatcher case so no JNZ ever falls through.
-    instruction_t disp_trap{};
-    disp_trap.load(func->func_id, { 0x0F, 0x0B });
-    disp_trap.block_id = entry_bid;
-    it = func->instructions.insert(it + 1, disp_trap);
-    const size_t cases_end_idx = (size_t)(it - func->instructions.begin());
+    const size_t cases_end_idx = out.size();
+    push_ins({ 0x0F, 0x0B }, entry_bid);
 
     // Emit realistic synthetic fake basic blocks right after the trap sentinel
     // and wire decoy dispatcher cases to jump into them. Never executed at runtime.
@@ -333,111 +331,79 @@ bool obfuscator::flatten_control_flow(
         uint32_t c2 = rng();
         uint8_t  r1 = (uint8_t)(1u + (rng() % 31u));
         uint32_t next_fake_tok = state_tokens[rng() % blocks.size()];
-        instruction_t f0{}; f0.load(func->func_id, enc_push(disp_idx));  f0.block_id = entry_bid;
-        instruction_t f1{}; f1.load(func->func_id, { 0x66, 0x9C });      f1.block_id = entry_bid;
-        instruction_t f2{}; f2.load(func->func_id, enc_xor32(disp_idx, c2));  f2.block_id = entry_bid;
-        instruction_t f3{}; f3.load(func->func_id, enc_imul32(disp_idx, c1)); f3.block_id = entry_bid;
-        instruction_t f4{}; f4.load(func->func_id, enc_ror32(disp_idx, r1));  f4.block_id = entry_bid;
-        instruction_t f5{}; f5.load(func->func_id, enc_mov32(disp_idx, encode_state(next_fake_tok))); f5.block_id = entry_bid;
-        instruction_t f6{}; f6.load(func->func_id, { 0xE9, 0x00, 0x00, 0x00, 0x00 });
+        int f0_id = push_ins(enc_push(disp_idx), entry_bid);
+        push_ins({ 0x66, 0x9C }, entry_bid);
+        push_ins(enc_xor32(disp_idx, c2), entry_bid);
+        push_ins(enc_imul32(disp_idx, c1), entry_bid);
+        push_ins(enc_ror32(disp_idx, r1), entry_bid);
+        push_ins(enc_mov32(disp_idx, encode_state(next_fake_tok)), entry_bid);
+        instruction_t f6{};
+        f6.load(func->func_id, { 0xE9, 0x00, 0x00, 0x00, 0x00 });
         f6.block_id                = entry_bid;
         f6.relative.target_func_id = func->func_id;
         f6.relative.target_inst_id = dispatcher_entry_id;
-        fake_block_entry_ids.push_back(f0.inst_id);
-        it = func->instructions.insert(it + 1, { f0, f1, f2, f3, f4, f5, f6 });
-        it = it + 6;
+        fake_block_entry_ids.push_back(f0_id);
+        out.push_back(move(f6));
     }
 
     // Patch dispatcher JNZs and wire decoy cases that target synthetic fake blocks.
     size_t entry_cursor = 0;
     for (size_t idx = cases_start_idx; idx < cases_end_idx; ++idx) {
-        auto mn = func->instructions[idx].zyinstr.info.mnemonic;
+        auto mn = out[idx].zyinstr.info.mnemonic;
         if (mn == ZYDIS_MNEMONIC_JNZ) {
-            func->instructions[idx].relative.target_func_id = func->func_id;
-            func->instructions[idx].relative.target_inst_id = func->instructions[idx + 4].inst_id;
+            out[idx].relative.target_func_id = func->func_id;
+            out[idx].relative.target_inst_id = out[idx + 4].inst_id;
         } else if (mn == ZYDIS_MNEMONIC_JMP && entry_cursor < disp_entries.size()) {
             int fbi = disp_entries[entry_cursor].fake_block_idx;
             if (fbi >= 0 && fbi < (int)fake_block_entry_ids.size()) {
-                func->instructions[idx].relative.target_func_id = func->func_id;
-                func->instructions[idx].relative.target_inst_id = fake_block_entry_ids[fbi];
+                out[idx].relative.target_func_id = func->func_id;
+                out[idx].relative.target_inst_id = fake_block_entry_ids[fbi];
             }
             ++entry_cursor;
         }
     }
 
-    for (auto cur = blocks.begin(); cur != blocks.end(); cur++) {
-        const int last_id = (cur->block_id == 0 && cur->instructions.size() == 1)
-                            ? new_id
-                            : cur->instructions.back().inst_id;
-        auto last_instruction = find_if(
-                func->instructions.begin(), func->instructions.end(),
-                [&](const obfuscator::instruction_t& x){
-                    return x.inst_id == last_id; });
-        if (last_instruction == func->instructions.end())
-            continue;
-        auto last_mnem = last_instruction->zyinstr.info.mnemonic;
+    auto emit_transition = [&](int bid, uint32_t tok) -> int {
+        int pid = push_ins(enc_push(disp_idx), bid);
+        push_ins({ 0x66, 0x9C }, bid);
+        push_ins(enc_mov32(disp_idx, encode_state(tok)), bid);
+        instruction_t jm{};
+        jm.load(func->func_id, { 0xE9, 0x00, 0x00, 0x00, 0x00 });
+        jm.block_id                = bid;
+        jm.relative.target_func_id = func->func_id;
+        jm.relative.target_inst_id = dispatcher_entry_id;
+        out.push_back(move(jm));
+        return pid;
+    };
+
+    for (const auto& cur : blocks) {
+        for (size_t s = cur.start_slot; s <= cur.end_slot; ++s)
+            out.push_back(move(func->instructions[s]));
+
+        auto& last_ins = out.back();
+        auto last_mnem = last_ins.zyinstr.info.mnemonic;
         if (last_mnem == ZYDIS_MNEMONIC_RET || last_mnem == ZYDIS_MNEMONIC_JMP ||
             last_mnem == ZYDIS_MNEMONIC_UD2 || last_mnem == ZYDIS_MNEMONIC_INT3)
             continue;
-        auto next_block = find_if(blocks.begin(), blocks.end(),
-                                       [&](const block_t& b){ return b.block_id == cur->next_block; });
-        if (next_block == blocks.end())
+
+        if (cur.next_block < 0 || cur.next_block >= (int)blocks.size())
             continue;
-        const int cur_bid = last_instruction->block_id;
-        if (is_jmp_conditional(last_instruction->zyinstr.info) &&
-            cur->dst_block != -1)
+
+        const int cur_bid = last_ins.block_id;
+        if (is_jmp_conditional(last_ins.zyinstr.info) &&
+            cur.dst_block >= 0 && cur.dst_block < (int)blocks.size())
         {
-            auto dst_block = find_if(blocks.begin(), blocks.end(),
-                                          [&](const block_t& b){ return b.block_id == cur->dst_block; });
-            {
-                instruction_t pr{}; pr.load(func->func_id, enc_push(disp_idx)); pr.block_id = cur_bid;
-                instruction_t pf{}; pf.load(func->func_id, { 0x66, 0x9C });     pf.block_id = cur_bid;
-                instruction_t mv{}; mv.load(func->func_id,
-                                            enc_mov32(disp_idx, encode_state(state_tokens[next_block->block_id])));
-                mv.block_id = cur_bid;
-                instruction_t jm{}; jm.load(func->func_id,
-                                            { 0xE9, 0x00, 0x00, 0x00, 0x00 });
-                jm.block_id                = cur_bid;
-                jm.relative.target_func_id = func->func_id;
-                jm.relative.target_inst_id = dispatcher_entry_id;
-                last_instruction = func->instructions.insert(
-                        last_instruction + 1, { pr, pf, mv, jm });
-                last_instruction = last_instruction + 3;
-            }
-            {
-                instruction_t pr{}; pr.load(func->func_id, enc_push(disp_idx)); pr.block_id = cur_bid;
-                instruction_t pf{}; pf.load(func->func_id, { 0x66, 0x9C });     pf.block_id = cur_bid;
-                instruction_t mv{}; mv.load(func->func_id,
-                                            enc_mov32(disp_idx, encode_state(state_tokens[dst_block->block_id])));
-                mv.block_id = cur_bid;
-                instruction_t jm{}; jm.load(func->func_id,
-                                            { 0xE9, 0x00, 0x00, 0x00, 0x00 });
-                jm.block_id                = cur_bid;
-                jm.relative.target_func_id = func->func_id;
-                jm.relative.target_inst_id = dispatcher_entry_id;
-                last_instruction = func->instructions.insert(
-                        last_instruction + 1, { pr, pf, mv, jm });
-                last_instruction = last_instruction + 3;
-            }
-            last_instruction = last_instruction - 8;
-            last_instruction->relative.target_inst_id =
-                    (last_instruction + 5)->inst_id;
+            const size_t jcc_idx = out.size() - 1;
+            emit_transition(cur_bid, state_tokens[cur.next_block]);
+            int dst_pr_id = emit_transition(cur_bid, state_tokens[cur.dst_block]);
+            out[jcc_idx].relative.target_func_id = func->func_id;
+            out[jcc_idx].relative.target_inst_id = dst_pr_id;
         } else {
-            instruction_t pr{}; pr.load(func->func_id, enc_push(disp_idx)); pr.block_id = cur_bid;
-            instruction_t pf{}; pf.load(func->func_id, { 0x66, 0x9C });     pf.block_id = cur_bid;
-            instruction_t mv{}; mv.load(func->func_id,
-                                        enc_mov32(disp_idx, encode_state(state_tokens[next_block->block_id])));
-            mv.block_id = cur_bid;
-            instruction_t jm{}; jm.load(func->func_id,
-                                        { 0xE9, 0x00, 0x00, 0x00, 0x00 });
-            jm.block_id                = cur_bid;
-            jm.relative.target_func_id = func->func_id;
-            jm.relative.target_inst_id = dispatcher_entry_id;
-            auto iit = func->instructions.insert(
-                    last_instruction + 1, { pr, pf, mv, jm });
-            iit = iit + 3;
+            emit_transition(cur_bid, state_tokens[cur.next_block]);
         }
     }
+
+    func->instructions = move(out);
     func->is_flattened = true;
     return true;
 }

@@ -61,10 +61,10 @@ bool obfuscator::insert_polynomial_opaque(
     //   v3: (x^2 & 2) == 0                          (square mod 4 in {0,1}, never 2 or 3)
     //   v4: ((x^2 + y^2) & 3) != 3                  (sum of two squares never 3 mod 4)
     //   v5: ((x | y) - (x ^ y) - (x & y)) == 0      (64-bit bitwise-arithmetic identity)
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
-    const uint32_t variant = (uint32_t)rand() % 6u;
+    const uint32_t variant = ent8_rand32() % 6u;
 
     a.pushfq();
     a.push(asmrd);
@@ -99,7 +99,7 @@ bool obfuscator::insert_polynomial_opaque(
         a.ud2();
     } else if (variant == 3u) {
         a.mov(asmrd, x86::rsp);
-        a.ror(asmrd, (uint8_t)(1 + (rand() % 15)));
+        a.ror(asmrd, (uint8_t)(1u + (ent8_rand32() % 15u)));
         a.imul(asmrd, asmrd);
         a.test(asmrd, 2);
         a.jz(ok_lbl);
@@ -107,7 +107,7 @@ bool obfuscator::insert_polynomial_opaque(
     } else if (variant == 4u) {
         a.mov(asmrd, x86::rsp);
         a.mov(asms, asmrd);
-        a.shr(asms, (uint8_t)(2 + (rand() % 12)));
+        a.shr(asms, (uint8_t)(2u + (ent8_rand32() % 12u)));
         a.imul(asmrd, asmrd);
         a.imul(asms, asms);
         a.add(asmrd, asms);
@@ -116,10 +116,10 @@ bool obfuscator::insert_polynomial_opaque(
         a.jne(ok_lbl);
         a.ud2();
     } else {
-        uint32_t k = (uint32_t)rand() | 0x5A3C1235u;
+        uint32_t k = ent8_rand32() | 0x5A3C1235u;
         a.mov(asmrd, x86::rsp);
         a.mov(asms, asmrd);
-        a.ror(asms, (uint8_t)(3 + (rand() % 23)));
+        a.ror(asms, (uint8_t)(3u + (ent8_rand32() % 23u)));
         a.xor_(asms, (int32_t)k);
         // asmrl = (x | y) - (x ^ y) - (x & y) == 0
         a.mov(asmrl, asmrd);
@@ -150,8 +150,12 @@ bool obfuscator::insert_polynomial_opaque(
     for (auto& ji : jit)
         ji.block_id = bid;
     resolve_internal_branches(jit, func->func_id);
-    instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
-    instruction += (int)jit.size();
+    size_t jsz = jit.size();
+    instruction = func->instructions.insert(
+        instruction,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instruction += (ptrdiff_t)jsz;
     return true;
 }
 
@@ -170,9 +174,9 @@ bool obfuscator::insert_xor_chain_opaque(
         return false;
     if (!asmrd.isGpq() || !asms.isGpq() || !asmrt.isGpq())
         return false;
-    uint32_t k1 = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
-    uint32_t k2 = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    uint32_t k1 = ent8_rand32();
+    uint32_t k2 = ent8_rand32();
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
     a.pushfq();
@@ -205,8 +209,12 @@ bool obfuscator::insert_xor_chain_opaque(
     for (auto& ji : jit)
         ji.block_id = bid;
     resolve_internal_branches(jit, func->func_id);
-    instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
-    instruction += (int)jit.size();
+    size_t jsz = jit.size();
+    instruction = func->instructions.insert(
+        instruction,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instruction += (ptrdiff_t)jsz;
     return true;
 }
 
@@ -218,8 +226,8 @@ bool obfuscator::insert_division_opaque(
     (void)info;
     // Save RAX, RDX, RCX, and RFLAGS explicitly because x86 IDIV always uses
     // EDX:EAX (or RDX:RAX) implicitly and overwrites both quotient and remainder.
-    int32_t k1 = (int32_t)((rand() % 0x3FFBu) + 3u);
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    int32_t k1 = (int32_t)((ent8_rand32() % 0x3FFBu) + 3u);
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
     a.pushfq();
@@ -251,8 +259,12 @@ bool obfuscator::insert_division_opaque(
     for (auto& ji : jit)
         ji.block_id = bid;
     resolve_internal_branches(jit, func->func_id);
-    instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
-    instruction += (int)jit.size();
+    size_t jsz = jit.size();
+    instruction = func->instructions.insert(
+        instruction,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instruction += (ptrdiff_t)jsz;
     return true;
 }
 
@@ -270,9 +282,9 @@ bool obfuscator::insert_rotate_opaque(
         return false;
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
-    uint8_t rot1 = (uint8_t)(1 + (rand() % 31));
-    uint32_t k = ((uint32_t)rand() << 16) ^ (uint32_t)rand() | 1u;
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    uint8_t rot1 = (uint8_t)(1u + (ent8_rand32() % 31u));
+    uint32_t k = ent8_rand32() | 1u;
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
     a.pushfq();
@@ -302,8 +314,12 @@ bool obfuscator::insert_rotate_opaque(
     for (auto& ji : jit)
         ji.block_id = bid;
     resolve_internal_branches(jit, func->func_id);
-    instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
-    instruction += (int)jit.size();
+    size_t jsz = jit.size();
+    instruction = func->instructions.insert(
+        instruction,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instruction += (ptrdiff_t)jsz;
     return true;
 }
 
@@ -312,7 +328,7 @@ bool obfuscator::insert_advanced_opaque(
     vector<obfuscator::instruction_t>::iterator& instruction,
     const InstrInfo& info)
 {
-    int choice = rand() % 4;
+    int choice = (int)(ent8_rand32() % 4u);
     switch (choice) {
         case 0:
         case 1: return insert_polynomial_opaque(func, instruction, info);
@@ -336,11 +352,11 @@ bool obfuscator::insert_opaque_predicate(
         return false;
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
-    uint32_t m = (((uint32_t)rand() << 16) ^ (uint32_t)rand()) | 1u;
+    uint32_t m = ent8_rand32() | 1u;
     if (m == 1u) m = 0x9E3779B1u;
     uint32_t m_inv = modinv32_op(m);
-    uint32_t c = ((uint32_t)rand() << 16) ^ (uint32_t)rand();
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    uint32_t c = ent8_rand32();
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
     a.pushfq();
@@ -370,7 +386,11 @@ bool obfuscator::insert_opaque_predicate(
     for (auto& ji : jit)
         ji.block_id = bid;
     resolve_internal_branches(jit, func->func_id);
-    instruction = func->instructions.insert(instruction, jit.begin(), jit.end());
-    instruction += (int)jit.size();
+    size_t jsz = jit.size();
+    instruction = func->instructions.insert(
+        instruction,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instruction += (ptrdiff_t)jsz;
     return true;
 }

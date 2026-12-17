@@ -4,6 +4,7 @@
 #include <vector>
 #include <unordered_map>
 #include <unordered_set>
+#include <algorithm>
 #include <Zydis/Zydis.h>
 using namespace std;
 struct RegSet {
@@ -69,16 +70,17 @@ struct FuncAnalysis {
     string error;
     uint64_t    base_rva  = 0;
     size_t      func_size = 0;
-    vector<BBInfo>                     blocks;
-    unordered_map<uint64_t, InstrInfo> instr_map;
+    vector<BBInfo>    blocks;
+    vector<InstrInfo> instrs;
     ObfProfile  profile;
     int crypto_count = 0;
     int loop_count   = 0;
     int merge_count  = 0;
     int total_instrs = 0;
     const InstrInfo* get(uint64_t rva) const {
-        auto it = instr_map.find(rva);
-        return (it == instr_map.end()) ? nullptr : &it->second;
+        auto it = lower_bound(instrs.begin(), instrs.end(), rva,
+                              [](const InstrInfo& info, uint64_t v) { return info.rva < v; });
+        return (it != instrs.end() && it->rva == rva) ? &(*it) : nullptr;
     }
 };
 FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t base_rva);

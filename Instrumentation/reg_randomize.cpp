@@ -59,7 +59,7 @@ bool obfuscator::randomize_register_usage(
             continue;
 
         x86::Gp alt64;
-        int start_pick = rand() % 7;
+        int start_pick = (int)(ent8_rand32() % 7u);
         for (int k = 0; k < 7; ++k) {
             const auto& cand = alt_pool[(start_pick + k) % 7];
             if (cand.id() != dst.id() && cand.id() != src.id()) {
@@ -75,8 +75,7 @@ bool obfuscator::randomize_register_usage(
         x86::Gp s_reg = is64 ? static_cast<x86::Gp>(src.r64()) : static_cast<x86::Gp>(src.r32());
         x86::Gp a_reg = is64 ? static_cast<x86::Gp>(alt64.r64()) : static_cast<x86::Gp>(alt64.r32());
 
-        asmjit::CodeHolder ch;
-        ch.init(rt.environment());
+        auto& ch = acquire_code_holder();
         x86::Assembler a(&ch);
         a.push(alt64);
         a.mov(a_reg, s_reg);
@@ -107,7 +106,8 @@ bool obfuscator::randomize_register_usage(
 
         func_iter->instructions.erase(func_iter->instructions.begin() + idx);
         func_iter->instructions.insert(func_iter->instructions.begin() + idx,
-                                       jit.begin(), jit.end());
+                                       make_move_iterator(jit.begin()),
+                                       make_move_iterator(jit.end()));
         idx += jit.size() - 1;
         ++replacements;
     }

@@ -32,9 +32,45 @@
 #define LOG_FATAL(fmt, ...)      fprintf(stderr, MSG_ERR_FATAL fmt, ##__VA_ARGS__)
 #define LOG_DBG(fmt, ...)        ((void)0)
 
+#include <stdint.h>
+#include <intrin.h>
+
+static inline uint64_t ent8_splitmix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+static inline uint64_t ent8_rand64() {
+    static volatile long long g_seed_seq = 0;
+    thread_local uint64_t s = 0;
+    if (s == 0) {
+        long long seq = _InterlockedIncrement64(&g_seed_seq);
+        uint64_t seed = __rdtsc() ^ ((uint64_t)(uintptr_t)&s * 0xD6E8FEB86659FD93ULL) ^ ((uint64_t)seq * 0x9E3779B97F4A7C15ULL);
+        s = ent8_splitmix64(seed);
+        if (s == 0) s = 0x9E3779B97F4A7C15ULL;
+    }
+    s ^= s >> 12;
+    s ^= s << 25;
+    s ^= s >> 27;
+    return s * 0x2545F4914F6CDD1DULL;
+}
+
+static inline uint32_t ent8_rand32() {
+    return (uint32_t)(ent8_rand64() >> 32);
+}
+
+struct Ent8FastRng {
+    using result_type = uint32_t;
+    static constexpr uint32_t min() { return 0u; }
+    static constexpr uint32_t max() { return 0xFFFFFFFFu; }
+    uint32_t operator()() const { return ent8_rand32(); }
+};
+
 // ── Obfuscation probability gates ──────────────────────────────────
-//  OBF_GATE(n) → true with 1/n probability   (rand() % n == 0)
-#define OBF_GATE(n)              ((rand() % (n)) == 0)
+//  OBF_GATE(n) → true with 1/n probability   (thread-local fast PRNG)
+#define OBF_GATE(n)              ((ent8_rand32() % (uint32_t)(n)) == 0u)
 
 // ── CFG / SSA skip thresholds ──────────────────────────────────────
 #define CFG_MAX_FUNC_BYTES       (32u * 1024)    // 32 KB

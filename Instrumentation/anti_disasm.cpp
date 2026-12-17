@@ -26,7 +26,7 @@ static int inject_raw_gadget(
     ni.has_relative            = false;
     ni.isjmpcall               = false;
     ni.relative.target_inst_id = -1;
-    it = instrs.insert(it, ni);
+    it = instrs.insert(it, move(ni));
     it += 1;
     return 1;
 }
@@ -43,25 +43,22 @@ static int inject_blob(
     uint32_t off = 0;
     ZydisDisassembledInstruction zy{};
     while (off < (uint32_t)blob.size() &&
-           ZYAN_SUCCESS(ZydisDisassembleIntel(
-               ZYDIS_MACHINE_MODE_LONG_64,
-               (ZyanU64)(blob.data() + off),
-               blob.data() + off,
-               blob.size() - off, &zy))) {
+           obfuscator::fast_decode(blob.data() + off, blob.size() - off,
+                                   (uint64_t)(blob.data() + off), zy)) {
         obfuscator::instruction_t ni{};
         vector<uint8_t> raw(blob.data() + off,
                             blob.data() + off + zy.info.length);
-        ni.load(fid, raw);
+        ni.load(fid, move(raw));
         ni.block_id     = it->block_id;
         ni.has_relative = false;
         ni.isjmpcall    = false;
-        recs.push_back(ni);
+        recs.push_back(move(ni));
         off += zy.info.length;
     }
     if (recs.empty())
         return 0;
     int cnt = (int)recs.size();
-    it = instrs.insert(it, recs.begin(), recs.end());
+    it = instrs.insert(it, make_move_iterator(recs.begin()), make_move_iterator(recs.end()));
     it += cnt;
     return cnt;
 }
@@ -76,7 +73,7 @@ static pair<uint8_t, uint8_t> pick_jcc_pair() {
         { 0x7C, 0x7D }, // jl  / jge
         { 0x7E, 0x7F }, // jle / jg
     };
-    return pairs[rand() % 7];
+    return pairs[ent8_rand32() % 7u];
 }
 
 // 1. Complementary Jcc overlapping-instruction desync:
@@ -95,7 +92,7 @@ static vector<uint8_t> gadget_jcc_overlap() {
         { 0xC2, 0x10 },       // ret 0x10 (fake function epilogue)
     };
     auto [c1, c2] = pick_jcc_pair();
-    const auto& r = rogues[rand() % 8];
+    const auto& r = rogues[ent8_rand32() % 8u];
     uint8_t L = (uint8_t)r.size();
     vector<uint8_t> out = { c1, (uint8_t)(2 + L), c2, L };
     out.insert(out.end(), r.begin(), r.end());
@@ -114,8 +111,8 @@ static vector<uint8_t> gadget_nested_pyramid() {
     };
     auto [c1, nc1] = pick_jcc_pair();
     auto [c2, nc2] = pick_jcc_pair();
-    const auto& s1 = s1_tbl[rand() % 4];
-    const auto& s2 = s2_tbl[rand() % 4];
+    const auto& s1 = s1_tbl[ent8_rand32() % 4u];
+    const auto& s2 = s2_tbl[ent8_rand32() % 4u];
     return {
         c1, 0x04, nc1, 0x02, s1[0], s1[1],
         c2, 0x04, nc2, 0x02, s2[0], s2[1]
@@ -140,7 +137,7 @@ static vector<uint8_t> gadget_mid_insn_overlap() {
 //    followed by a rogue opcode byte.
 static vector<uint8_t> gadget_fake_stack_corrupt() {
     auto [c1, nc1] = pick_jcc_pair();
-    if (rand() % 2 == 0) {
+    if ((ent8_rand32() & 1u) == 0u) {
         // Unreachable: sub rsp, 0x3F18 ; db 0xE8
         return {
             c1, 0x0A, nc1, 0x08,
@@ -160,10 +157,11 @@ static vector<uint8_t> gadget_fake_stack_corrupt() {
 //    Complementary Jcc jumps over a bogus call rel32 + rogue mov rax, imm64 prefix.
 static vector<uint8_t> gadget_fake_call_desync() {
     auto [c1, nc1] = pick_jcc_pair();
-    uint8_t b0 = (uint8_t)(0x10 + (rand() & 0x7F));
-    uint8_t b1 = (uint8_t)(rand() & 0xFF);
-    uint8_t b2 = (uint8_t)(rand() & 0xFF);
-    uint8_t b3 = (uint8_t)((rand() % 2) ? 0x00 : 0xFF);
+    uint32_t rv = ent8_rand32();
+    uint8_t b0 = (uint8_t)(0x10u + (rv & 0x7Fu));
+    uint8_t b1 = (uint8_t)((rv >> 8) & 0xFFu);
+    uint8_t b2 = (uint8_t)((rv >> 16) & 0xFFu);
+    uint8_t b3 = (uint8_t)(((rv >> 24) & 1u) ? 0x00u : 0xFFu);
     return {
         c1, 0x09, nc1, 0x07,
         0xE8, b0, b1, b2, b3,
@@ -187,7 +185,7 @@ static vector<uint8_t> gadget_decompiler_sp_break() {
 }
 
 static vector<uint8_t> pick_aggressive_gadget() {
-    switch (rand() % 6) {
+    switch (ent8_rand32() % 6u) {
     case 0: return gadget_jcc_overlap();
     case 1: return gadget_nested_pyramid();
     case 2: return gadget_mid_insn_overlap();
@@ -206,7 +204,7 @@ static vector<uint8_t> nop_multibyte() {
         { 0x0F,0x1F,0x84,0x00,0x00,0x00,0x00,0x00 },
         { 0x66,0x0F,0x1F,0x84,0x00,0x00,0x00,0x00,0x00 },
     };
-    return forms[rand() % 5];
+    return forms[ent8_rand32() % 5u];
 }
 static vector<uint8_t> nop_seg_prefix() {
     static const vector<uint8_t> forms[] = {
@@ -216,7 +214,7 @@ static vector<uint8_t> nop_seg_prefix() {
         { 0x2E, 0x66,0x0F,0x1F,0x44,0x00,0x00 },
         { 0x3E, 0x0F,0x1F,0x80,0x00,0x00,0x00,0x00 },
     };
-    return forms[rand() % 5];
+    return forms[ent8_rand32() % 5u];
 }
 static vector<uint8_t> nop_rex_selfmov() {
     static const vector<uint8_t> forms[] = {
@@ -231,10 +229,10 @@ static vector<uint8_t> nop_rex_selfmov() {
         { 0x4D,0x89,0xD2 },
         { 0x4D,0x89,0xDB },
     };
-    return forms[rand() % 10];
+    return forms[ent8_rand32() % 10u];
 }
 static vector<uint8_t> pick_nop() {
-    switch (rand() % 3) {
+    switch (ent8_rand32() % 3u) {
     case 0: return nop_multibyte();
     case 1: return nop_seg_prefix();
     case 2: return nop_rex_selfmov();
@@ -275,7 +273,7 @@ bool obfuscator::splice_junk(
 {
     if (!safe_to_inject(instruction))
         return false;
-    if (rand() % 3 != 0)
+    if ((ent8_rand32() % 3u) != 0u)
         inject_raw_gadget(func->func_id, func->instructions, instruction, pick_aggressive_gadget());
     else
         inject_blob(func->func_id, func->instructions, instruction, pick_nop());
@@ -289,7 +287,7 @@ bool obfuscator::widen_cf_noise(
     if (!safe_to_inject(instruction))
         return false;
     inject_raw_gadget(func->func_id, func->instructions, instruction, pick_aggressive_gadget());
-    if (rand() % 3 == 0)
+    if ((ent8_rand32() % 3u) == 0u)
         inject_blob(func->func_id, func->instructions, instruction, pick_nop());
     return true;
 }

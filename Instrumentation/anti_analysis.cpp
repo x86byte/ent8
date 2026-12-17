@@ -54,16 +54,16 @@ bool obfuscator::polymorphic_instruction(
         ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX,
         ZYDIS_REGISTER_R8, ZYDIS_REGISTER_R9, ZYDIS_REGISTER_R10, ZYDIS_REGISTER_R11
     };
-    int count = 1 + rand() % 2;
+    int count = 1 + (int)(ent8_rand32() % 2u);
     for (int n = 0; n < count; n++) {
-        ZydisRegister rd = regs[rand() % 7];
+        ZydisRegister rd = regs[ent8_rand32() % 7u];
         auto asmrd = resolve_reg(rd);
         if (!asmrd.isValid())
             continue;
         if (!asmrd.isGpq())
             continue;
-        uint64_t magic = ((uint64_t)rand() << 32) | rand();
-        asmjit::CodeHolder ch; ch.init(rt.environment());
+        uint64_t magic = ent8_rand64();
+        auto& ch = acquire_code_holder();
         x86::Assembler a(&ch);
         a.pushfq();
         a.push(asmrd);
@@ -85,8 +85,12 @@ bool obfuscator::polymorphic_instruction(
         int bid = instr_iter->block_id;
         for (auto& ji : jit)
             ji.block_id = bid;
-        instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-        instr_iter += (int)jit.size();
+        size_t jsz = jit.size();
+        instr_iter = func_iter->instructions.insert(
+            instr_iter,
+            make_move_iterator(jit.begin()),
+            make_move_iterator(jit.end()));
+        instr_iter += (ptrdiff_t)jsz;
     }
     return true;
 }
@@ -102,16 +106,16 @@ bool obfuscator::inject_garbage_junk(
     static const ZydisRegister safe_regs[] = {
         ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_R10, ZYDIS_REGISTER_R11
     };
-    int count = 1 + rand() % 2;
+    int count = 1 + (int)(ent8_rand32() % 2u);
     for (int n = 0; n < count; n++) {
-        ZydisRegister rd = safe_regs[rand() % 4];
+        ZydisRegister rd = safe_regs[ent8_rand32() % 4u];
         auto asmrd = resolve_reg(rd);
         if (!asmrd.isValid())
             continue;
         if (!asmrd.isGpq())
             continue;
-        uint64_t val1 = ((uint64_t)rand() << 32) | rand();
-        asmjit::CodeHolder ch; ch.init(rt.environment());
+        uint64_t val1 = ent8_rand64();
+        auto& ch = acquire_code_holder();
         x86::Assembler a(&ch);
         a.pushfq();
         a.push(asmrd);
@@ -130,8 +134,12 @@ bool obfuscator::inject_garbage_junk(
         int bid = instr_iter->block_id;
         for (auto& ji : jit)
             ji.block_id = bid;
-        instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-        instr_iter += (int)jit.size();
+        size_t jsz = jit.size();
+        instr_iter = func_iter->instructions.insert(
+            instr_iter,
+            make_move_iterator(jit.begin()),
+            make_move_iterator(jit.end()));
+        instr_iter += (ptrdiff_t)jsz;
     }
     return true;
 }
@@ -145,12 +153,12 @@ bool obfuscator::inject_fake_call_graph(
     if (last_m != ZYDIS_MNEMONIC_RET && last_m != ZYDIS_MNEMONIC_JMP &&
         last_m != ZYDIS_MNEMONIC_UD2 && last_m != ZYDIS_MNEMONIC_INT3)
         return false;
-    if (rand() % 3 != 0)
+    if ((ent8_rand32() % 3u) != 0u)
         return false;
     auto dead_list = get_function_dead_registers(func_iter);
     if (dead_list.empty())
         return false;
-    ZydisRegister rd = dead_list[rand() % (int)dead_list.size()];
+    ZydisRegister rd = dead_list[ent8_rand32() % (uint32_t)dead_list.size()];
     auto asmrd = resolve_reg(rd);
     if (!asmrd.isValid())
         asmrd = resolve_reg(ZYDIS_REGISTER_RAX);
@@ -158,7 +166,7 @@ bool obfuscator::inject_fake_call_graph(
         return false;
     if (!asmrd.isGpq())
         return false;
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     auto label_skip = a.newLabel();
     auto label_fake = a.newLabel();
@@ -190,7 +198,7 @@ bool obfuscator::inject_fake_call_graph(
         if (inst.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_CALL) {
             inst.has_relative = false;
             inst.isjmpcall = false;
-            uint32_t fake = fake_targets[rand() % 8];
+            uint32_t fake = fake_targets[ent8_rand32() % 8u];
             inst.raw_bytes[1] = (uint8_t)(fake & 0xFF);
             inst.raw_bytes[2] = (uint8_t)((fake >> 8) & 0xFF);
             inst.raw_bytes[3] = (uint8_t)((fake >> 16) & 0xFF);
@@ -200,7 +208,7 @@ bool obfuscator::inject_fake_call_graph(
             inst.isjmpcall = false;
         }
     }
-    instrs.insert(instrs.end(), jit.begin(), jit.end());
+    instrs.insert(instrs.end(), make_move_iterator(jit.begin()), make_move_iterator(jit.end()));
     return true;
 }
 bool obfuscator::inject_register_confusion(
@@ -212,18 +220,18 @@ bool obfuscator::inject_register_confusion(
         ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX,
         ZYDIS_REGISTER_R8, ZYDIS_REGISTER_R9
     };
-    ZydisRegister rd = safe_regs[rand() % 5];
-    ZydisRegister rs = safe_regs[rand() % 5];
-    if (rd == rs) rs = safe_regs[(rand() + 1)
-        % 5];
+    uint32_t pick0 = ent8_rand32() % 5u;
+    ZydisRegister rd = safe_regs[pick0];
+    ZydisRegister rs = safe_regs[ent8_rand32() % 5u];
+    if (rd == rs) rs = safe_regs[(pick0 + 1u) % 5u];
     auto asmrd = resolve_reg(rd);
     auto asms = resolve_reg(rs);
     if (!asmrd.isValid() || !asms.isValid())
         return false;
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
-    uint64_t imm = ((uint64_t)rand() << 32) | rand();
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    uint64_t imm = ent8_rand64();
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.pushfq();
     a.push(asmrd);
@@ -245,8 +253,12 @@ bool obfuscator::inject_register_confusion(
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-    instr_iter += (int)jit.size();
+    size_t jsz = jit.size();
+    instr_iter = func_iter->instructions.insert(
+        instr_iter,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instr_iter += (ptrdiff_t)jsz;
     return true;
 }
 bool obfuscator::inject_fake_control_flow(
@@ -258,19 +270,19 @@ bool obfuscator::inject_fake_control_flow(
         ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX,
         ZYDIS_REGISTER_R8, ZYDIS_REGISTER_R9
     };
-    ZydisRegister rd = safe_regs[rand() % 5];
-    ZydisRegister rs = safe_regs[rand() % 5];
-    if (rd == rs) rs = safe_regs[(rand() + 1)
-        % 5];
+    uint32_t pick0 = ent8_rand32() % 5u;
+    ZydisRegister rd = safe_regs[pick0];
+    ZydisRegister rs = safe_regs[ent8_rand32() % 5u];
+    if (rd == rs) rs = safe_regs[(pick0 + 1u) % 5u];
     auto asmrd = resolve_reg(rd);
     auto asms = resolve_reg(rs);
     if (!asmrd.isValid() || !asms.isValid())
         return false;
     if (!asmrd.isGpq() || !asms.isGpq())
         return false;
-    uint64_t imm1 = ((uint64_t)rand() << 32) | rand();
-    uint64_t imm2 = ((uint64_t)rand() << 32) | rand();
-    asmjit::CodeHolder ch; ch.init(rt.environment());
+    uint64_t imm1 = ent8_rand64();
+    uint64_t imm2 = ent8_rand64();
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.pushfq();
     a.push(asmrd);
@@ -292,7 +304,11 @@ bool obfuscator::inject_fake_control_flow(
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    instr_iter = func_iter->instructions.insert(instr_iter, jit.begin(), jit.end());
-    instr_iter += (int)jit.size();
+    size_t jsz = jit.size();
+    instr_iter = func_iter->instructions.insert(
+        instr_iter,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    instr_iter += (ptrdiff_t)jsz;
     return true;
 }

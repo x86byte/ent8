@@ -44,9 +44,13 @@ static bool splice_logic_replacement(
     jit.front().inst_id = orig_id;
 
     size_t idx = (size_t)(ins - func->instructions.begin());
+    size_t jsz = jit.size();
     func->instructions.erase(func->instructions.begin() + idx);
-    ins = func->instructions.insert(func->instructions.begin() + idx, jit.begin(), jit.end());
-    ins += (int)jit.size() - 1;
+    ins = func->instructions.insert(
+        func->instructions.begin() + idx,
+        make_move_iterator(jit.begin()),
+        make_move_iterator(jit.end()));
+    ins += (ptrdiff_t)jsz - 1;
     return true;
 }
 
@@ -72,10 +76,9 @@ bool obfuscator::mangle_xor(
         return false;
 
     int32_t imm = (int32_t)imm64;
-    int32_t k   = (int32_t)(((uint32_t)rand() << 16) ^ (uint32_t)rand());
+    int32_t k   = (int32_t)ent8_rand32();
 
-    asmjit::CodeHolder ch;
-    ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     if (op0.size == 64) {
         a.xor_(base0.r64(), k);
@@ -105,13 +108,12 @@ bool obfuscator::mangle_and(
         return false;
 
     uint32_t imm   = (uint32_t)op1.imm.value.u;
-    uint32_t extra = (((uint32_t)rand() << 16) ^ (uint32_t)rand()) & ~imm;
+    uint32_t extra = ent8_rand32() & ~imm;
     uint32_t mask1 = imm | extra;
     if (mask1 == imm)
         return false;
 
-    asmjit::CodeHolder ch;
-    ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.and_(r0, (int32_t)mask1);
     a.and_(r0, (int32_t)imm);
@@ -139,7 +141,7 @@ bool obfuscator::mangle_or(
     if (imm == 0)
         return false;
 
-    uint32_t rand_mask = (((uint32_t)rand() << 16) ^ (uint32_t)rand());
+    uint32_t rand_mask = ent8_rand32();
     uint32_t m1 = imm &  rand_mask;
     uint32_t m2 = imm & ~rand_mask;
     if (m1 == 0 || m2 == 0) {
@@ -150,8 +152,7 @@ bool obfuscator::mangle_or(
             return false;
     }
 
-    asmjit::CodeHolder ch;
-    ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.or_(r0, (int32_t)m1);
     a.or_(r0, (int32_t)m2);

@@ -24,6 +24,9 @@ static inline void dbg_log(const char* fmt, ...) {
 #include <algorithm>
 #include <unordered_map>
 #include <vector>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <asmjit/asmjit.h>
 using namespace std;
 using namespace asmjit;
@@ -83,13 +86,42 @@ public:
                    runtime_address == other.runtime_address;
         }
     };
+    struct pre_insn_t {
+        uint32_t off_in_fn;
+        int32_t  inst_id;
+        int32_t  target_func_id;
+        int32_t  target_inst_id;
+        uint64_t location_of_data;
+        uint8_t  len;
+        uint8_t  rel_off;
+        uint8_t  rel_size;
+        uint8_t  flags; // bit0=is_first, bit1=has_relative, bit2=isjmpcall
+    };
+    struct compact_reloc_t {
+        uint32_t code_off;
+        uint32_t tgt_byte_off;
+        uint64_t orig_runtime_address;
+        uint64_t location_of_data;
+        int32_t  target_func_id;
+        int32_t  target_inst_id;
+        uint8_t  len;
+        uint8_t  rel_off;
+        uint8_t  rel_size;
+        uint8_t  flags; // bit0=isjmpcall, bit1=intra_resolved, bit2=tgt_is_first
+    };
     struct function_t {
         int func_id = 0;
         string name;
         vector<instruction_t> instructions;
-        map<int, uint64_t> inst_id_index;
+        vector<pre_insn_t> pre_insns;
+        vector<uint8_t> compacted_code;
+        vector<compact_reloc_t> compacted_relocs;
         uint32_t offset = 0;
         uint32_t size = 0;
+        uint32_t compacted_size = 0;
+        uint64_t first_runtime_va = 0;
+        int32_t  first_inst_id = -1;
+        uint64_t reloc_base_va = 0;
         function_t() = default;
         function_t(int func_id, string name, uint32_t offset, uint32_t size) 
             : func_id(func_id), name(name), offset(offset), size(size) {}
@@ -101,12 +133,25 @@ public:
         bool has_jumptables = false;
         bool is_virtualized = false;
         bool is_flattened = false;
+        bool ends_terminating = false;
         uint8_t prolog_size = 0;
         unordered_map<int, size_t> fast_inst_lut;
     };
-    struct va_record_t {
-        int func_id;
-        int instr_slot;
+    struct va_entry_t {
+        uint64_t va;
+        int32_t  func_id;
+        int32_t  inst_id;
+        uint8_t  is_first;
+    };
+    struct cross_target_t {
+        int32_t  func_id;
+        uint32_t byte_off;
+        bool     is_first;
+    };
+    struct str_cand_t {
+        uint32_t rva;
+        uint32_t blen;
+        int      priority;
     };
     explicit obfuscator(PeFile* pe);
     void register_function_table(vector<PdbReader::FuncInfo> syms);
@@ -115,21 +160,32 @@ public:
     vector<instruction_t> disassemble_blob(const uint8_t* buf, uint32_t len);
     bool resolve_va_to_instr(uint64_t va, instruction_t** out_instr, function_t** out_func);
     bool query_instr_by_id(int fid, int iid, instruction_t* out);
-    static int instruction_id;
+    static int alloc_inst_id();
+    static bool fast_decode(const uint8_t* ptr, size_t len, uint64_t va,
+                            ZydisDisassembledInstruction& out);
+    static atomic<int> instruction_id;
     static int function_iterator;
 private:
     PeFile* pe;
     vector<function_t> functions;
     unordered_map<int, size_t> func_id_to_idx;
-    map<uint64_t, va_record_t> va_map;
+    vector<va_entry_t> va_table;
+    unordered_set<int> cross_target_iids;
+    unordered_map<int, cross_target_t> cross_target_offs;
+    vector<str_cand_t> cached_str_cands;
     map<int, FuncAnalysis> func_analyses;
     JitRuntime rt;
     uint32_t total_size_used = 0;
     uint32_t last_enc_strings = 0;
     uint32_t last_hidden_imports = 0;
     bool is_rust = false;
+    void set_active_fa(const FuncAnalysis* fa, int fid);
+    const FuncAnalysis* get_active_fa(int fid) const;
+    asmjit::CodeHolder& acquire_code_holder();
     void rebuild_fast_lookup(function_t& fn);
     void rebuild_all_fast_lookups();
+    bool rehydrate_function(function_t& fn);
+    void compact_function(function_t& fn, vector<pair<int, cross_target_t>>& local_cross);
     void inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub);
     void mark_dispatch_tables();
     bool index_reloc_refs();

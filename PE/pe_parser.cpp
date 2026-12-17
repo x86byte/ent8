@@ -20,10 +20,16 @@ using namespace std;
 PeFile::PeFile(const string& path) : path_(path) {
     if (!filesystem::exists(path))
         throw runtime_error("PeFile: path does not exist: " + path);
-    ifstream fs(path, ios::binary);
+    ifstream fs(path, ios::binary | ios::ate);
     if (!fs)
         throw runtime_error("PeFile: cannot open: " + path);
-    raw_.assign(istreambuf_iterator<char>(fs), {});
+    const streamoff file_sz = fs.tellg();
+    if (file_sz <= 0)
+        throw runtime_error("PeFile: empty file: " + path);
+    raw_.resize(static_cast<size_t>(file_sz));
+    fs.seekg(0, ios::beg);
+    if (!fs.read(reinterpret_cast<char*>(raw_.data()), file_sz))
+        throw runtime_error("PeFile: read failed: " + path);
     fs.close();
     if (raw_.size() < sizeof(IMAGE_DOS_HEADER))
         throw runtime_error("PeFile: file too small for DOS header");
@@ -72,6 +78,34 @@ PeFile::PeFile(const string& path) : path_(path) {
                     raw_.data() + s.PointerToRawData,
                     s.SizeOfRawData);
     }
+
+    // Extract CodeView PDB path before discarding the on-disk raw buffer.
+    if (nt_raw->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DEBUG) {
+        const auto& dbg_dir = nt_raw->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
+        if (dbg_dir.VirtualAddress && dbg_dir.Size >= sizeof(IMAGE_DEBUG_DIRECTORY) &&
+            (size_t)dbg_dir.VirtualAddress + dbg_dir.Size <= buf_.size()) {
+            const size_t cnt = dbg_dir.Size / sizeof(IMAGE_DEBUG_DIRECTORY);
+            const auto* dirs = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(buf_.data() + dbg_dir.VirtualAddress);
+            for (size_t i = 0; i < cnt; ++i) {
+                if (dirs[i].Type != IMAGE_DEBUG_TYPE_CODEVIEW || dirs[i].PointerToRawData == 0)
+                    continue;
+                constexpr size_t kCvPathOff = sizeof(uint32_t) + 16u + sizeof(uint32_t); // CvSignature + Signature(16) + Age
+                if (dirs[i].SizeOfData <= kCvPathOff ||
+                    (size_t)dirs[i].PointerToRawData + dirs[i].SizeOfData > raw_.size())
+                    continue;
+                const char* pname = reinterpret_cast<const char*>(
+                    raw_.data() + dirs[i].PointerToRawData + kCvPathOff);
+                const size_t max_len = dirs[i].SizeOfData - kCvPathOff;
+                const size_t slen = strnlen(pname, max_len);
+                if (slen > 0) {
+                    pdb_hint_.assign(pname, slen);
+                    break;
+                }
+            }
+        }
+    }
+
+    release_raw();
     detect_arch();
     detect_type();
 }
@@ -97,7 +131,13 @@ void PeFile::detect_type() {
 }
 vector<uint8_t>* PeFile::buffer()     { return &buf_; }
 vector<uint8_t>* PeFile::raw_buffer() { return &raw_; }
+void             PeFile::release_raw() { vector<uint8_t>().swap(raw_); }
 string           PeFile::path() const { return path_; }
+const string&    PeFile::pdb_hint() const { return pdb_hint_; }
+void             PeFile::reserve_buffer(uint32_t capacity) {
+    if (capacity > buf_.capacity())
+        buf_.reserve(capacity);
+}
 PeType                PeFile::type() const { return type_; }
 PeArch                PeFile::arch() const { return arch_; }
 PIMAGE_DOS_HEADER PeFile::dos() {
@@ -278,6 +318,8 @@ void PeFile::save(const string& out_path,
     ofstream ofs(out_path, ios::binary | ios::trunc);
     if (!ofs)
         throw runtime_error("PeFile::save: cannot open output: " + out_path);
+    vector<char> io_buf(1024u * 1024u);
+    ofs.rdbuf()->pubsetbuf(io_buf.data(), (streamsize)io_buf.size());
     if (!ofs.write(reinterpret_cast<char*>(buf_.data()), opt_hdr()->SizeOfImage))
         throw runtime_error("PeFile::save: write failed");
     ofs.close();

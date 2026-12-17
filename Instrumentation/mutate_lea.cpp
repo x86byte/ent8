@@ -11,13 +11,9 @@ bool obfuscator::mangle_lea(vector<obfuscator::function_t>::iterator& function, 
     if (!x86_reg.isValid() || !x86_reg.isGpq() || x86_reg.id() == x86::rsp.id())
         return false;
 
-    random_device rd;
-    mt19937 generator(rd());
-    uniform_int_distribution<uint32_t> distribution(0x10000u, 0x0FFFFFFFu);
-    uint32_t rand_add_val = distribution(generator);
+    uint32_t rand_add_val = 0x10000u + (ent8_rand32() % (0x0FFFFFFFu - 0x10000u + 1u));
 
-    asmjit::CodeHolder ch;
-    ch.init(rt.environment());
+    auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     a.lea(x86_reg, x86::ptr(x86_reg, -static_cast<int32_t>(rand_add_val)));
     const uint8_t* sb = ch.textSection()->buffer().data();
@@ -30,9 +26,13 @@ bool obfuscator::mangle_lea(vector<obfuscator::function_t>::iterator& function, 
 
     int bid = instruction->block_id;
     instruction->location_of_data += rand_add_val;
-    for (auto jit : jitinstructions) {
+    for (auto& jit : jitinstructions)
         jit.block_id = bid;
-        instruction = function->instructions.insert(instruction + 1, jit);
-    }
+    size_t cnt = jitinstructions.size();
+    instruction = function->instructions.insert(
+        instruction + 1,
+        make_move_iterator(jitinstructions.begin()),
+        make_move_iterator(jitinstructions.end()));
+    instruction += (ptrdiff_t)cnt - 1;
     return true;
 }

@@ -82,12 +82,13 @@ int main(int argc, char* argv[]) {
         pe.release_raw();
         println(MSG_INFO "PDB    : %d function(s) found\n",
                (int)functions.size());
-        uint32_t n_fns     = (uint32_t)functions.size();
-        uint32_t pdata_mul = (pe.type() == PeType::SYS) ? 1u : 2u;
-        uint32_t rsdata_sz = PE_RSDATA_OVERHEAD + (n_fns * pdata_mul + 64u) * PE_RSDATA_ENTRY_SIZE;
-        uint32_t rs = PE_RSDATA_INIT;
-        while (rs < rsdata_sz) rs <<= 1;
-        rsdata_sz = rs;
+        const uint64_t n_fns64   = functions.size();
+        const uint64_t pdata_mul = (pe.type() == PeType::SYS) ? 1u : 2u;
+        const uint64_t raw_rs64  = PE_RSDATA_OVERHEAD + (n_fns64 * pdata_mul + 64u) * PE_RSDATA_ENTRY_SIZE;
+        uint32_t rsdata_sz = PE_RSDATA_INIT;
+        while (rsdata_sz < raw_rs64 && rsdata_sz < (1u << 29))
+            rsdata_sz <<= 1;
+        uint32_t n_fns = (uint32_t)min<uint64_t>(n_fns64, 0xFFFFFFFFULL);
 
         auto* orig_txt = pe.section(".text");
         const uint32_t orig_txt_sz = orig_txt ? max(orig_txt->Misc.VirtualSize, orig_txt->SizeOfRawData) : 0u;
@@ -98,7 +99,9 @@ int main(int argc, char* argv[]) {
             0x10000u);
 
         // Pre-reserve final PE image buffer once to eliminate reallocation spikes.
-        pe.reserve_buffer((uint32_t)pe.buffer()->size() + PE_NDATA_SIZE + rsdata_sz + textx_sz + 0x10000u);
+        const uint64_t total_reserve = (uint64_t)pe.buffer()->size() + PE_NDATA_SIZE + rsdata_sz + textx_sz + 0x10000u;
+        if (total_reserve <= 0x7FFFFFFFULL)
+            pe.reserve_buffer((uint32_t)total_reserve);
 
         println(MSG_INFO ".rsdata size: %u KB  (%u functions × 12 bytes for .pdata)\n",
                rsdata_sz / 1024, n_fns);
@@ -214,10 +217,16 @@ int main(int argc, char* argv[]) {
                     uint32_t s16 = lo + hi;
                     s16 = (s16 & 0xFFFF) + (s16 >> 16);
                     uint32_t ck  = s16 + (uint32_t)fsz;
-                    ofstream fout(out_path, ios::binary | ios::in);
-                    fout.seekp((streamoff)ck_off);
-                    fout.write((char*)&ck, sizeof(ck));
-                    fout.close();
+                    if (fsz >= ck_off + sizeof(ck)) {
+                        ofstream fout(out_path, ios::binary | ios::in);
+                        if (!fout.is_open())
+                            throw runtime_error("Failed to open output file for checksum update: " + out_path);
+                        fout.seekp((streamoff)ck_off);
+                        fout.write((char*)&ck, sizeof(ck));
+                        if (!fout.good())
+                            throw runtime_error("Failed to write CheckSum to output file: " + out_path);
+                        fout.close();
+                    }
                     dbg_log(MSG_DBG "CheckSum patched in file: 0x%08X  (file_size=%zu)\n",
                             ck, fsz);
                 } else {
@@ -229,7 +238,7 @@ int main(int argc, char* argv[]) {
         }
         println(MSG_SUCCESS "Output : %s", out_path.c_str());
     }
-    catch (const runtime_error& e) {
+    catch (const exception& e) {
         println(MSG_ERROR "Error  : %s", e.what());
     }
     const auto t1  = chrono::high_resolution_clock::now();

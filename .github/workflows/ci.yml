@@ -231,6 +231,87 @@ jobs:
             Assert-NativePe "$PWD\ci_work\ntoskrnl.ent8.exe" "ntoskrnl.ent8.exe"
           }
 
+      - name: Verify anti-tamper and seal integrity
+        if: matrix.config == 'Release'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Get-SealInfo([byte[]]$b) {
+            $lf = [BitConverter]::ToInt32($b, 0x3C)
+            $nsec = [BitConverter]::ToUInt16($b, $lf + 6)
+            $szOpt = [BitConverter]::ToUInt16($b, $lf + 20)
+            $so = $lf + 24 + $szOpt
+            $m = @{}
+            for ($i = 0; $i -lt $nsec; $i++) {
+              $o = $so + $i * 40
+              $nm = [System.Text.Encoding]::ASCII.GetString($b, $o, 8).TrimEnd([char]0)
+              $m[$nm] = [pscustomobject]@{
+                HdrOff = $o; Span = [Math]::Max([BitConverter]::ToUInt32($b, $o + 8), [BitConverter]::ToUInt32($b, $o + 16)); VA = [BitConverter]::ToUInt32($b, $o + 12); RawPtr = [BitConverter]::ToUInt32($b, $o + 20)
+              }
+            }
+            $nd = $m['.ndata'].RawPtr + 256
+            return [pscustomobject]@{
+              lfanew = $lf; secs = $m; sealOff = $nd
+              salt = [BitConverter]::ToUInt32($b, $nd + 0)
+              stubLen = [BitConverter]::ToUInt32($b, $nd + 8)
+              cookie = [BitConverter]::ToUInt32($b, $nd + 16)
+              winCnt = [BitConverter]::ToUInt32($b, $nd + 20)
+              w0Rva = [BitConverter]::ToUInt32($b, $nd + 32)
+              w1Rva = [BitConverter]::ToUInt32($b, $nd + 48)
+            }
+          }
+          function RvaToRaw($si, [uint32]$rva) {
+            foreach ($k in $si.secs.Keys) {
+              $s = $si.secs[$k]
+              if ($rva -ge $s.VA -and $rva -lt ($s.VA + $s.Span)) {
+                return [uint32]($s.RawPtr + ($rva - $s.VA))
+              }
+            }
+            return $rva
+          }
+          function Fnv1a([byte[]]$b, [uint32]$off, [uint32]$len) {
+            [uint64]$h = 2166136261UL
+            for ([uint32]$i = 0; $i -lt $len; $i++) {
+              $h = ($h -bxor [uint64]$b[$off + $i])
+              $h = ($h * 16777619UL) -band 0xFFFFFFFFUL
+            }
+            return [uint32]$h
+          }
+          foreach ($n in @('hello.ent8.exe','taskmgr_cpp.ent8.exe','cmd.ent8.exe','driver_native.ent8.sys','ntoskrnl.ent8.exe')) {
+            if (-not (Test-Path "ci_work\$n")) { continue }
+            $si = Get-SealInfo ([System.IO.File]::ReadAllBytes("ci_work\$n"))
+            if ($si.stubLen -eq 0 -or ($si.cookie -bxor $si.salt) -ne 0x45384F4B -or $si.winCnt -eq 0) {
+              throw "Invalid seal header on $n"
+            }
+          }
+          foreach ($tgt in @(@('hello.ent8.exe',''), @('taskmgr_cpp.ent8.exe',''), @('cmd.ent8.exe','/c echo CMD_OK'))) {
+            $orig = [System.IO.File]::ReadAllBytes("ci_work\$($tgt[0])")
+            $si = Get-SealInfo $orig
+            $w0Raw = RvaToRaw $si $si.w0Rva
+            $w1Raw = if ($si.winCnt -gt 1) { RvaToRaw $si $si.w1Rva } else { [uint32]0 }
+            $vectors = @(
+              { param($d) $d[$si.secs['.rsdata'].RawPtr] = 0x90 },
+              { param($d) $d[$si.secs['.textx'].RawPtr + 32] = 0xCC },
+              { param($d) if ($w1Raw -gt 0) { $d[$w1Raw] = 0xCC } else { $d[$si.sealOff + 16] = 0 } },
+              { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $d, $si.sealOff + 16, 4) },
+              { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]16), 0, $d, $si.sealOff + 36, 4); [Array]::Copy([BitConverter]::GetBytes([uint32]((Fnv1a $d $w0Raw 16) -bxor $si.salt)), 0, $d, $si.sealOff + 40, 4) },
+              { param($d) $d[$si.secs['.text'].HdrOff + 39] = $d[$si.secs['.text'].HdrOff + 39] -bor 0x80 }
+            )
+            foreach ($vec in $vectors) {
+              $mut = [byte[]]$orig.Clone()
+              & $vec $mut
+              $tmp = "$PWD\ci_work\tamper_ci_tmp.exe"
+              [System.IO.File]::WriteAllBytes($tmp, $mut)
+              $psi = [System.Diagnostics.ProcessStartInfo]::new($tmp, $tgt[1])
+              $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
+              $p = [System.Diagnostics.Process]::Start($psi)
+              if (-not $p.WaitForExit(5000)) { $p.Kill(); throw "Tamper test hung on $($tgt[0])" }
+              if ($p.ExitCode -eq 0) { throw "Tamper check failed on $($tgt[0])" }
+            }
+          }
+          Remove-Item ci_work\tamper_ci_tmp.exe -ErrorAction SilentlyContinue
+          Write-Output "Anti-tamper and seal verification passed across all vectors"
+
       - name: Upload Release artifact
         if: matrix.config == 'Release' && github.event_name == 'push'
         uses: actions/upload-artifact@v4

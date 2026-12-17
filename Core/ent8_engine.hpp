@@ -199,13 +199,17 @@ public:
     struct pre_insn_t {
         uint32_t off_in_fn;
         int32_t  inst_id;
-        int32_t  target_func_id;
-        int32_t  target_inst_id;
-        uint64_t location_of_data;
+        union {
+            uint64_t location_of_data; // valid when (flags & 8u) == 0
+            struct {
+                int32_t target_func_id;
+                int32_t target_inst_id;
+            } tgt;                     // valid when (flags & 8u) != 0
+        };
         uint8_t  len;
         uint8_t  rel_off;
         uint8_t  rel_size;
-        uint8_t  flags; // bit0=is_first, bit1=has_relative, bit2=isjmpcall
+        uint8_t  flags; // bit0=is_first, bit1=has_relative, bit2=isjmpcall, bit3=has_target_id
     };
     struct compact_reloc_t {
         uint32_t code_off;
@@ -251,7 +255,7 @@ public:
         vector<pair<int32_t, uint32_t>> fast_inst_lut;
     };
     struct va_entry_t {
-        uint64_t va;
+        uint32_t rva;
         int32_t  func_id;
         int32_t  inst_id;
         uint8_t  is_first;
@@ -285,7 +289,6 @@ private:
     vector<int32_t> cross_target_iids;
     vector<pair<int32_t, cross_target_t>> cross_target_offs;
     vector<str_cand_t> cached_str_cands;
-    map<int, FuncAnalysis> func_analyses;
     JitRuntime rt;
     uint32_t total_size_used = 0;
     uint32_t last_enc_strings = 0;

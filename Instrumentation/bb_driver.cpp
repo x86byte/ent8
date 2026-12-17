@@ -15,11 +15,6 @@ FuncBlockView obfuscator::build_block_view(int func_id) {
     if (n == 0)
         return view;
     const FuncAnalysis* fa_ptr = get_active_fa(func_id);
-    if (!fa_ptr) {
-        auto fa_it = func_analyses.find(func_id);
-        if (fa_it != func_analyses.end())
-            fa_ptr = &fa_it->second;
-    }
     if (!fa_ptr)
         return view;
     const FuncAnalysis& fa = *fa_ptr;

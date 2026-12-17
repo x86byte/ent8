@@ -56,8 +56,9 @@ PeFile::PeFile(const string& path) : path_(path) {
         throw runtime_error("PeFile: section table out of bounds");
 
     uint32_t image_size = nt_raw->OptionalHeader.SizeOfImage;
-    if (image_size == 0)
-        throw runtime_error("PeFile: SizeOfImage is zero");
+    constexpr uint32_t kMaxInputImageSize = 512u * 1024u * 1024u;
+    if (image_size == 0 || image_size > kMaxInputImageSize)
+        throw runtime_error("PeFile: invalid or oversized SizeOfImage");
     buf_.assign(image_size, 0);
     uint32_t hdr_bytes = nt_raw->OptionalHeader.SizeOfHeaders;
     if (hdr_bytes > raw_.size()) hdr_bytes = (uint32_t)raw_.size();
@@ -152,9 +153,21 @@ PIMAGE_FILE_HEADER PeFile::file_hdr() {
 PIMAGE_OPTIONAL_HEADER64 PeFile::opt_hdr() {
     return &nt()->OptionalHeader;
 }
+static int safe_section_count(const vector<uint8_t>& buf, PIMAGE_NT_HEADERS64 nt_hdr) {
+    if (!nt_hdr || buf.empty())
+        return 0;
+    const uint8_t* base  = buf.data();
+    const uint8_t* first = reinterpret_cast<const uint8_t*>(IMAGE_FIRST_SECTION(nt_hdr));
+    if (first < base || first > base + buf.size())
+        return 0;
+    const size_t avail = static_cast<size_t>((base + buf.size()) - first) / sizeof(IMAGE_SECTION_HEADER);
+    const size_t decl  = nt_hdr->FileHeader.NumberOfSections;
+    return static_cast<int>(min(avail, decl));
+}
 PIMAGE_SECTION_HEADER PeFile::section(const string& name) {
-    auto* first = IMAGE_FIRST_SECTION(nt());
-    int   n     = nt()->FileHeader.NumberOfSections;
+    auto* nt_hdr = nt();
+    auto* first  = IMAGE_FIRST_SECTION(nt_hdr);
+    const int n  = safe_section_count(buf_, nt_hdr);
     for (int i = 0; i < n; ++i) {
         if (_strnicmp(reinterpret_cast<char*>(first[i].Name),
                       name.c_str(), IMAGE_SIZEOF_SHORT_NAME) == 0)
@@ -163,12 +176,13 @@ PIMAGE_SECTION_HEADER PeFile::section(const string& name) {
     return nullptr;
 }
 PIMAGE_SECTION_HEADER PeFile::section_at_rva(uint32_t rva) {
-    auto* first = IMAGE_FIRST_SECTION(nt());
-    int   n     = nt()->FileHeader.NumberOfSections;
+    auto* nt_hdr = nt();
+    auto* first  = IMAGE_FIRST_SECTION(nt_hdr);
+    const int n  = safe_section_count(buf_, nt_hdr);
     for (int i = 0; i < n; ++i) {
-        uint32_t va  = first[i].VirtualAddress;
-        uint32_t end = va + first[i].Misc.VirtualSize;
-        if (rva >= va && rva < end)
+        const uint64_t va  = first[i].VirtualAddress;
+        const uint64_t end = va + static_cast<uint64_t>(first[i].Misc.VirtualSize);
+        if (static_cast<uint64_t>(rva) >= va && static_cast<uint64_t>(rva) < end)
             return &first[i];
     }
     return nullptr;
@@ -176,38 +190,85 @@ PIMAGE_SECTION_HEADER PeFile::section_at_rva(uint32_t rva) {
 int PeFile::section_count() {
     return static_cast<int>(nt()->FileHeader.NumberOfSections);
 }
+struct ExportTables {
+    const uint32_t* names     = nullptr;
+    const uint16_t* ordinals  = nullptr;
+    const uint32_t* funcs     = nullptr;
+    uint32_t        num_names = 0;
+    uint32_t        num_funcs = 0;
+};
+static bool parse_export_tables(const vector<uint8_t>& buf,
+                                PIMAGE_OPTIONAL_HEADER64 opt,
+                                ExportTables& out)
+{
+    if (!opt || opt->NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT)
+        return false;
+    const auto& exp_dir = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (exp_dir.VirtualAddress == 0 || exp_dir.Size < sizeof(IMAGE_EXPORT_DIRECTORY))
+        return false;
+    const uint64_t buf_sz = buf.size();
+    if (static_cast<uint64_t>(exp_dir.VirtualAddress) + sizeof(IMAGE_EXPORT_DIRECTORY) > buf_sz)
+        return false;
+    const auto* dir = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(
+        buf.data() + exp_dir.VirtualAddress);
+    if (dir->NumberOfNames == 0 || dir->NumberOfFunctions == 0)
+        return false;
+    const uint64_t names_end = static_cast<uint64_t>(dir->AddressOfNames) +
+                               static_cast<uint64_t>(dir->NumberOfNames) * sizeof(uint32_t);
+    const uint64_t ords_end  = static_cast<uint64_t>(dir->AddressOfNameOrdinals) +
+                               static_cast<uint64_t>(dir->NumberOfNames) * sizeof(uint16_t);
+    const uint64_t funcs_end = static_cast<uint64_t>(dir->AddressOfFunctions) +
+                               static_cast<uint64_t>(dir->NumberOfFunctions) * sizeof(uint32_t);
+    if (names_end > buf_sz || ords_end > buf_sz || funcs_end > buf_sz)
+        return false;
+    out.names     = reinterpret_cast<const uint32_t*>(buf.data() + dir->AddressOfNames);
+    out.ordinals  = reinterpret_cast<const uint16_t*>(buf.data() + dir->AddressOfNameOrdinals);
+    out.funcs     = reinterpret_cast<const uint32_t*>(buf.data() + dir->AddressOfFunctions);
+    out.num_names = dir->NumberOfNames;
+    out.num_funcs = dir->NumberOfFunctions;
+    return true;
+}
 uint32_t PeFile::find_export(const string& name) {
-    auto& exp_dir = opt_hdr()->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (exp_dir.VirtualAddress == 0 || exp_dir.Size == 0)
+    ExportTables tbl;
+    if (!parse_export_tables(buf_, opt_hdr(), tbl))
         return 0;
-    auto* dir = reinterpret_cast<PIMAGE_EXPORT_DIRECTORY>(
-                    buf_.data() + exp_dir.VirtualAddress);
-    auto* names    = reinterpret_cast<uint32_t*>(buf_.data() + dir->AddressOfNames);
-    auto* ordinals = reinterpret_cast<uint16_t*>(buf_.data() + dir->AddressOfNameOrdinals);
-    auto* funcs    = reinterpret_cast<uint32_t*>(buf_.data() + dir->AddressOfFunctions);
-    for (uint32_t i = 0; i < dir->NumberOfNames; ++i) {
-        const char* export_name =
-            reinterpret_cast<const char*>(buf_.data() + names[i]);
+    for (uint32_t i = 0; i < tbl.num_names; ++i) {
+        const uint32_t name_rva = tbl.names[i];
+        if (name_rva >= buf_.size())
+            continue;
+        const char* export_name = reinterpret_cast<const char*>(buf_.data() + name_rva);
+        const size_t max_len    = buf_.size() - name_rva;
+        const size_t slen       = strnlen(export_name, max_len);
+        if (slen == max_len)
+            continue;
         if (name == export_name) {
-            uint16_t ord = ordinals[i];
-            return funcs[ord];
+            const uint16_t ord = tbl.ordinals[i];
+            if (ord >= tbl.num_funcs)
+                return 0;
+            return tbl.funcs[ord];
         }
     }
     return 0;
 }
 vector<pair<string, uint32_t>> PeFile::exports() {
     vector<pair<string, uint32_t>> out;
-    auto& exp_dir = opt_hdr()->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (exp_dir.VirtualAddress == 0)
+    ExportTables tbl;
+    if (!parse_export_tables(buf_, opt_hdr(), tbl))
         return out;
-    auto* dir = reinterpret_cast<PIMAGE_EXPORT_DIRECTORY>(
-                    buf_.data() + exp_dir.VirtualAddress);
-    auto* names    = reinterpret_cast<uint32_t*>(buf_.data() + dir->AddressOfNames);
-    auto* ordinals = reinterpret_cast<uint16_t*>(buf_.data() + dir->AddressOfNameOrdinals);
-    auto* funcs    = reinterpret_cast<uint32_t*>(buf_.data() + dir->AddressOfFunctions);
-    for (uint32_t i = 0; i < dir->NumberOfNames; ++i) {
-        const char* n = reinterpret_cast<const char*>(buf_.data() + names[i]);
-        out.push_back({ string(n), funcs[ordinals[i]] });
+    out.reserve(tbl.num_names);
+    for (uint32_t i = 0; i < tbl.num_names; ++i) {
+        const uint32_t name_rva = tbl.names[i];
+        if (name_rva >= buf_.size())
+            continue;
+        const char* n        = reinterpret_cast<const char*>(buf_.data() + name_rva);
+        const size_t max_len = buf_.size() - name_rva;
+        const size_t slen    = strnlen(n, max_len);
+        if (slen == max_len)
+            continue;
+        const uint16_t ord = tbl.ordinals[i];
+        if (ord >= tbl.num_funcs)
+            continue;
+        out.push_back({ string(n, slen), tbl.funcs[ord] });
     }
     return out;
 }
@@ -216,6 +277,12 @@ uint32_t PeFile::entry_rva() {
 }
 void PeFile::set_entry_rva(uint32_t rva) {
     opt_hdr()->AddressOfEntryPoint = rva;
+}
+static uint32_t checked_u32_add(uint64_t a, uint64_t b) {
+    const uint64_t sum = a + b;
+    if (sum < a || sum > (numeric_limits<uint32_t>::max)())
+        throw runtime_error("PeFile: integer overflow in section layout");
+    return static_cast<uint32_t>(sum);
 }
 void PeFile::grow_buffer(uint32_t new_size) {
     if (new_size <= (uint32_t)buf_.size())
@@ -231,8 +298,21 @@ PIMAGE_SECTION_HEADER PeFile::push_section_header(
 {
     if (name.size() > IMAGE_SIZEOF_SHORT_NAME)
         throw runtime_error("PeFile: section name exceeds 8 characters");
-    auto*  first = IMAGE_FIRST_SECTION(nt());
-    int    n     = nt()->FileHeader.NumberOfSections;
+    auto* nt_hdr = nt();
+    auto* first  = IMAGE_FIRST_SECTION(nt_hdr);
+    const int n  = nt_hdr->FileHeader.NumberOfSections;
+    if (n < 0 || n >= 96)
+        throw runtime_error("PeFile: section count limit exceeded");
+    const size_t   first_off = static_cast<size_t>(reinterpret_cast<const uint8_t*>(first) - buf_.data());
+    const uint64_t hdr_end64 = static_cast<uint64_t>(first_off) +
+                               static_cast<uint64_t>(n + 1) * sizeof(IMAGE_SECTION_HEADER);
+    uint64_t min_sec_va = buf_.size();
+    for (int i = 0; i < n; ++i) {
+        if (first[i].VirtualAddress > 0 && first[i].VirtualAddress < min_sec_va)
+            min_sec_va = first[i].VirtualAddress;
+    }
+    if (hdr_end64 > buf_.size() || hdr_end64 > min_sec_va)
+        throw runtime_error("PeFile: insufficient header room for new section");
     auto* hdr = &first[n];
     memset(hdr, 0, sizeof(IMAGE_SECTION_HEADER));
     memcpy(hdr->Name, name.c_str(), name.size());
@@ -241,10 +321,12 @@ PIMAGE_SECTION_HEADER PeFile::push_section_header(
     hdr->SizeOfRawData     = raw_size;
     hdr->PointerToRawData  = raw_ptr;
     hdr->Characteristics   = chars;
-    nt()->FileHeader.NumberOfSections++;
-    nt()->OptionalHeader.SizeOfHeaders =
-        align_up(nt()->OptionalHeader.SizeOfHeaders + sizeof(IMAGE_SECTION_HEADER),
-                 nt()->OptionalHeader.FileAlignment);
+    nt_hdr->FileHeader.NumberOfSections++;
+    const uint32_t min_hdr = align_up(static_cast<uint32_t>(hdr_end64), nt_hdr->OptionalHeader.FileAlignment);
+    if (min_hdr > nt_hdr->OptionalHeader.SizeOfHeaders &&
+        static_cast<uint64_t>(min_hdr) <= min_sec_va) {
+        nt_hdr->OptionalHeader.SizeOfHeaders = min_hdr;
+    }
     return section(name);
 }
 PIMAGE_SECTION_HEADER PeFile::append_section(
@@ -253,11 +335,13 @@ PIMAGE_SECTION_HEADER PeFile::append_section(
     uint32_t sec_align  = opt_hdr()->SectionAlignment;
     uint32_t file_align = opt_hdr()->FileAlignment;
     int      n          = nt()->FileHeader.NumberOfSections;
+    if (n <= 0)
+        throw runtime_error("PeFile::append_section: no existing sections");
     auto*    last       = &IMAGE_FIRST_SECTION(nt())[n - 1];
-    uint32_t virt_addr  = align_up(last->VirtualAddress + last->Misc.VirtualSize, sec_align);
-    uint32_t raw_ptr    = align_up(last->PointerToRawData + last->SizeOfRawData, file_align);
+    uint32_t virt_addr  = align_up(checked_u32_add(last->VirtualAddress, last->Misc.VirtualSize), sec_align);
+    uint32_t raw_ptr    = align_up(checked_u32_add(last->PointerToRawData, last->SizeOfRawData), file_align);
     uint32_t alloc_size = align_up(size, sec_align);
-    uint32_t new_image_size = align_up(virt_addr + alloc_size, sec_align);
+    uint32_t new_image_size = align_up(checked_u32_add(virt_addr, alloc_size), sec_align);
     grow_buffer(new_image_size);
     return push_section_header(name,
                                 virt_addr, alloc_size,
@@ -267,17 +351,19 @@ PIMAGE_SECTION_HEADER PeFile::append_section(
 PIMAGE_SECTION_HEADER PeFile::compact_section(
         const string& name, uint32_t size, uint32_t chars)
 {
-    const uint32_t MIN_RAW   = 512u;
-    uint32_t sec_align  = opt_hdr()->SectionAlignment;
-    uint32_t file_align = opt_hdr()->FileAlignment;
-    int      n          = nt()->FileHeader.NumberOfSections;
-    auto*    last       = &IMAGE_FIRST_SECTION(nt())[n - 1];
-    uint32_t virt_addr  = align_up(last->VirtualAddress + last->Misc.VirtualSize, sec_align);
+    const uint32_t MIN_RAW = 512u;
+    uint32_t sec_align   = opt_hdr()->SectionAlignment;
+    uint32_t file_align  = opt_hdr()->FileAlignment;
+    int      n           = nt()->FileHeader.NumberOfSections;
+    if (n <= 0)
+        throw runtime_error("PeFile::compact_section: no existing sections");
+    auto*    last        = &IMAGE_FIRST_SECTION(nt())[n - 1];
+    uint32_t virt_addr   = align_up(checked_u32_add(last->VirtualAddress, last->Misc.VirtualSize), sec_align);
     uint32_t raw_granule = max(MIN_RAW, file_align);
-    uint32_t raw_ptr     = align_up(last->PointerToRawData + last->SizeOfRawData, raw_granule);
+    uint32_t raw_ptr     = align_up(checked_u32_add(last->PointerToRawData, last->SizeOfRawData), raw_granule);
     uint32_t raw_size    = align_up(size, MIN_RAW);
-    uint32_t virt_size  = size;
-    uint32_t new_image_size = align_up(virt_addr + align_up(virt_size, sec_align), sec_align);
+    uint32_t virt_size   = size;
+    uint32_t new_image_size = align_up(checked_u32_add(virt_addr, align_up(virt_size, sec_align)), sec_align);
     grow_buffer(new_image_size);
     return push_section_header(name,
                                 virt_addr, virt_size,
@@ -293,11 +379,13 @@ PIMAGE_SECTION_HEADER PeFile::adjacent_section(
     uint32_t sec_align  = opt_hdr()->SectionAlignment;
     uint32_t file_align = opt_hdr()->FileAlignment;
     int      n          = nt()->FileHeader.NumberOfSections;
+    if (n <= 0)
+        throw runtime_error("PeFile::adjacent_section: no existing sections");
     auto*    last       = &IMAGE_FIRST_SECTION(nt())[n - 1];
-    uint32_t virt_addr  = align_up(last->VirtualAddress + last->Misc.VirtualSize, sec_align);
-    uint32_t raw_ptr    = sibling->PointerToRawData + sibling->SizeOfRawData;
+    uint32_t virt_addr  = align_up(checked_u32_add(last->VirtualAddress, last->Misc.VirtualSize), sec_align);
+    uint32_t raw_ptr    = checked_u32_add(sibling->PointerToRawData, sibling->SizeOfRawData);
     uint32_t alloc_size = align_up(size, file_align);
-    uint32_t new_image_size = align_up(virt_addr + alloc_size, sec_align);
+    uint32_t new_image_size = align_up(checked_u32_add(virt_addr, alloc_size), sec_align);
     grow_buffer(new_image_size);
     return push_section_header(name,
                                 virt_addr, alloc_size,
@@ -308,13 +396,21 @@ void PeFile::save(const string& out_path,
                   PIMAGE_SECTION_HEADER new_section,
                   uint32_t actual_used)
 {
+    if (!new_section)
+        throw runtime_error("PeFile::save: null section header");
     uint32_t sec_align  = opt_hdr()->SectionAlignment;
     uint32_t trimmed    = align_up(actual_used, sec_align);
     uint32_t original   = new_section->Misc.VirtualSize;
     new_section->SizeOfRawData    = trimmed;
     new_section->Misc.VirtualSize = trimmed;
-    if (original > trimmed)
-        opt_hdr()->SizeOfImage -= (original - trimmed);
+    if (original > trimmed) {
+        const uint32_t delta = original - trimmed;
+        opt_hdr()->SizeOfImage = (opt_hdr()->SizeOfImage > delta)
+                               ? (opt_hdr()->SizeOfImage - delta)
+                               : opt_hdr()->SizeOfHeaders;
+    }
+    if (opt_hdr()->SizeOfImage > buf_.size())
+        throw runtime_error("PeFile::save: SizeOfImage exceeds backing image buffer");
     ofstream ofs(out_path, ios::binary | ios::trunc);
     if (!ofs)
         throw runtime_error("PeFile::save: cannot open output: " + out_path);

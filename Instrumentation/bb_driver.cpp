@@ -5,9 +5,9 @@ using namespace std;
 FuncBlockView obfuscator::build_block_view(int func_id) {
     FuncBlockView view;
     const function_t* fn_ptr = nullptr;
-    auto fit = func_id_to_idx.find(func_id);
-    if (fit != func_id_to_idx.end() && fit->second < functions.size())
-        fn_ptr = &functions[fit->second];
+    size_t fidx = find_func_idx(func_id);
+    if (fidx < functions.size())
+        fn_ptr = &functions[fidx];
     if (!fn_ptr || fn_ptr->has_jumptables)
         return view;
     const function_t& fn = *fn_ptr;

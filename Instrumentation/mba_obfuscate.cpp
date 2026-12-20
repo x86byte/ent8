@@ -23,6 +23,48 @@ inline uint32_t mba_modinv32(uint32_t a) {
     return inv;
 }
 
+// 2-stage invertible SPN bijection mod 2^w:
+//   f(v)   = ((v * m1 + b1) ^ k) * m2
+//   f^-1(z) = ((z * m2_inv) ^ k - b1) * m1_inv
+// Breaks linear-only MBA simplifiers because XOR sits between two odd multiplications.
+inline void emit_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
+    const uint32_t b1 = (mba_rng() & 0x3FFFFFFFu) | 0x13579u;
+    const uint32_t k  = (mba_rng() & 0x7FFFFFFFu) | 0x2468Au;
+    if (is64) {
+        const uint64_t m1 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+        const uint64_t m2 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+        const uint64_t m1i = mba_modinv64(m1);
+        const uint64_t m2i = mba_modinv64(m2);
+        a.mov(t, static_cast<int64_t>(m1));
+        a.imul(dst, t);
+        a.add(dst, static_cast<int32_t>(b1));
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.mov(t, static_cast<int64_t>(m2));
+        a.imul(dst, t);
+        // Exact inverse
+        a.mov(t, static_cast<int64_t>(m2i));
+        a.imul(dst, t);
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.sub(dst, static_cast<int32_t>(b1));
+        a.mov(t, static_cast<int64_t>(m1i));
+        a.imul(dst, t);
+    } else {
+        const uint32_t m1 = (mba_rng() | 1u);
+        const uint32_t m2 = (mba_rng() | 1u);
+        const uint32_t m1i = mba_modinv32(m1);
+        const uint32_t m2i = mba_modinv32(m2);
+        a.imul(dst, dst, static_cast<int32_t>(m1));
+        a.add(dst, static_cast<int32_t>(b1));
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.imul(dst, dst, static_cast<int32_t>(m2));
+        // Exact inverse
+        a.imul(dst, dst, static_cast<int32_t>(m2i));
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.sub(dst, static_cast<int32_t>(b1));
+        a.imul(dst, dst, static_cast<int32_t>(m1i));
+    }
+}
+
 // Wrap `dst` in an exact invertible linear bijection mod 2^32 (zero-extended if 32-bit) or additive mask if 64-bit.
 inline void emit_affine_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
     const uint32_t b = (mba_rng() & 0x3FFFFFFFu) | 0x10101u;
@@ -140,7 +182,7 @@ bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instr
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng() % 5u;
+    const uint32_t variant = mba_rng() % 6u;
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
@@ -169,7 +211,7 @@ bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instr
         a.or_(x, y);
         a.add(x, t);
         emit_affine_wrap(a, x, t, is64);
-    } else {
+    } else if (variant == 4u) {
         // Nested complement identity: x + y = (x ^ ~y) - 2*(~x & ~y) - 1
         a.mov(t, x);
         a.not_(t);
@@ -180,6 +222,13 @@ bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instr
         a.shl(t, 1);
         a.sub(x, t);
         a.sub(x, 1);
+    } else {
+        // Unique 2-stage SPN-wrapped MBA ADD: SPN((x | y) + (x & y))
+        a.mov(t, x);
+        a.and_(t, y);
+        a.or_(x, y);
+        a.add(x, t);
+        emit_spn_wrap(a, x, t, is64);
     }
     a.pop(t64);
     return replace_ins_with_code(this, func, ins, ch);
@@ -199,7 +248,7 @@ bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instr
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng() % 2u;
+    const uint32_t variant = mba_rng() % 3u;
     if (variant == 0u) {
         a.push(t1_64);
         a.mov(t1, x);
@@ -209,7 +258,7 @@ bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instr
         a.shl(t1, 1);
         a.sub(x, t1);
         a.pop(t1_64);
-    } else {
+    } else if (variant == 1u) {
         x86::Gp t2_64 = pick_scratch_gp64(x, y, t1_64);
         if (!t2_64.isValid()) return false;
         x86::Gp t2 = as_width(t2_64, is64);
@@ -223,6 +272,14 @@ bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instr
         a.and_(x, t2);
         a.sub(x, t1);
         a.pop(t2_64);
+        a.pop(t1_64);
+    } else {
+        // Complement duality: x - y = ~(~x + y), wrapped in 2-stage SPN bijection
+        a.push(t1_64);
+        a.not_(x);
+        a.add(x, y);
+        a.not_(x);
+        emit_spn_wrap(a, x, t1, is64);
         a.pop(t1_64);
     }
     return replace_ins_with_code(this, func, ins, ch);

@@ -69,17 +69,21 @@ static pair<uint8_t, uint8_t> pick_jcc_pair() {
 //    by exposing a statically-reachable rogue prefix that swallows real code.
 static vector<uint8_t> gadget_jcc_overlap() {
     static const vector<uint8_t> rogues[] = {
-        {0xE8},       // call rel32 (swallows 4 bytes)
-        {0xE9},       // jmp  rel32 (terminates block)
-        {0x68},       // push imm32 (corrupts decompiler SP analysis)
-        {0x48, 0xB8}, // mov rax, imm64 (swallows 8 bytes)
-        {0x0F, 0x84}, // near jz rel32 (spawns bogus CFG edge)
-        {0xFF, 0x25}, // indirect jmp [rip+disp32] (fake IAT thunk)
-        {0x81, 0xEC}, // sub esp, imm32 (corrupts frame tracking)
-        {0xC2, 0x10}, // ret 0x10 (fake function epilogue)
+        {0xE8},             // call rel32 (swallows 4 bytes)
+        {0xE9},             // jmp  rel32 (terminates block)
+        {0x68},             // push imm32 (corrupts decompiler SP analysis)
+        {0x48, 0xB8},       // mov rax, imm64 (swallows 8 bytes)
+        {0x0F, 0x84},       // near jz rel32 (spawns bogus CFG edge)
+        {0x0F, 0x85},       // near jnz rel32 (spawns bogus CFG edge)
+        {0xFF, 0x25},       // indirect jmp [rip+disp32] (fake IAT thunk)
+        {0xFF, 0x15},       // indirect call [rip+disp32] (fake API call)
+        {0x81, 0xEC},       // sub esp, imm32 (corrupts frame tracking)
+        {0x48, 0x83, 0xEC}, // sub rsp, imm8 (corrupts stack tracking)
+        {0x48, 0x89},       // mov [mem], reg (swallows ModRM/disp)
+        {0xC2, 0x10},       // ret 0x10 (fake function epilogue)
     };
     auto [c1, c2] = pick_jcc_pair();
-    const auto& r = rogues[ent8_rand32() % 8u];
+    const auto& r = rogues[ent8_rand32() % (sizeof(rogues) / sizeof(rogues[0]))];
     uint8_t L = (uint8_t)r.size();
     vector<uint8_t> out = {c1, (uint8_t)(2 + L), c2, L};
     out.insert(out.end(), r.begin(), r.end());
@@ -90,12 +94,14 @@ static vector<uint8_t> gadget_jcc_overlap() {
 //    Spawns two bogus CFG fall-through blocks and desynchronizes both the
 //    internal transition and the real instruction stream that follows.
 static vector<uint8_t> gadget_nested_pyramid() {
-    static const uint8_t s1_tbl[][2] = {{0xE8, 0x00}, {0x0F, 0x84}, {0xFF, 0x15}, {0x68, 0xCC}};
-    static const uint8_t s2_tbl[][2] = {{0x48, 0xB8}, {0x81, 0xEC}, {0x0F, 0x85}, {0xFF, 0x25}};
+    static const uint8_t s1_tbl[][2] = {
+        {0xE8, 0x00}, {0x0F, 0x84}, {0xFF, 0x15}, {0x68, 0xCC}, {0x48, 0x89}, {0x0F, 0x82}, {0xE9, 0x01}};
+    static const uint8_t s2_tbl[][2] = {
+        {0x48, 0xB8}, {0x81, 0xEC}, {0x0F, 0x85}, {0xFF, 0x25}, {0x48, 0x8B}, {0x0F, 0x83}, {0xC2, 0x08}};
     auto [c1, nc1] = pick_jcc_pair();
     auto [c2, nc2] = pick_jcc_pair();
-    const auto& s1 = s1_tbl[ent8_rand32() % 4u];
-    const auto& s2 = s2_tbl[ent8_rand32() % 4u];
+    const auto& s1 = s1_tbl[ent8_rand32() % (sizeof(s1_tbl) / sizeof(s1_tbl[0]))];
+    const auto& s2 = s2_tbl[ent8_rand32() % (sizeof(s2_tbl) / sizeof(s2_tbl[0]))];
     return {c1, 0x04, nc1, 0x02, s1[0], s1[1], c2, 0x04, nc2, 0x02, s2[0], s2[1]};
 }
 
@@ -103,11 +109,15 @@ static vector<uint8_t> gadget_nested_pyramid() {
 //    Complementary Jcc lands on an embedded `eb 02` inside a fake `mov rax, imm64`
 //    operand, then jumps over a trailing near-branch rogue prefix.
 static vector<uint8_t> gadget_mid_insn_overlap() {
+    static const uint8_t lead_tbl[][2] = {{0x48, 0xB8}, {0x48, 0xB9}, {0x49, 0xBA}, {0x49, 0xBB}};
+    static const uint8_t tail_tbl[][2] = {{0x0F, 0x85}, {0x0F, 0x84}, {0xFF, 0x25}, {0xFF, 0x15}};
     auto [c1, nc1] = pick_jcc_pair();
+    const auto& lead = lead_tbl[ent8_rand32() % (sizeof(lead_tbl) / sizeof(lead_tbl[0]))];
+    const auto& tail = tail_tbl[ent8_rand32() % (sizeof(tail_tbl) / sizeof(tail_tbl[0]))];
     return {
-        c1,   0x04, nc1, 0x02, 0x48, 0xB8, // fake mov rax, imm64 prefix
-        0xEB, 0x02,                        // real jump target (offset 6 -> offset 10)
-        0x0F, 0x85                         // trailing rogue jnz rel32 prefix
+        c1,      0x04,    nc1,     0x02, lead[0], lead[1], // fake mov reg64, imm64 prefix
+        0xEB,    0x02,                                     // real jump target (offset 6 -> offset 10)
+        tail[0], tail[1]                                   // trailing rogue branch/call prefix
     };
 }
 

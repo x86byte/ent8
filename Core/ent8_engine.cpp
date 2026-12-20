@@ -160,7 +160,7 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                                ins.zyinstr.operands[1].mem.disp.value;
                 if (trva < (int64_t)rd_start || trva >= (int64_t)rd_end) continue;
                 uint32_t rva = (uint32_t)trva;
-                if (!seen_str_starts.insert(rva).second) continue;
+                if (seen_str_starts.count(rva)) continue;
                 if (rva + 4 < rd_end && memcmp(buf + rva, ".?A", 3) == 0) continue;
 
                 uint32_t slen = 0;
@@ -175,6 +175,7 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                 }
                 if (ascii_ok && slen <= 220 && rva + slen < rd_end && buf[rva + slen] == 0 &&
                     (slen >= 6 || (slen >= 4 && alpha_cnt >= 2))) {
+                    seen_str_starts.insert(rva);
                     cached_str_cands.push_back({ rva, slen + 1, classify_priority(rva, slen) });
                     continue;
                 }
@@ -241,6 +242,7 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                     uint32_t wbytes = (wlen + 1) * 2;
                     if (wide_ok && wlen >= 4 && wlen <= 110 && rva + wbytes <= rd_end &&
                         buf[rva + wlen * 2] == 0 && buf[rva + wlen * 2 + 1] == 0) {
+                        seen_str_starts.insert(rva);
                         cached_str_cands.push_back({ rva, wbytes, 0 });
                         continue;
                     }
@@ -264,6 +266,7 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++s_alpha;
                     }
                     if (slice_ok && s_alpha >= 2) {
+                        seen_str_starts.insert(rva);
                         cached_str_cands.push_back({ rva, (uint32_t)ilen, classify_priority(rva, (uint32_t)ilen) });
                         break;
                     }
@@ -853,6 +856,33 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                             candidates.push_back({ srva + 1u, L0, classify_priority(srva + 1u, L0) });
                         }
                     }
+                }
+            }
+
+            // Source C: Inline [uint32 len][ASCII] literals in .rdata (e.g. merged Rust panic! messages)
+            for (uint32_t drva = (rd_start + 3u) & ~3u; drva + 12u <= rd_end; drva += 4u) {
+                uint32_t ilen = *reinterpret_cast<const uint32_t*>(buf + drva);
+                if (ilen < 8u || ilen > 120u || drva + 4u + ilen > rd_end)
+                    continue;
+                uint32_t srva = drva + 4u;
+                if (seen_starts.count(srva))
+                    continue;
+                if (srva + 4u <= rd_end && memcmp(buf + srva, ".?A", 3) == 0)
+                    continue;
+                bool ok = true;
+                int alpha_cnt = 0;
+                int space_cnt = 0;
+                for (uint32_t k = 0; k < ilen; ++k) {
+                    uint8_t c = buf[srva + k];
+                    if (!is_printable_ascii(c)) { ok = false; break; }
+                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++alpha_cnt;
+                    else if (c == ' ') ++space_cnt;
+                }
+                if (ok && alpha_cnt >= 6 && space_cnt >= 1 &&
+                    !overlaps_excluded(srva, srva + ilen) &&
+                    seen_starts.insert(srva).second)
+                {
+                    candidates.push_back({ srva, ilen, classify_priority(srva, ilen) });
                 }
             }
 

@@ -6,8 +6,7 @@ using namespace std;
 
 static bool never_falls_through(const obfuscator::instruction_t& ins) {
     auto m = ins.zyinstr.info.mnemonic;
-    return m == ZYDIS_MNEMONIC_JMP || m == ZYDIS_MNEMONIC_RET ||
-           m == ZYDIS_MNEMONIC_UD2 || m == ZYDIS_MNEMONIC_INT3;
+    return m == ZYDIS_MNEMONIC_JMP || m == ZYDIS_MNEMONIC_RET || m == ZYDIS_MNEMONIC_UD2 || m == ZYDIS_MNEMONIC_INT3;
 }
 
 // Emits an unreachable overlapping-opcode dead barrier placed ONLY after an
@@ -15,34 +14,30 @@ static bool never_falls_through(const obfuscator::instruction_t& ins) {
 // sweep and function-boundary heuristics between chains.
 static obfuscator::instruction_t make_inter_chain_barrier(int fid, int bid, const Ent8FastRng& rng) {
     static const vector<uint8_t> barriers[] = {
-        { 0x0F, 0x0B, 0x48, 0xB8 },                         // ud2 + rogue mov rax, imm64
-        { 0xCC, 0xE8, 0x11, 0x22, 0x33, 0x00, 0x48, 0x81 }, // int3 + fake call + rogue prefix
-        { 0x0F, 0x0B, 0x81, 0xEC, 0x88, 0x13, 0x00, 0x00, 0x0F, 0x85 }, // ud2 + fake sub esp + rogue jnz
-        { 0xCC, 0x5D, 0xC3, 0xFF, 0x25 },                   // int3 + fake pop rbp; ret + rogue jmp [rip+]
+        {0x0F, 0x0B, 0x48, 0xB8},                                     // ud2 + rogue mov rax, imm64
+        {0xCC, 0xE8, 0x11, 0x22, 0x33, 0x00, 0x48, 0x81},             // int3 + fake call + rogue prefix
+        {0x0F, 0x0B, 0x81, 0xEC, 0x88, 0x13, 0x00, 0x00, 0x0F, 0x85}, // ud2 + fake sub esp + rogue jnz
+        {0xCC, 0x5D, 0xC3, 0xFF, 0x25},                               // int3 + fake pop rbp; ret + rogue jmp [rip+]
     };
     const auto& blob = barriers[rng() % 4];
     obfuscator::instruction_t ni{};
-    ni.load(fid, { 0x90 });
-    ni.block_id                = bid;
-    ni.raw_bytes               = blob;
-    ni.zyinstr.info.length     = (ZyanU8)blob.size();
-    ni.zyinstr.info.mnemonic   = ZYDIS_MNEMONIC_NOP;
-    ni.runtime_address         = 0;
-    ni.has_relative            = false;
-    ni.isjmpcall               = false;
+    ni.load(fid, {0x90});
+    ni.block_id = bid;
+    ni.raw_bytes = blob;
+    ni.zyinstr.info.length = (ZyanU8)blob.size();
+    ni.zyinstr.info.mnemonic = ZYDIS_MNEMONIC_NOP;
+    ni.runtime_address = 0;
+    ni.has_relative = false;
+    ni.isjmpcall = false;
     ni.relative.target_inst_id = -1;
     return ni;
 }
 
-bool obfuscator::shuffle_basic_blocks(
-    vector<obfuscator::function_t>::iterator& func_iter,
-    const FuncAnalysis* fa)
-{
-    if (!fa || fa->blocks.size() < 3 || func_iter->instructions.empty())
-        return false;
+bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& func_iter, const FuncAnalysis* fa) {
+    if (!fa || fa->blocks.size() < 3 || func_iter->instructions.empty()) return false;
 
     const uint64_t buf_base = (uint64_t)pe->buffer()->data();
-    const int n_blocks      = (int)fa->blocks.size();
+    const int n_blocks = (int)fa->blocks.size();
 
     // Verify all instructions map cleanly to contiguous per-block runs using
     // preserved instruction_t::block_id tags so mutated block heads are never split.
@@ -53,11 +48,9 @@ bool obfuscator::shuffle_basic_blocks(
         int bid = ins.block_id;
         if (bid < 0 && ins.runtime_address > 0) {
             const InstrInfo* ii = fa->get(ins.runtime_address - buf_base);
-            if (ii && ii->block_id >= 0 && ii->block_id < n_blocks)
-                bid = ii->block_id;
+            if (ii && ii->block_id >= 0 && ii->block_id < n_blocks) bid = ii->block_id;
         }
-        if (bid < 0 || bid >= n_blocks)
-            bid = last_bid;
+        if (bid < 0 || bid >= n_blocks) bid = last_bid;
         instr_block[i] = bid;
         last_bid = bid;
     }
@@ -70,8 +63,7 @@ bool obfuscator::shuffle_basic_blocks(
         for (size_t i = 1; i < instr_block.size(); ++i) {
             int cur_b = instr_block[i];
             if (cur_b != prev_b) {
-                if (finished_block[cur_b])
-                    return false;
+                if (finished_block[cur_b]) return false;
                 finished_block[prev_b] = true;
                 prev_b = cur_b;
             }
@@ -88,15 +80,12 @@ bool obfuscator::shuffle_basic_blocks(
     vector<int> fallthrough(n_blocks, -1);
     for (int bid = 0; bid < n_blocks; ++bid) {
         int lslot = last_slot_of_block[bid];
-        if (lslot < 0)
-            continue;
+        if (lslot < 0) continue;
         const auto& actual_last = func_iter->instructions[lslot];
-        if (never_falls_through(actual_last))
-            continue;
+        if (never_falls_through(actual_last)) continue;
         if (lslot + 1 < (int)func_iter->instructions.size()) {
             int next_bid = instr_block[lslot + 1];
-            if (next_bid != bid)
-                fallthrough[bid] = next_bid;
+            if (next_bid != bid) fallthrough[bid] = next_bid;
         }
     }
 
@@ -107,8 +96,7 @@ bool obfuscator::shuffle_basic_blocks(
 
     vector<bool> is_ft_succ(n_blocks, false);
     for (int bid = 0; bid < n_blocks; ++bid) {
-        if (fallthrough[bid] >= 0)
-            is_ft_succ[fallthrough[bid]] = true;
+        if (fallthrough[bid] >= 0) is_ft_succ[fallthrough[bid]] = true;
     }
 
     vector<vector<int>> chains;
@@ -133,24 +121,20 @@ bool obfuscator::shuffle_basic_blocks(
 
     vector<int> roots;
     for (int bid = 0; bid < n_blocks; ++bid) {
-        if (!placed[bid] && !is_ft_succ[bid] && !block_instrs[bid].empty())
-            roots.push_back(bid);
+        if (!placed[bid] && !is_ft_succ[bid] && !block_instrs[bid].empty()) roots.push_back(bid);
     }
     shuffle(roots.begin(), roots.end(), rng);
     for (int root : roots) {
-        if (!placed[root])
-            chains.push_back(build_chain(root));
+        if (!placed[root]) chains.push_back(build_chain(root));
     }
 
     vector<int> leftover;
     for (int bid = 0; bid < n_blocks; ++bid) {
-        if (!placed[bid] && !block_instrs[bid].empty())
-            leftover.push_back(bid);
+        if (!placed[bid] && !block_instrs[bid].empty()) leftover.push_back(bid);
     }
     shuffle(leftover.begin(), leftover.end(), rng);
     for (int bid : leftover) {
-        if (!placed[bid])
-            chains.push_back(build_chain(bid));
+        if (!placed[bid]) chains.push_back(build_chain(bid));
     }
 
     // If any non-final chain's tail block does not end in an unconditional transfer
@@ -159,11 +143,8 @@ bool obfuscator::shuffle_basic_blocks(
     int pinned_tail_idx = -1;
     for (size_t ci = 1; ci < chains.size(); ++ci) {
         int tail_bid = chains[ci].back();
-        if (!block_instrs[tail_bid].empty() &&
-            !never_falls_through(block_instrs[tail_bid].back()))
-        {
-            if (pinned_tail_idx != -1)
-                return false;
+        if (!block_instrs[tail_bid].empty() && !never_falls_through(block_instrs[tail_bid].back())) {
+            if (pinned_tail_idx != -1) return false;
             pinned_tail_idx = (int)ci;
         }
     }
@@ -173,8 +154,7 @@ bool obfuscator::shuffle_basic_blocks(
     }
 
     size_t shuf_end = (pinned_tail_idx != -1) ? (chains.size() - 1) : chains.size();
-    if (shuf_end > 2)
-        shuffle(chains.begin() + 1, chains.begin() + shuf_end, rng);
+    if (shuf_end > 2) shuffle(chains.begin() + 1, chains.begin() + shuf_end, rng);
 
     vector<instruction_t> new_instrs;
     new_instrs.reserve(func_iter->instructions.size() + chains.size());
@@ -184,9 +164,7 @@ bool obfuscator::shuffle_basic_blocks(
             for (auto& ins : block_instrs[bid])
                 new_instrs.push_back(move(ins));
         }
-        if (ci + 1 < chains.size() && !new_instrs.empty() &&
-            never_falls_through(new_instrs.back()))
-        {
+        if (ci + 1 < chains.size() && !new_instrs.empty() && never_falls_through(new_instrs.back())) {
             new_instrs.push_back(make_inter_chain_barrier(func_iter->func_id, tail_bid, rng));
         }
     }

@@ -6,15 +6,16 @@
 #include <cstdarg>
 #include <cstdio>
 extern FILE* g_logfile;
+
 static inline void dbg_log(const char* fmt, ...) {
-    if (!g_logfile)
-        return;
+    if (!g_logfile) return;
     va_list args;
     va_start(args, fmt);
     vfprintf(g_logfile, fmt, args);
     fflush(g_logfile);
     va_end(args);
 }
+
 #include "../Utils/pdb_parser.hpp"
 #include "../Materialization/semantic_bridge.hpp"
 #include "../Instrumentation/bb_driver.hpp"
@@ -34,89 +35,90 @@ using namespace std;
 using namespace asmjit;
 
 static inline x86::Gp resolve_reg(ZydisRegister zy) {
-    static constexpr x86::Gp base64[16] = {
-        x86::rax, x86::rcx, x86::rdx, x86::rbx,
-        x86::rsp, x86::rbp, x86::rsi, x86::rdi,
-        x86::r8,  x86::r9,  x86::r10, x86::r11,
-        x86::r12, x86::r13, x86::r14, x86::r15
-    };
-    auto enc = ZydisRegisterGetLargestEnclosing(
-                   ZYDIS_MACHINE_MODE_LONG_64, zy);
-    if (enc < ZYDIS_REGISTER_RAX || enc > ZYDIS_REGISTER_R15)
-        return x86::Gp();
+    static constexpr x86::Gp base64[16] = {x86::rax, x86::rcx, x86::rdx, x86::rbx, x86::rsp, x86::rbp,
+                                           x86::rsi, x86::rdi, x86::r8,  x86::r9,  x86::r10, x86::r11,
+                                           x86::r12, x86::r13, x86::r14, x86::r15};
+    auto enc = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, zy);
+    if (enc < ZYDIS_REGISTER_RAX || enc > ZYDIS_REGISTER_R15) return x86::Gp();
     int id = (int)enc - (int)ZYDIS_REGISTER_RAX;
     auto base = base64[id];
-    if (zy >= ZYDIS_REGISTER_AH && zy <= ZYDIS_REGISTER_BH)
-        return base.r8Hi();
-    if (zy >= ZYDIS_REGISTER_AL && zy <= ZYDIS_REGISTER_R15B)
-        return base.r8Lo();
-    if (zy >= ZYDIS_REGISTER_AX && zy <= ZYDIS_REGISTER_R15W)
-        return base.r16();
-    if (zy >= ZYDIS_REGISTER_EAX && zy <= ZYDIS_REGISTER_R15D)
-        return base.r32();
+    if (zy >= ZYDIS_REGISTER_AH && zy <= ZYDIS_REGISTER_BH) return base.r8Hi();
+    if (zy >= ZYDIS_REGISTER_AL && zy <= ZYDIS_REGISTER_R15B) return base.r8Lo();
+    if (zy >= ZYDIS_REGISTER_AX && zy <= ZYDIS_REGISTER_R15W) return base.r16();
+    if (zy >= ZYDIS_REGISTER_EAX && zy <= ZYDIS_REGISTER_R15D) return base.r32();
     return base;
 }
 
 class obfuscator {
-public:
+  public:
     struct DecodedInsn {
         ZydisDecodedInstruction info{};
-        ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT]{};
+        ZydisDecodedOperand operands[ZYDIS_MAX_OPERAND_COUNT]{};
     };
+
     struct SmallBytes {
         static constexpr uint32_t kInlineCap = 16u;
-        uint32_t sz_  = 0;
+        uint32_t sz_ = 0;
         uint32_t cap_ = kInlineCap;
+
         union Storage {
-            uint8_t  inline_buf[kInlineCap];
+            uint8_t inline_buf[kInlineCap];
             uint8_t* heap_buf;
+
             Storage() noexcept : inline_buf{} {}
         } st_;
 
         SmallBytes() noexcept = default;
+
         ~SmallBytes() {
-            if (cap_ > kInlineCap && st_.heap_buf)
-                delete[] st_.heap_buf;
+            if (cap_ > kInlineCap && st_.heap_buf) delete[] st_.heap_buf;
         }
+
         SmallBytes(const SmallBytes& o) { assign(o.data(), o.sz_); }
+
         SmallBytes(SmallBytes&& o) noexcept : sz_(o.sz_), cap_(o.cap_) {
             if (cap_ > kInlineCap) {
                 st_.heap_buf = o.st_.heap_buf;
                 o.st_.heap_buf = nullptr;
                 o.cap_ = kInlineCap;
-                o.sz_  = 0;
+                o.sz_ = 0;
             } else {
                 if (sz_) memcpy(st_.inline_buf, o.st_.inline_buf, sz_);
                 o.sz_ = 0;
             }
         }
+
         SmallBytes& operator=(const SmallBytes& o) {
             if (this != &o) assign(o.data(), o.sz_);
             return *this;
         }
+
         SmallBytes& operator=(SmallBytes&& o) noexcept {
             if (this == &o) return *this;
-            if (cap_ > kInlineCap && st_.heap_buf)
-                delete[] st_.heap_buf;
-            sz_  = o.sz_;
+            if (cap_ > kInlineCap && st_.heap_buf) delete[] st_.heap_buf;
+            sz_ = o.sz_;
             cap_ = o.cap_;
             if (cap_ > kInlineCap) {
                 st_.heap_buf = o.st_.heap_buf;
                 o.st_.heap_buf = nullptr;
                 o.cap_ = kInlineCap;
-                o.sz_  = 0;
+                o.sz_ = 0;
             } else {
                 if (sz_) memcpy(st_.inline_buf, o.st_.inline_buf, sz_);
                 o.sz_ = 0;
             }
             return *this;
         }
+
         SmallBytes(const vector<uint8_t>& v) { assign(v.data(), v.size()); }
+
         SmallBytes(initializer_list<uint8_t> il) { assign(il.begin(), il.size()); }
+
         SmallBytes& operator=(const vector<uint8_t>& v) {
             assign(v.data(), v.size());
             return *this;
         }
+
         SmallBytes& operator=(initializer_list<uint8_t> il) {
             assign(il.begin(), il.size());
             return *this;
@@ -131,12 +133,12 @@ public:
             uint8_t* p = new uint8_t[n];
             if (sz_) memcpy(p, data(), sz_);
             memset(p + sz_, 0, n - sz_);
-            if (cap_ > kInlineCap && st_.heap_buf)
-                delete[] st_.heap_buf;
+            if (cap_ > kInlineCap && st_.heap_buf) delete[] st_.heap_buf;
             st_.heap_buf = p;
             cap_ = (uint32_t)n;
-            sz_  = (uint32_t)n;
+            sz_ = (uint32_t)n;
         }
+
         void assign(const uint8_t* b, size_t n) {
             if (n == 0) {
                 sz_ = 0;
@@ -149,22 +151,27 @@ public:
             }
             uint8_t* p = new uint8_t[n];
             memcpy(p, b, n);
-            if (cap_ > kInlineCap && st_.heap_buf)
-                delete[] st_.heap_buf;
+            if (cap_ > kInlineCap && st_.heap_buf) delete[] st_.heap_buf;
             st_.heap_buf = p;
             cap_ = (uint32_t)n;
-            sz_  = (uint32_t)n;
+            sz_ = (uint32_t)n;
         }
-        void assign(const uint8_t* b, const uint8_t* e) {
-            assign(b, (e > b) ? (size_t)(e - b) : 0u);
-        }
-        uint8_t*       data()       noexcept { return (cap_ > kInlineCap) ? st_.heap_buf : st_.inline_buf; }
+
+        void assign(const uint8_t* b, const uint8_t* e) { assign(b, (e > b) ? (size_t)(e - b) : 0u); }
+
+        uint8_t* data() noexcept { return (cap_ > kInlineCap) ? st_.heap_buf : st_.inline_buf; }
+
         const uint8_t* data() const noexcept { return (cap_ > kInlineCap) ? st_.heap_buf : st_.inline_buf; }
-        size_t         size() const noexcept { return sz_; }
-        bool           empty() const noexcept { return sz_ == 0; }
-        uint8_t&       operator[](size_t i)       noexcept { return data()[i]; }
+
+        size_t size() const noexcept { return sz_; }
+
+        bool empty() const noexcept { return sz_ == 0; }
+
+        uint8_t& operator[](size_t i) noexcept { return data()[i]; }
+
         const uint8_t& operator[](size_t i) const noexcept { return data()[i]; }
     };
+
     struct instruction_t {
         int inst_id = 0;
         int func_id = 0;
@@ -176,12 +183,14 @@ public:
         DecodedInsn zyinstr = {};
         bool has_relative = false;
         bool isjmpcall = false;
+
         struct {
             int target_inst_id = -1;
             int target_func_id = -1;
             uint32_t offset = 0;
             uint32_t size = 0;
         } relative;
+
         uint64_t location_of_data = 0;
         void load_relative_info();
         void load(int funcid, const vector<uint8_t>& raw_data);
@@ -191,41 +200,49 @@ public:
         void reload();
         void print();
         void parse_reloc_field();
+
         bool operator==(const instruction_t& other) const {
-            return inst_id == other.inst_id && func_id == other.func_id && 
-                   runtime_address == other.runtime_address;
+            return inst_id == other.inst_id && func_id == other.func_id && runtime_address == other.runtime_address;
         }
     };
+
     struct pre_insn_t {
         uint32_t off_in_fn;
-        int32_t  inst_id;
+        int32_t inst_id;
+
         union {
             uint64_t location_of_data; // valid when (flags & 8u) == 0
+
             struct {
                 int32_t target_func_id;
                 int32_t target_inst_id;
-            } tgt;                     // valid when (flags & 8u) != 0
+            } tgt; // valid when (flags & 8u) != 0
         };
-        uint8_t  len;
-        uint8_t  rel_off;
-        uint8_t  rel_size;
-        uint8_t  flags; // bit0=is_first, bit1=has_relative, bit2=isjmpcall, bit3=has_target_id
+
+        uint8_t len;
+        uint8_t rel_off;
+        uint8_t rel_size;
+        uint8_t flags; // bit0=is_first, bit1=has_relative, bit2=isjmpcall, bit3=has_target_id
     };
+
     struct compact_reloc_t {
         uint32_t code_off;
-        uint8_t  len;
-        uint8_t  rel_off;
-        uint8_t  rel_size;
-        uint8_t  flags; // bit0=isjmpcall, bit1=intra_resolved, bit2=tgt_is_first, bit3=has_target_id
+        uint8_t len;
+        uint8_t rel_off;
+        uint8_t rel_size;
+        uint8_t flags; // bit0=isjmpcall, bit1=intra_resolved, bit2=tgt_is_first, bit3=has_target_id
+
         union {
             uint64_t addr;         // orig_runtime_address (bit0 && !bit3) or location_of_data (!bit0)
             uint32_t tgt_byte_off; // bit0 && bit1
+
             struct {
                 int32_t func_id;
                 int32_t inst_id;
-            } ext;                 // bit0 && !bit1 && bit3
+            } ext; // bit0 && !bit1 && bit3
         };
     };
+
     struct function_t {
         int func_id = 0;
         string name;
@@ -237,11 +254,13 @@ public:
         uint32_t size = 0;
         uint32_t compacted_size = 0;
         uint64_t first_runtime_va = 0;
-        int32_t  first_inst_id = -1;
+        int32_t first_inst_id = -1;
         uint64_t reloc_base_va = 0;
         function_t() = default;
-        function_t(int func_id, string name, uint32_t offset, uint32_t size) 
+
+        function_t(int func_id, string name, uint32_t offset, uint32_t size)
             : func_id(func_id), name(name), offset(offset), size(size) {}
+
         bool ctfflattening = true;
         bool movobf = true;
         bool mutateobf = true;
@@ -254,28 +273,33 @@ public:
         uint8_t prolog_size = 0;
         vector<pair<int32_t, uint32_t>> fast_inst_lut;
     };
+
     struct va_entry_t {
         uint32_t rva;
-        int32_t  func_id;
-        int32_t  inst_id;
-        uint8_t  is_first;
+        int32_t func_id;
+        int32_t inst_id;
+        uint8_t is_first;
     };
+
     struct cross_target_t {
-        int32_t  func_id;
+        int32_t func_id;
         uint32_t byte_off;
-        bool     is_first;
+        bool is_first;
     };
+
     struct str_cand_t {
         uint32_t rva;
         uint32_t blen;
-        int      priority;
+        int priority;
     };
+
     struct Ent8WindowSeal {
         uint32_t rva;
         uint32_t len;
         uint32_t masked_fnv;
         uint32_t flags;
     };
+
     struct Ent8SealHeader {
         uint32_t session_salt;
         uint32_t stub_rva;
@@ -287,19 +311,21 @@ public:
         uint32_t sealed_hdr_hash;
         Ent8WindowSeal windows[4];
     };
+
     explicit obfuscator(PeFile* pe);
     void register_function_table(vector<PdbReader::FuncInfo> syms);
-    void run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub, bool patch_ep);
+    void run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
+             bool patch_ep);
     uint32_t get_added_size();
     vector<instruction_t> disassemble_blob(const uint8_t* buf, uint32_t len);
     bool resolve_va_to_instr(uint64_t va, instruction_t** out_instr, function_t** out_func);
     bool query_instr_by_id(int fid, int iid, instruction_t* out);
     static int alloc_inst_id();
-    static bool fast_decode(const uint8_t* ptr, size_t len, uint64_t va,
-                            DecodedInsn& out);
+    static bool fast_decode(const uint8_t* ptr, size_t len, uint64_t va, DecodedInsn& out);
     static atomic<int> instruction_id;
     static int function_iterator;
-private:
+
+  private:
     PeFile* pe;
     vector<function_t> functions;
     vector<va_entry_t> va_table;
@@ -342,23 +368,31 @@ private:
     bool mangle_pop(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
     bool mangle_xor(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
     bool mangle_and(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-     bool mangle_or(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-     bool mba_mutate_xor(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-     bool mba_mutate_and(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-     bool mba_mutate_or(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-     bool mba_mutate_add(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-     bool mba_mutate_sub(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-     bool mba_mutate_imul(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-     bool vm_virtualize_sequence(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-     bool vm_virtualize_function(vector<function_t>::iterator& func);
-     bool inject_dead_code(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction, const InstrInfo& ii);
-    bool obfuscate_loop_instr(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction, const InstrInfo& ii);
-    bool insert_opaque_predicate(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction, const InstrInfo& ii);
-    bool insert_advanced_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction, const InstrInfo& ii);
-    bool insert_polynomial_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction, const InstrInfo& ii);
-    bool insert_xor_chain_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction, const InstrInfo& ii);
-    bool insert_division_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction, const InstrInfo& ii);
-    bool insert_rotate_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction, const InstrInfo& ii);
+    bool mangle_or(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
+    bool mba_mutate_xor(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
+    bool mba_mutate_and(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
+    bool mba_mutate_or(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
+    bool mba_mutate_add(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
+    bool mba_mutate_sub(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
+    bool mba_mutate_imul(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
+    bool vm_virtualize_sequence(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
+    bool vm_virtualize_function(vector<function_t>::iterator& func);
+    bool inject_dead_code(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+                          const InstrInfo& ii);
+    bool obfuscate_loop_instr(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+                              const InstrInfo& ii);
+    bool insert_opaque_predicate(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+                                 const InstrInfo& ii);
+    bool insert_advanced_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+                                const InstrInfo& ii);
+    bool insert_polynomial_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+                                  const InstrInfo& ii);
+    bool insert_xor_chain_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+                                 const InstrInfo& ii);
+    bool insert_division_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+                                const InstrInfo& ii);
+    bool insert_rotate_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+                              const InstrInfo& ii);
     bool randomize_register_usage(vector<function_t>::iterator& func_iter, const FuncAnalysis* fa = nullptr);
     bool shuffle_basic_blocks(vector<function_t>::iterator& func_iter, const FuncAnalysis* fa = nullptr);
     bool interleave_instructions(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
@@ -366,26 +400,40 @@ private:
     bool splice_junk(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction);
     bool transform_to_cmov(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
     bool insert_fake_induction(vector<function_t>::iterator& func_iter, const InstrInfo& ii);
-    bool inject_fake_control_dependence(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& ii);
-    bool manipulate_register_pressure(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& ii);
+    bool inject_fake_control_dependence(vector<function_t>::iterator& func_iter,
+                                        vector<instruction_t>::iterator& instr_iter, const InstrInfo& ii);
+    bool manipulate_register_pressure(vector<function_t>::iterator& func_iter,
+                                      vector<instruction_t>::iterator& instr_iter, const InstrInfo& ii);
     bool insert_memory_fence(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool inject_fake_dependency(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
+    bool inject_fake_dependency(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+                                const InstrInfo& info);
     bool polymorphic_instruction(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-     bool inject_fake_call_graph(vector<function_t>::iterator& func_iter);
-     bool mangle_neg(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-     bool mangle_incdec(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool inject_code_integrity_check(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-    bool insert_timing_check(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-    bool insert_stack_canary(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-    bool insert_control_flow_guard(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-    bool insert_anti_patch_trap(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-    bool insert_data_corruption_trap(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-    bool insert_dead_code_anti_analysis(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-    bool insert_branch_predictor_poison(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
+    bool inject_fake_call_graph(vector<function_t>::iterator& func_iter);
+    bool mangle_neg(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
+    bool mangle_incdec(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
+    bool inject_code_integrity_check(vector<function_t>::iterator& func_iter,
+                                     vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
+    bool insert_timing_check(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+                             const InstrInfo& info);
+    bool insert_stack_canary(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+                             const InstrInfo& info);
+    bool insert_control_flow_guard(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+                                   const InstrInfo& info);
+    bool insert_anti_patch_trap(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+                                const InstrInfo& info);
+    bool insert_data_corruption_trap(vector<function_t>::iterator& func_iter,
+                                     vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
+    bool insert_dead_code_anti_analysis(vector<function_t>::iterator& func_iter,
+                                        vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
+    bool insert_branch_predictor_poison(vector<function_t>::iterator& func_iter,
+                                        vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
     bool obfuscate_ff(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
     bool mangle_not(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-     FuncBlockView build_block_view(int func_id);
-    bool inject_garbage_junk(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-    bool inject_register_confusion(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-    bool inject_fake_control_flow(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
+    FuncBlockView build_block_view(int func_id);
+    bool inject_garbage_junk(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+                             const InstrInfo& info);
+    bool inject_register_confusion(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+                                   const InstrInfo& info);
+    bool inject_fake_control_flow(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+                                  const InstrInfo& info);
 };

@@ -965,6 +965,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     for (int i = 0; i < 4; ++i)
         mul_inv = (uint8_t)(mul_inv * (uint8_t)(2u - mul * mul_inv));
     uint8_t step_xor = (uint8_t)(((rng() & 0xFEu) | 1u) ^ 0x5Au);
+    uint8_t rot_r = (uint8_t)(1u + (rng() % 7u));
 
     uint8_t key = key0;
     size_t rp_cursor = 0;
@@ -973,14 +974,17 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         if (stream_mode == 0u) {
             uint8_t v = (uint8_t)(((uint8_t)(plain_bc[i] + salt)) ^ key);
             enc_bc[i] = (uint8_t)(v * mul);
+            key = (uint8_t)(((key << 3) | (key >> 5)) ^ step_xor);
         } else if (stream_mode == 1u) {
             uint8_t v = (uint8_t)((uint8_t)(plain_bc[i] ^ key) * mul);
             enc_bc[i] = (uint8_t)(v + salt);
+            key = (uint8_t)(((key << 3) | (key >> 5)) ^ step_xor);
         } else {
             uint8_t v = (uint8_t)((uint8_t)(plain_bc[i] * mul) + key);
-            enc_bc[i] = (uint8_t)(((v << 3) | (v >> 5)) ^ salt);
+            uint8_t c = (uint8_t)(((v << rot_r) | (v >> (8u - rot_r))) ^ salt);
+            enc_bc[i] = c;
+            key = (uint8_t)((uint8_t)((uint8_t)(key + c) * mul) ^ step_xor);
         }
-        key = (uint8_t)(((key << 3) | (key >> 5)) ^ step_xor);
         if (rp_cursor < ratchet_points.size() && ratchet_points[rp_cursor].first == i) {
             uint8_t s = (uint8_t)(key + ratchet_points[rp_cursor].second);
             key = (uint8_t)(((s << 1) | (s >> 7)) ^ 0x3Du);
@@ -1029,18 +1033,27 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
             a.imul(x86::eax, x86::eax, (int32_t)mul_inv);
             a.xor_(x86::al, x86::r13b);
             a.sub(x86::al, salt);
+            a.rol(x86::r13b, 3);
+            a.xor_(x86::r13b, step_xor);
         } else if (stream_mode == 1u) {
             a.sub(x86::al, salt);
             a.imul(x86::eax, x86::eax, (int32_t)mul_inv);
             a.xor_(x86::al, x86::r13b);
+            a.rol(x86::r13b, 3);
+            a.xor_(x86::r13b, step_xor);
         } else {
+            a.push(x86::rcx);
+            a.mov(x86::cl, x86::al);
             a.xor_(x86::al, salt);
-            a.ror(x86::al, 3);
+            a.ror(x86::al, rot_r);
             a.sub(x86::al, x86::r13b);
             a.imul(x86::eax, x86::eax, (int32_t)mul_inv);
+            a.add(x86::r13b, x86::cl);
+            a.movzx(x86::r13d, x86::r13b);
+            a.imul(x86::r13d, x86::r13d, (int32_t)mul);
+            a.xor_(x86::r13b, step_xor);
+            a.pop(x86::rcx);
         }
-        a.rol(x86::r13b, 3);
-        a.xor_(x86::r13b, step_xor);
     };
 
     auto save_vflags = [&]() {

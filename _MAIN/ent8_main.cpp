@@ -10,9 +10,12 @@
 #include <chrono>
 #include <stdexcept>
 #include "../Utils/ent8_Macros.hpp"
+
 using namespace std;
 namespace fs = filesystem;
+
 FILE* g_logfile = nullptr;
+
 static void log_open(const char* target_path) {
     fs::create_directory("LOGS");
     auto now = chrono::system_clock::now();
@@ -21,21 +24,21 @@ static void log_open(const char* target_path) {
     localtime_s(&tm_buf, &time_t);
     char filename[256];
     fs::path p(target_path);
-    snprintf(filename, sizeof(filename), "LOGS/%s_%04d%02d%02d_%02d%02d%02d.log",
-             p.stem().string().c_str(),
-             tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
-             tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+    snprintf(filename, sizeof(filename), "LOGS/%s_%04d%02d%02d_%02d%02d%02d.log", p.stem().string().c_str(),
+             tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday, tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
     g_logfile = fopen(filename, "w");
     if (g_logfile) {
         println(MSG_INFO "Log file: %s", filename);
     }
 }
+
 static void log_close() {
     if (g_logfile) {
         fclose(g_logfile);
         g_logfile = nullptr;
     }
 }
+
 static void log_printf(const char* fmt, ...) {
     va_list args1, args2;
     va_start(args1, fmt);
@@ -48,14 +51,20 @@ static void log_printf(const char* fmt, ...) {
     va_end(args1);
     va_end(args2);
 }
+
 static const char* pe_type_str(PeType t) {
     switch (t) {
-        case PeType::EXE: return "EXE";
-        case PeType::DLL: return "DLL";
-        case PeType::SYS: return "SYS";
-        default:          return "UNKNOWN";
+    case PeType::EXE:
+        return "EXE";
+    case PeType::DLL:
+        return "DLL";
+    case PeType::SYS:
+        return "SYS";
+    default:
+        return "UNKNOWN";
     }
 }
+
 int main(int argc, char* argv[]) {
     println("=================================================================");
     println("  ent8 - Bin2Bin Windows Software Protection v1.0.0");
@@ -75,16 +84,14 @@ int main(int argc, char* argv[]) {
         srand((unsigned)time(nullptr));
         log_open(binary_path.c_str());
         PeFile pe(binary_path);
-        println(MSG_INFO "Type   : %s  (EP RVA = 0x%08X)",
-               pe_type_str(pe.type()), pe.entry_rva());
+        println(MSG_INFO "Type   : %s  (EP RVA = 0x%08X)", pe_type_str(pe.type()), pe.entry_rva());
         PdbReader pdb(&pe);
         auto functions = pdb.enumerate_functions();
         pe.release_raw();
-        println(MSG_INFO "PDB    : %d function(s) found\n",
-               (int)functions.size());
-        const uint64_t n_fns64   = functions.size();
+        println(MSG_INFO "PDB    : %d function(s) found\n", (int)functions.size());
+        const uint64_t n_fns64 = functions.size();
         const uint64_t pdata_mul = (pe.type() == PeType::SYS) ? 1u : 2u;
-        const uint64_t raw_rs64  = PE_RSDATA_OVERHEAD + (n_fns64 * pdata_mul + 64u) * PE_RSDATA_ENTRY_SIZE;
+        const uint64_t raw_rs64 = PE_RSDATA_OVERHEAD + (n_fns64 * pdata_mul + 64u) * PE_RSDATA_ENTRY_SIZE;
         uint32_t rsdata_sz = PE_RSDATA_INIT;
         while (rsdata_sz < raw_rs64 && rsdata_sz < (1u << 29))
             rsdata_sz <<= 1;
@@ -94,33 +101,21 @@ int main(int argc, char* argv[]) {
         const uint32_t orig_txt_sz = orig_txt ? max(orig_txt->Misc.VirtualSize, orig_txt->SizeOfRawData) : 0u;
         const uint64_t scaled_textx = (uint64_t)orig_txt_sz * 6u + 4u * 1024u * 1024u;
         uint32_t textx_sz = PeFile::align_up(
-            (uint32_t)max<uint64_t>(8u * 1024u * 1024u,
-                                     min<uint64_t>(128u * 1024u * 1024u, scaled_textx)),
-            0x10000u);
+            (uint32_t)max<uint64_t>(8u * 1024u * 1024u, min<uint64_t>(128u * 1024u * 1024u, scaled_textx)), 0x10000u);
 
         // Pre-reserve final PE image buffer once to eliminate reallocation spikes.
         const uint64_t total_reserve = (uint64_t)pe.buffer()->size() + PE_NDATA_SIZE + rsdata_sz + textx_sz + 0x10000u;
-        if (total_reserve <= 0x7FFFFFFFULL)
-            pe.reserve_buffer((uint32_t)total_reserve);
+        if (total_reserve <= 0x7FFFFFFFULL) pe.reserve_buffer((uint32_t)total_reserve);
 
-        println(MSG_INFO ".rsdata size: %u KB  (%u functions × 12 bytes for .pdata)\n",
-               rsdata_sz / 1024, n_fns);
-        pe.compact_section(
-                ".ndata", PE_NDATA_SIZE,
-                IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA);
-        if (pe.section(".ndata") == nullptr)
-            throw runtime_error("Failed to create .ndata section");
-        pe.adjacent_section(
-                ".rsdata", rsdata_sz,
-                IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE,
-                pe.section(".ndata"));
-        if (pe.section(".rsdata") == nullptr)
-            throw runtime_error("Failed to create .rsdata section");
-        pe.append_section(
-                ".textx", textx_sz,
-                IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE);
-        if (pe.section(".textx") == nullptr)
-            throw runtime_error("Failed to create .textx section");
+        println(MSG_INFO ".rsdata size: %u KB  (%u functions × 12 bytes for .pdata)\n", rsdata_sz / 1024, n_fns);
+        pe.compact_section(".ndata", PE_NDATA_SIZE,
+                           IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA);
+        if (pe.section(".ndata") == nullptr) throw runtime_error("Failed to create .ndata section");
+        pe.adjacent_section(".rsdata", rsdata_sz, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE,
+                            pe.section(".ndata"));
+        if (pe.section(".rsdata") == nullptr) throw runtime_error("Failed to create .rsdata section");
+        pe.append_section(".textx", textx_sz, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE);
+        if (pe.section(".textx") == nullptr) throw runtime_error("Failed to create .textx section");
         auto* sec_keys = pe.section(".ndata");
         auto* sec_stub = pe.section(".rsdata");
         auto* sec_code = pe.section(".textx");
@@ -130,42 +125,39 @@ int main(int argc, char* argv[]) {
         if (functions.empty())
             throw runtime_error("No functions available to protect (PDB missing and no .pdata entries)");
         println(MSG_INFO "Sections created:");
-        println("    .ndata  RVA=0x%08X  size=%uKB      (compact, key store)",
-                sec_keys->VirtualAddress, (unsigned)(PE_NDATA_SIZE / 1024u));
-        println("    .rsdata RVA=0x%08X  size=%uKB  (stub + .pdata for %u fns)",
-                sec_stub->VirtualAddress, rsdata_sz / 1024, n_fns);
-        println("    .textx  RVA=0x%08X  size=%uMB      (append, code body)\n",
-                sec_code->VirtualAddress, textx_sz / (1024u * 1024u));
+        println("    .ndata  RVA=0x%08X  size=%uKB      (compact, key store)", sec_keys->VirtualAddress,
+                (unsigned)(PE_NDATA_SIZE / 1024u));
+        println("    .rsdata RVA=0x%08X  size=%uKB  (stub + .pdata for %u fns)", sec_stub->VirtualAddress,
+                rsdata_sz / 1024, n_fns);
+        println("    .textx  RVA=0x%08X  size=%uMB      (append, code body)\n", sec_code->VirtualAddress,
+                textx_sz / (1024u * 1024u));
         obfuscator obf(&pe);
         obf.register_function_table(move(functions));
         obf.run(sec_code, sec_keys, sec_stub, true);
-        auto ext      = filesystem::path(binary_path).extension().string();
-        auto stem     = filesystem::path(binary_path).replace_extension().string();
+        auto ext = filesystem::path(binary_path).extension().string();
+        auto stem = filesystem::path(binary_path).replace_extension().string();
         auto out_path = stem + ".ent8" + ext;
-        dbg_log(MSG_DBG "saving output PE to '%s' (obfuscated_size=%u bytes)...\n",
-                out_path.c_str(), obf.get_added_size());
+        dbg_log(MSG_DBG "saving output PE to '%s' (obfuscated_size=%u bytes)...\n", out_path.c_str(),
+                obf.get_added_size());
         fflush(stdout);
         pe.save(out_path, sec_code, obf.get_added_size());
-        dbg_log(MSG_DBG "pe.save() complete.\n"); fflush(stdout);
+        dbg_log(MSG_DBG "pe.save() complete.\n");
+        fflush(stdout);
         {
             ifstream fin(out_path, ios::binary | ios::ate);
-            if (!fin.is_open())
-                throw runtime_error("Saved output file could not be opened: " + out_path);
+            if (!fin.is_open()) throw runtime_error("Saved output file could not be opened: " + out_path);
             auto fsz = (size_t)fin.tellg();
-            if (fsz == 0)
-                throw runtime_error("Saved output file is empty: " + out_path);
+            if (fsz == 0) throw runtime_error("Saved output file is empty: " + out_path);
             fin.seekg(0);
             uint8_t hdr_buf[4096]{};
             const size_t hdr_read = min<size_t>(sizeof(hdr_buf), fsz);
             fin.read((char*)hdr_buf, (streamsize)hdr_read);
             auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(hdr_buf);
-            if (dos->e_magic == IMAGE_DOS_SIGNATURE &&
-                (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) <= hdr_read) {
+            if (dos->e_magic == IMAGE_DOS_SIGNATURE && (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) <= hdr_read) {
                 auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(hdr_buf + dos->e_lfanew);
                 if (nt->Signature == IMAGE_NT_SIGNATURE) {
-                    const size_t ck_off = (size_t)dos->e_lfanew
-                                        + offsetof(IMAGE_NT_HEADERS64, OptionalHeader)
-                                        + offsetof(IMAGE_OPTIONAL_HEADER64, CheckSum);
+                    const size_t ck_off = (size_t)dos->e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
+                                          offsetof(IMAGE_OPTIONAL_HEADER64, CheckSum);
                     fin.seekg(0);
                     vector<uint8_t> chunk(65536);
                     uint64_t acc = 0;
@@ -176,27 +168,23 @@ int main(int argc, char* argv[]) {
                         const size_t to_read = min<size_t>(chunk.size(), fsz - file_pos);
                         fin.read((char*)chunk.data(), (streamsize)to_read);
                         const size_t got = (size_t)fin.gcount();
-                        if (got == 0)
-                            break;
+                        if (got == 0) break;
                         for (size_t k = 0; k < 4u; ++k) {
                             size_t bpos = ck_off + k;
-                            if (bpos >= file_pos && bpos < file_pos + got)
-                                chunk[bpos - file_pos] = 0;
+                            if (bpos >= file_pos && bpos < file_pos + got) chunk[bpos - file_pos] = 0;
                         }
                         size_t idx = 0;
                         if (has_carry) {
                             uint16_t w = (uint16_t)carry_byte | ((uint16_t)chunk[0] << 8);
                             acc += w;
-                            if (acc >> 32)
-                                acc = (acc & 0xFFFFFFFF) + 1;
+                            if (acc >> 32) acc = (acc & 0xFFFFFFFF) + 1;
                             has_carry = false;
                             idx = 1;
                         }
                         for (; idx + 1 < got; idx += 2) {
                             uint16_t w = (uint16_t)chunk[idx] | ((uint16_t)chunk[idx + 1] << 8);
                             acc += w;
-                            if (acc >> 32)
-                                acc = (acc & 0xFFFFFFFF) + 1;
+                            if (acc >> 32) acc = (acc & 0xFFFFFFFF) + 1;
                         }
                         if (idx < got) {
                             carry_byte = chunk[idx];
@@ -205,30 +193,26 @@ int main(int argc, char* argv[]) {
                         file_pos += got;
                     }
                     fin.close();
-                    if (file_pos != fsz)
-                        throw runtime_error("Saved output file was only partially read: " + out_path);
+                    if (file_pos != fsz) throw runtime_error("Saved output file was only partially read: " + out_path);
                     if (has_carry) {
                         acc += carry_byte;
-                        if (acc >> 32)
-                            acc = (acc & 0xFFFFFFFF) + 1;
+                        if (acc >> 32) acc = (acc & 0xFFFFFFFF) + 1;
                     }
-                    uint32_t lo  = (uint32_t)(acc & 0xFFFF);
-                    uint32_t hi  = (uint32_t)(acc >> 16);
+                    uint32_t lo = (uint32_t)(acc & 0xFFFF);
+                    uint32_t hi = (uint32_t)(acc >> 16);
                     uint32_t s16 = lo + hi;
                     s16 = (s16 & 0xFFFF) + (s16 >> 16);
-                    uint32_t ck  = s16 + (uint32_t)fsz;
+                    uint32_t ck = s16 + (uint32_t)fsz;
                     if (fsz >= ck_off + sizeof(ck)) {
                         ofstream fout(out_path, ios::binary | ios::in);
                         if (!fout.is_open())
                             throw runtime_error("Failed to open output file for checksum update: " + out_path);
                         fout.seekp((streamoff)ck_off);
                         fout.write((char*)&ck, sizeof(ck));
-                        if (!fout.good())
-                            throw runtime_error("Failed to write CheckSum to output file: " + out_path);
+                        if (!fout.good()) throw runtime_error("Failed to write CheckSum to output file: " + out_path);
                         fout.close();
                     }
-                    dbg_log(MSG_DBG "CheckSum patched in file: 0x%08X  (file_size=%zu)\n",
-                            ck, fsz);
+                    dbg_log(MSG_DBG "CheckSum patched in file: 0x%08X  (file_size=%zu)\n", ck, fsz);
                 } else {
                     fin.close();
                 }
@@ -237,11 +221,10 @@ int main(int argc, char* argv[]) {
             }
         }
         println(MSG_SUCCESS "Output : %s", out_path.c_str());
-    }
-    catch (const exception& e) {
+    } catch (const exception& e) {
         println(MSG_ERROR "Error  : %s", e.what());
     }
-    const auto t1  = chrono::high_resolution_clock::now();
+    const auto t1 = chrono::high_resolution_clock::now();
     const double s = chrono::duration<double>(t1 - t0).count();
     println("\nFinished in %.3f seconds", s);
     log_close();

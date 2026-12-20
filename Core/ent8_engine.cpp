@@ -11,17 +11,18 @@
 #include <intrin.h>
 #include <Windows.h>
 #include <eh.h>
+
 using namespace std;
+
 ZydisFormatter zy_formatter;
-atomic<int>    obfuscator::instruction_id{0};
-int            obfuscator::function_iterator = 0;
+atomic<int> obfuscator::instruction_id{0};
+int obfuscator::function_iterator = 0;
 
 static inline const ZydisDecoder* get_tl_engine_decoder() {
     thread_local ZydisDecoder tl_dec{};
     thread_local bool tl_ok = false;
     if (!tl_ok) {
-        if (!ZYAN_SUCCESS(ZydisDecoderInit(&tl_dec,
-                                           ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)))
+        if (!ZYAN_SUCCESS(ZydisDecoderInit(&tl_dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)))
             throw runtime_error("decoder init failed");
         tl_ok = true;
     }
@@ -29,29 +30,33 @@ static inline const ZydisDecoder* get_tl_engine_decoder() {
 }
 
 static thread_local const FuncAnalysis* g_tl_active_fa = nullptr;
-static thread_local int                 g_tl_active_fa_fid = -1;
+static thread_local int g_tl_active_fa_fid = -1;
 
 obfuscator::obfuscator(PeFile* pe) : pe(pe) {
     (void)get_tl_engine_decoder();
     if (!ZYAN_SUCCESS(ZydisFormatterInit(&zy_formatter, ZYDIS_FORMATTER_STYLE_INTEL)))
         throw runtime_error("formatter init failed");
 }
+
 int obfuscator::alloc_inst_id() {
     thread_local int tl_next = 0;
-    thread_local int tl_end  = 0;
+    thread_local int tl_end = 0;
     if (tl_next >= tl_end) {
         tl_next = instruction_id.fetch_add(1024, memory_order_relaxed);
-        tl_end  = tl_next + 1024;
+        tl_end = tl_next + 1024;
     }
     return tl_next++;
 }
+
 void obfuscator::set_active_fa(const FuncAnalysis* fa, int fid) {
-    g_tl_active_fa     = fa;
+    g_tl_active_fa = fa;
     g_tl_active_fa_fid = fid;
 }
+
 const FuncAnalysis* obfuscator::get_active_fa(int fid) const {
     return (g_tl_active_fa && g_tl_active_fa_fid == fid) ? g_tl_active_fa : nullptr;
 }
+
 asmjit::CodeHolder& obfuscator::acquire_code_holder() {
     thread_local asmjit::CodeHolder tl_ch;
     bool hard_reset = false;
@@ -61,75 +66,64 @@ asmjit::CodeHolder& obfuscator::acquire_code_holder() {
     tl_ch.init(rt.environment());
     return tl_ch;
 }
-bool obfuscator::fast_decode(const uint8_t* ptr, size_t len, uint64_t /*va*/,
-                             DecodedInsn& out)
-{
-    return ZYAN_SUCCESS(ZydisDecoderDecodeFull(
-        get_tl_engine_decoder(), ptr, len, &out.info, out.operands));
+
+bool obfuscator::fast_decode(const uint8_t* ptr, size_t len, uint64_t /*va*/, DecodedInsn& out) {
+    return ZYAN_SUCCESS(ZydisDecoderDecodeFull(get_tl_engine_decoder(), ptr, len, &out.info, out.operands));
 }
-static inline bool fast_decode_insn(const uint8_t* ptr, size_t len, uint64_t va,
-                                    obfuscator::DecodedInsn& out)
-{
+
+static inline bool fast_decode_insn(const uint8_t* ptr, size_t len, uint64_t va, obfuscator::DecodedInsn& out) {
     return obfuscator::fast_decode(ptr, len, va, out);
 }
+
 size_t obfuscator::find_func_idx(int fid) const {
-    if (functions.empty())
-        return 0u;
+    if (functions.empty()) return 0u;
     const int64_t delta = (int64_t)fid - (int64_t)functions[0].func_id;
-    if (delta >= 0 && (size_t)delta < functions.size() &&
-        functions[(size_t)delta].func_id == fid)
-        return (size_t)delta;
+    if (delta >= 0 && (size_t)delta < functions.size() && functions[(size_t)delta].func_id == fid) return (size_t)delta;
     auto it = lower_bound(functions.begin(), functions.end(), fid,
                           [](const function_t& fn, int id) { return fn.func_id < id; });
-    if (it != functions.end() && it->func_id == fid)
-        return (size_t)(it - functions.begin());
+    if (it != functions.end() && it->func_id == fid) return (size_t)(it - functions.begin());
     return functions.size();
 }
+
 int32_t obfuscator::lookup_fast_slot(const function_t& fn, int iid) {
     auto it = lower_bound(fn.fast_inst_lut.begin(), fn.fast_inst_lut.end(), iid,
                           [](const pair<int32_t, uint32_t>& kv, int id) { return kv.first < id; });
-    if (it != fn.fast_inst_lut.end() && it->first == iid)
-        return (int32_t)it->second;
+    if (it != fn.fast_inst_lut.end() && it->first == iid) return (int32_t)it->second;
     return -1;
 }
 
 void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
     auto* sec = pe->section(".text");
-    if (!sec)
-        throw runtime_error("no .text section");
+    if (!sec) throw runtime_error("no .text section");
     uint8_t* buf = pe->buffer()->data();
     const uint64_t fb = (uint64_t)buf;
     const uint64_t image_base = fb;
     auto* opt = &pe->nt()->OptionalHeader;
     auto* sec_rdata = (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) ? pe->section(".rdata") : nullptr;
-    const uint32_t buf_sz   = (uint32_t)pe->buffer()->size();
+    const uint32_t buf_sz = (uint32_t)pe->buffer()->size();
     if ((uint64_t)sec->VirtualAddress >= buf_sz)
         throw runtime_error("register_function_table: .text outside image buffer");
-    const uint64_t sec_va_end = min<uint64_t>(
-        buf_sz,
-        (uint64_t)sec->VirtualAddress + max(sec->Misc.VirtualSize, sec->SizeOfRawData));
+    const uint64_t sec_va_end =
+        min<uint64_t>(buf_sz, (uint64_t)sec->VirtualAddress + max(sec->Misc.VirtualSize, sec->SizeOfRawData));
     const uint32_t rd_start = (sec_rdata && sec_rdata->VirtualAddress < buf_sz) ? sec_rdata->VirtualAddress : 0u;
-    const uint32_t rd_span  = (sec_rdata && sec_rdata->VirtualAddress < buf_sz) ? min(sec_rdata->Misc.VirtualSize, sec_rdata->SizeOfRawData) : 0u;
-    const uint32_t rd_end   = (sec_rdata && sec_rdata->VirtualAddress < buf_sz)
-        ? (uint32_t)min<uint64_t>(buf_sz, (uint64_t)rd_start + rd_span)
-        : 0u;
+    const uint32_t rd_span = (sec_rdata && sec_rdata->VirtualAddress < buf_sz)
+                                 ? min(sec_rdata->Misc.VirtualSize, sec_rdata->SizeOfRawData)
+                                 : 0u;
+    const uint32_t rd_end = (sec_rdata && sec_rdata->VirtualAddress < buf_sz)
+                                ? (uint32_t)min<uint64_t>(buf_sz, (uint64_t)rd_start + rd_span)
+                                : 0u;
 
     auto is_printable_ascii = [](uint8_t c) -> bool {
         return (c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t';
     };
     auto classify_priority = [&](uint32_t rva, uint32_t blen) -> int {
         const char* p = reinterpret_cast<const char*>(buf + rva);
-        if (blen >= 7 && (memcmp(p, "/rustc/", 7) == 0 || memcmp(p, "library\\", 8) == 0))
-            return 1;
+        if (blen >= 7 && (memcmp(p, "/rustc/", 7) == 0 || memcmp(p, "library\\", 8) == 0)) return 1;
         for (uint32_t k = 0; k + 3 <= blen; ++k) {
-            if (memcmp(p + k, ".rs", 3) == 0)
-                return 1;
-            if (k + 6 <= blen && memcmp(p + k, "cargo\\", 6) == 0)
-                return 1;
-            if (k + 6 <= blen && (memcmp(p + k, "core::", 6) == 0 || memcmp(p + k, "std::", 5) == 0))
-                return 1;
-            if (k + 7 <= blen && memcmp(p + k, "alloc::", 7) == 0)
-                return 1;
+            if (memcmp(p + k, ".rs", 3) == 0) return 1;
+            if (k + 6 <= blen && memcmp(p + k, "cargo\\", 6) == 0) return 1;
+            if (k + 6 <= blen && (memcmp(p + k, "core::", 6) == 0 || memcmp(p + k, "std::", 5) == 0)) return 1;
+            if (k + 7 <= blen && memcmp(p + k, "alloc::", 7) == 0) return 1;
         }
         return 0;
     };
@@ -141,12 +135,11 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
             return;
         }
         fn.first_runtime_va = tmp.front().runtime_address;
-        fn.first_inst_id    = tmp.front().inst_id;
-        const auto last_m   = tmp.back().zyinstr.info.mnemonic;
-        fn.ends_terminating =
-            last_m == ZYDIS_MNEMONIC_RET  || last_m == ZYDIS_MNEMONIC_JMP ||
-            last_m == ZYDIS_MNEMONIC_IRET || last_m == ZYDIS_MNEMONIC_UD2 ||
-            last_m == ZYDIS_MNEMONIC_HLT;
+        fn.first_inst_id = tmp.front().inst_id;
+        const auto last_m = tmp.back().zyinstr.info.mnemonic;
+        fn.ends_terminating = last_m == ZYDIS_MNEMONIC_RET || last_m == ZYDIS_MNEMONIC_JMP ||
+                              last_m == ZYDIS_MNEMONIC_IRET || last_m == ZYDIS_MNEMONIC_UD2 ||
+                              last_m == ZYDIS_MNEMONIC_HLT;
 
         if (sec_rdata && rd_end > rd_start && cached_str_cands.size() < 12288u) {
             for (size_t ii = 0; ii < tmp.size() && cached_str_cands.size() < 12288u; ++ii) {
@@ -155,12 +148,11 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                 if (ins.zyinstr.operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
                 if (ins.zyinstr.operands[1].mem.base != ZYDIS_REGISTER_RIP) continue;
                 if (ins.runtime_address == 0) continue;
-                int64_t trva = (int64_t)(ins.runtime_address - fb) +
-                               ins.zyinstr.info.length +
+                int64_t trva = (int64_t)(ins.runtime_address - fb) + ins.zyinstr.info.length +
                                ins.zyinstr.operands[1].mem.disp.value;
                 if (trva < (int64_t)rd_start || trva >= (int64_t)rd_end) continue;
                 uint32_t rva = (uint32_t)trva;
-                if (!seen_str_starts.insert(rva).second) continue;
+                if (seen_str_starts.count(rva)) continue;
                 if (rva + 4 < rd_end && memcmp(buf + rva, ".?A", 3) == 0) continue;
 
                 uint32_t slen = 0;
@@ -169,58 +161,63 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                 while (rva + slen < rd_end && slen <= 220) {
                     uint8_t c = buf[rva + slen];
                     if (c == 0) break;
-                    if (!is_printable_ascii(c)) { ascii_ok = false; break; }
+                    if (!is_printable_ascii(c)) {
+                        ascii_ok = false;
+                        break;
+                    }
                     if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++alpha_cnt;
                     ++slen;
                 }
                 if (ascii_ok && slen <= 220 && rva + slen < rd_end && buf[rva + slen] == 0 &&
                     (slen >= 6 || (slen >= 4 && alpha_cnt >= 2))) {
-                    cached_str_cands.push_back({ rva, slen + 1, classify_priority(rva, slen) });
+                    seen_str_starts.insert(rva);
+                    cached_str_cands.push_back({rva, slen + 1, classify_priority(rva, slen)});
                     continue;
                 }
 
                 // Rust core::fmt::Arguments packed bytecode template: [lenByte][ASCII][0x00|>=0x80]...
                 if (rva + 5 <= rd_end && buf[rva] >= 3u && buf[rva] <= 120u) {
                     const uint32_t L0 = buf[rva];
-                    if (rva + 1u + L0 < rd_end &&
-                        (buf[rva + 1u + L0] == 0u || (buf[rva + 1u + L0] & 0x80u) != 0u))
-                    {
+                    if (rva + 1u + L0 < rd_end && (buf[rva + 1u + L0] == 0u || (buf[rva + 1u + L0] & 0x80u) != 0u)) {
                         bool f_ok = true;
-                        int  f_alpha = 0;
+                        int f_alpha = 0;
                         for (uint32_t k = 0; k < L0; ++k) {
                             uint8_t c = buf[rva + 1u + k];
-                            if (!is_printable_ascii(c)) { f_ok = false; break; }
+                            if (!is_printable_ascii(c)) {
+                                f_ok = false;
+                                break;
+                            }
                             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++f_alpha;
                         }
                         if (f_ok && f_alpha >= 2 && !(L0 >= 3 && memcmp(buf + rva + 1u, ".?A", 3) == 0)) {
                             const int tpl_prio = classify_priority(rva + 1u, L0);
                             if (seen_str_starts.insert(rva + 1u).second)
-                                cached_str_cands.push_back({ rva + 1u, L0, tpl_prio });
+                                cached_str_cands.push_back({rva + 1u, L0, tpl_prio});
 
                             const uint32_t tpl_end = min(rd_end, rva + 512u);
                             uint32_t p = rva + 1u + L0;
                             while (p + 4u < tpl_end && cached_str_cands.size() < 12288u) {
                                 const uint8_t prev_b = buf[p];
-                                const uint8_t lk     = buf[p + 1u];
+                                const uint8_t lk = buf[p + 1u];
                                 if ((prev_b == 0u || prev_b >= 0xC0u) && lk >= 3u && lk <= 120u &&
-                                    p + 2u + lk < tpl_end &&
-                                    (buf[p + 2u + lk] == 0u || buf[p + 2u + lk] >= 0xC0u))
-                                {
+                                    p + 2u + lk < tpl_end && (buf[p + 2u + lk] == 0u || buf[p + 2u + lk] >= 0xC0u)) {
                                     bool seg_ok = true;
-                                    int  seg_alpha = 0;
+                                    int seg_alpha = 0;
                                     for (uint32_t k = 0; k < lk; ++k) {
                                         uint8_t c = buf[p + 2u + k];
-                                        if (!is_printable_ascii(c)) { seg_ok = false; break; }
+                                        if (!is_printable_ascii(c)) {
+                                            seg_ok = false;
+                                            break;
+                                        }
                                         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++seg_alpha;
                                     }
                                     if (seg_ok && seg_alpha >= 1 && seen_str_starts.insert(p + 2u).second) {
-                                        cached_str_cands.push_back({ p + 2u, lk, tpl_prio });
+                                        cached_str_cands.push_back({p + 2u, lk, tpl_prio});
                                         p += 2u + lk;
                                         continue;
                                     }
                                 }
-                                if (p + 1u < tpl_end && buf[p] == 0u && buf[p + 1u] == 0u && prev_b == 0u)
-                                    break;
+                                if (p + 1u < tpl_end && buf[p] == 0u && buf[p + 1u] == 0u && prev_b == 0u) break;
                                 ++p;
                             }
                             continue;
@@ -235,13 +232,17 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                         uint8_t lo = buf[rva + wlen * 2];
                         uint8_t hi = buf[rva + wlen * 2 + 1];
                         if (lo == 0 && hi == 0) break;
-                        if (hi != 0 || !is_printable_ascii(lo)) { wide_ok = false; break; }
+                        if (hi != 0 || !is_printable_ascii(lo)) {
+                            wide_ok = false;
+                            break;
+                        }
                         ++wlen;
                     }
                     uint32_t wbytes = (wlen + 1) * 2;
-                    if (wide_ok && wlen >= 4 && wlen <= 110 && rva + wbytes <= rd_end &&
-                        buf[rva + wlen * 2] == 0 && buf[rva + wlen * 2 + 1] == 0) {
-                        cached_str_cands.push_back({ rva, wbytes, 0 });
+                    if (wide_ok && wlen >= 4 && wlen <= 110 && rva + wbytes <= rd_end && buf[rva + wlen * 2] == 0 &&
+                        buf[rva + wlen * 2 + 1] == 0) {
+                        seen_str_starts.insert(rva);
+                        cached_str_cands.push_back({rva, wbytes, 0});
                         continue;
                     }
                 }
@@ -260,11 +261,15 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                     int s_alpha = 0;
                     for (uint32_t k = 0; k < (uint32_t)ilen; ++k) {
                         uint8_t c = buf[rva + k];
-                        if (!is_printable_ascii(c)) { slice_ok = false; break; }
+                        if (!is_printable_ascii(c)) {
+                            slice_ok = false;
+                            break;
+                        }
                         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++s_alpha;
                     }
                     if (slice_ok && s_alpha >= 2) {
-                        cached_str_cands.push_back({ rva, (uint32_t)ilen, classify_priority(rva, (uint32_t)ilen) });
+                        seen_str_starts.insert(rva);
+                        cached_str_cands.push_back({rva, (uint32_t)ilen, classify_priority(rva, (uint32_t)ilen)});
                         break;
                     }
                 }
@@ -274,15 +279,10 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
         const uint64_t fn_va_start = fb + sec->VirtualAddress + fn.offset;
         fn.pre_insns.reserve(tmp.size());
         for (const auto& ins : tmp) {
-            va_table.push_back({
-                (uint32_t)(ins.runtime_address - fb),
-                fn.func_id,
-                ins.inst_id,
-                ins.is_first_instruction ? (uint8_t)1u : (uint8_t)0u
-            });
+            va_table.push_back({(uint32_t)(ins.runtime_address - fb), fn.func_id, ins.inst_id,
+                                ins.is_first_instruction ? (uint8_t)1u : (uint8_t)0u});
 
-            if (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP &&
-                ins.zyinstr.info.operand_count_visible >= 1) {
+            if (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP && ins.zyinstr.info.operand_count_visible >= 1) {
                 const auto& op0 = ins.zyinstr.operands[0];
                 if (op0.type == ZYDIS_OPERAND_TYPE_REGISTER ||
                     (op0.type == ZYDIS_OPERAND_TYPE_MEMORY && op0.mem.base != ZYDIS_REGISTER_RIP)) {
@@ -291,52 +291,51 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
             }
             if (ins.has_relative && !ins.isjmpcall && ins.relative.size == 32 &&
                 ins.relative.offset + 4 <= ins.raw_bytes.size()) {
-                uint64_t ea = ins.runtime_address
-                            + (uint64_t)(int64_t)*(const int32_t*)(&ins.raw_bytes[ins.relative.offset])
-                            + ins.zyinstr.info.length;
-                if (ea == image_base)
-                    fn.has_jumptables = true;
+                uint64_t ea = ins.runtime_address +
+                              (uint64_t)(int64_t)*(const int32_t*)(&ins.raw_bytes[ins.relative.offset]) +
+                              ins.zyinstr.info.length;
+                if (ea == image_base) fn.has_jumptables = true;
             }
 
             pre_insn_t pi{};
             pi.off_in_fn = (uint32_t)(ins.runtime_address - fn_va_start);
-            pi.inst_id   = ins.inst_id;
-            pi.len       = ins.zyinstr.info.length;
-            pi.rel_off   = (uint8_t)ins.relative.offset;
-            pi.rel_size  = (uint8_t)ins.relative.size;
-            pi.flags     = (ins.is_first_instruction ? 1u : 0u)
-                         | (ins.has_relative ? 2u : 0u)
-                         | (ins.isjmpcall ? 4u : 0u);
+            pi.inst_id = ins.inst_id;
+            pi.len = ins.zyinstr.info.length;
+            pi.rel_off = (uint8_t)ins.relative.offset;
+            pi.rel_size = (uint8_t)ins.relative.size;
+            pi.flags = (ins.is_first_instruction ? 1u : 0u) | (ins.has_relative ? 2u : 0u) | (ins.isjmpcall ? 4u : 0u);
             if (ins.has_relative) {
                 if (ins.isjmpcall) {
                     ZyanU64 abs = 0;
-                    if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(
-                            &ins.zyinstr.info, &ins.zyinstr.operands[0],
-                            ins.runtime_address, &abs))) {
+                    if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins.zyinstr.info, &ins.zyinstr.operands[0],
+                                                              ins.runtime_address, &abs))) {
                         pi.location_of_data = abs;
                     }
                 } else {
                     uint64_t ea = ins.runtime_address + ins.zyinstr.info.length;
                     switch (ins.relative.size) {
-                        case 8:  ea += (int64_t)*(const int8_t* )(&ins.raw_bytes[ins.relative.offset]); break;
-                        case 16: ea += (int64_t)*(const int16_t*)(&ins.raw_bytes[ins.relative.offset]); break;
-                        case 32: ea += (int64_t)*(const int32_t*)(&ins.raw_bytes[ins.relative.offset]); break;
+                    case 8:
+                        ea += (int64_t)*(const int8_t*)(&ins.raw_bytes[ins.relative.offset]);
+                        break;
+                    case 16:
+                        ea += (int64_t)*(const int16_t*)(&ins.raw_bytes[ins.relative.offset]);
+                        break;
+                    case 32:
+                        ea += (int64_t)*(const int32_t*)(&ins.raw_bytes[ins.relative.offset]);
+                        break;
                     }
                     pi.location_of_data = ea;
                 }
             }
             fn.pre_insns.push_back(pi);
         }
-        if (fn.has_jumptables)
-            vector<pre_insn_t>().swap(fn.pre_insns);
+        if (fn.has_jumptables) vector<pre_insn_t>().swap(fn.pre_insns);
     };
 
-    sort(syms.begin(), syms.end(),
-         [](const PdbReader::FuncInfo& a, const PdbReader::FuncInfo& b) {
-             if (a.offset != b.offset)
-                 return a.offset < b.offset;
-             return a.code_size > b.code_size;
-         });
+    sort(syms.begin(), syms.end(), [](const PdbReader::FuncInfo& a, const PdbReader::FuncInfo& b) {
+        if (a.offset != b.offset) return a.offset < b.offset;
+        return a.code_size > b.code_size;
+    });
 
     functions.reserve(syms.size() + 2u);
     va_table.reserve(syms.size() * 24u);
@@ -344,14 +343,11 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
     tmp_insns.reserve(256);
 
     uint32_t prev_sym_off = 0;
-    bool     has_prev_sym = false;
+    bool has_prev_sym = false;
     for (auto& sym : syms) {
-        if (sym.code_size < 5)
-            continue;
-        if (has_prev_sym && sym.offset == prev_sym_off)
-            continue;
-        if ((uint64_t)sec->VirtualAddress + sym.offset + sym.code_size > sec_va_end)
-            continue;
+        if (sym.code_size < 5) continue;
+        if (has_prev_sym && sym.offset == prev_sym_off) continue;
+        if ((uint64_t)sec->VirtualAddress + sym.offset + sym.code_size > sec_va_end) continue;
         prev_sym_off = sym.offset;
         has_prev_sym = true;
         const uint8_t* fn_base = buf + sec->VirtualAddress + sym.offset;
@@ -359,13 +355,11 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
         tmp_insns.clear();
         DecodedInsn z{};
         uint32_t cursor = 0;
-        bool first      = true;
+        bool first = true;
         while (cursor < sym.code_size &&
-               fast_decode_insn(fn_base + cursor, sym.code_size - cursor,
-                                (uint64_t)(fn_base + cursor), z))
-        {
+               fast_decode_insn(fn_base + cursor, sym.code_size - cursor, (uint64_t)(fn_base + cursor), z)) {
             instruction_t ins;
-            ins.runtime_address      = (uint64_t)(fn_base + cursor);
+            ins.runtime_address = (uint64_t)(fn_base + cursor);
             ins.is_first_instruction = first;
             first = false;
             ins.load(fn.func_id, z, ins.runtime_address);
@@ -387,42 +381,38 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
             const uint8_t* fn_base = buf + sec->VirtualAddress + ep_off;
             const uint32_t max_len = (uint32_t)min<uint64_t>(0x400ULL, sec_va_end - ep_rva);
             function_t fn(function_iterator++, "__entrypoint_fallback", ep_off, max_len);
-            fn.ctfflattening   = true;
-            fn.movobf          = true;
-            fn.mutateobf       = false;
-            fn.leaobf          = true;
+            fn.ctfflattening = true;
+            fn.movobf = true;
+            fn.mutateobf = false;
+            fn.leaobf = true;
             fn.antidisassembly = true;
             tmp_insns.clear();
             DecodedInsn z{};
             uint32_t cursor = 0;
             bool first = true;
             while (cursor < max_len &&
-                   fast_decode_insn(fn_base + cursor, max_len - cursor,
-                                    (uint64_t)(fn_base + cursor), z))
-            {
+                   fast_decode_insn(fn_base + cursor, max_len - cursor, (uint64_t)(fn_base + cursor), z)) {
                 instruction_t ins;
-                ins.runtime_address      = (uint64_t)(fn_base + cursor);
+                ins.runtime_address = (uint64_t)(fn_base + cursor);
                 ins.is_first_instruction = first;
                 first = false;
                 ins.load(fn.func_id, z, ins.runtime_address);
                 const auto m = ins.zyinstr.info.mnemonic;
                 tmp_insns.push_back(move(ins));
                 cursor += tmp_insns.back().zyinstr.info.length;
-                if (m == ZYDIS_MNEMONIC_RET || m == ZYDIS_MNEMONIC_JMP)
-                    break;
+                if (m == ZYDIS_MNEMONIC_RET || m == ZYDIS_MNEMONIC_JMP) break;
             }
             if (!tmp_insns.empty()) {
                 fn.size = cursor;
                 process_decoded_fn(fn, tmp_insns);
                 functions.push_back(move(fn));
-                dbg_log(MSG_EP_FALL "injected synthetic EP function at RVA 0x%08X (%u bytes, %zu instrs)\n",
-                        ep_rva, cursor, functions.back().pre_insns.size());
+                dbg_log(MSG_EP_FALL "injected synthetic EP function at RVA 0x%08X (%u bytes, %zu instrs)\n", ep_rva,
+                        cursor, functions.back().pre_insns.size());
             }
         }
     }
 
-    sort(va_table.begin(), va_table.end(),
-         [](const va_entry_t& a, const va_entry_t& b) { return a.rva < b.rva; });
+    sort(va_table.begin(), va_table.end(), [](const va_entry_t& a, const va_entry_t& b) { return a.rva < b.rva; });
 
     // PDB / .pdata can split a single physical routine into multiple chained
     // unwind regions that fall through into one another without a terminator.
@@ -431,8 +421,7 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
         auto sym_end = functions.begin() + (ptrdiff_t)n_sym_fns;
         for (size_t i = 0; i < functions.size(); ++i) {
             function_t& fn = functions[i];
-            if (fn.first_runtime_va == 0 || fn.ends_terminating)
-                continue;
+            if (fn.first_runtime_va == 0 || fn.ends_terminating) continue;
             const uint32_t next_off = fn.offset + fn.size;
             size_t next_idx = functions.size();
             auto it = lower_bound(functions.begin(), sym_end, next_off,
@@ -442,46 +431,35 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
             } else if (functions.size() > n_sym_fns && functions.back().offset == next_off) {
                 next_idx = functions.size() - 1u;
             }
-            if (next_idx >= functions.size() || next_idx == i)
-                continue;
+            if (next_idx >= functions.size() || next_idx == i) continue;
             fn.has_jumptables = true;
             vector<pre_insn_t>().swap(fn.pre_insns);
             functions[next_idx].has_jumptables = true;
             vector<pre_insn_t>().swap(functions[next_idx].pre_insns);
-            dbg_log("[dbg] chained-region fall-through: off=0x%X -> 0x%X (both kept in place)\n",
-                    fn.offset, next_off);
+            dbg_log("[dbg] chained-region fall-through: off=0x%X -> 0x%X (both kept in place)\n", fn.offset, next_off);
         }
     }
 
     for (size_t fi = 0; fi < functions.size(); ++fi) {
         const string& n = functions[fi].name;
-        if (n.find("core::fmt") != string::npos ||
-            n.find("core::ops::") != string::npos ||
-            n.find("core::option::") != string::npos ||
-            n.find("core::result::") != string::npos ||
-            n.find("alloc::vec::") != string::npos ||
-            n.find("alloc::string::") != string::npos ||
-            n.find("$LT") != string::npos ||
-            n.find("std::rt::") != string::npos ||
-            n.find("std::panicking::") != string::npos ||
-            n.find("flt2dec") != string::npos) {
+        if (n.find("core::fmt") != string::npos || n.find("core::ops::") != string::npos ||
+            n.find("core::option::") != string::npos || n.find("core::result::") != string::npos ||
+            n.find("alloc::vec::") != string::npos || n.find("alloc::string::") != string::npos ||
+            n.find("$LT") != string::npos || n.find("std::rt::") != string::npos ||
+            n.find("std::panicking::") != string::npos || n.find("flt2dec") != string::npos) {
             is_rust = true;
         }
     }
     if (!is_rust) {
         if (auto* rd = pe->section(".rdata")) {
             const uint8_t* rbase = pe->buffer()->data() + rd->VirtualAddress;
-            const size_t   rlen  = min<size_t>(rd->Misc.VirtualSize,
-                                               pe->buffer()->size() - rd->VirtualAddress);
-            static const char* const kRustMarkers[] = {
-                "rust_eh_personality", "/rustc/", "core\\src\\panicking", "library\\std\\src\\"
-            };
+            const size_t rlen = min<size_t>(rd->Misc.VirtualSize, pe->buffer()->size() - rd->VirtualAddress);
+            static const char* const kRustMarkers[] = {"rust_eh_personality", "/rustc/", "core\\src\\panicking",
+                                                       "library\\std\\src\\"};
             for (const char* mk : kRustMarkers) {
                 const size_t mlen = strlen(mk);
-                if (rlen >= mlen &&
-                    search(rbase, rbase + rlen,
-                           reinterpret_cast<const uint8_t*>(mk),
-                           reinterpret_cast<const uint8_t*>(mk) + mlen) != rbase + rlen) {
+                if (rlen >= mlen && search(rbase, rbase + rlen, reinterpret_cast<const uint8_t*>(mk),
+                                           reinterpret_cast<const uint8_t*>(mk) + mlen) != rbase + rlen) {
                     is_rust = true;
                     break;
                 }
@@ -494,26 +472,22 @@ void obfuscator::rebuild_fast_lookup(function_t& fn) {
     const size_t n = fn.instructions.size();
     fn.fast_inst_lut.resize(n);
     for (size_t i = 0; i < n; ++i)
-        fn.fast_inst_lut[i] = { fn.instructions[i].inst_id, (uint32_t)i };
+        fn.fast_inst_lut[i] = {fn.instructions[i].inst_id, (uint32_t)i};
     sort(fn.fast_inst_lut.begin(), fn.fast_inst_lut.end(),
-         [](const pair<int32_t, uint32_t>& a, const pair<int32_t, uint32_t>& b) {
-             return a.first < b.first;
-         });
+         [](const pair<int32_t, uint32_t>& a, const pair<int32_t, uint32_t>& b) { return a.first < b.first; });
 }
 
 void obfuscator::rebuild_all_fast_lookups() {
     for (size_t fi = 0; fi < functions.size(); ++fi) {
-        if (!functions[fi].has_jumptables)
-            rebuild_fast_lookup(functions[fi]);
+        if (!functions[fi].has_jumptables) rebuild_fast_lookup(functions[fi]);
     }
 }
-void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
-                                         PIMAGE_SECTION_HEADER sec_stub)
-{
-    uint8_t* buf     = pe->buffer()->data();
-    auto*    nt      = pe->nt();
-    auto*    opt     = &nt->OptionalHeader;
-    auto*    fh      = &nt->FileHeader;
+
+void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub) {
+    uint8_t* buf = pe->buffer()->data();
+    auto* nt = pe->nt();
+    auto* opt = &nt->OptionalHeader;
+    auto* fh = &nt->FileHeader;
 
     const uint32_t orig_ep = opt->AddressOfEntryPoint;
     if (orig_ep == 0) {
@@ -522,14 +496,14 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     }
 
     /* ---- Multi-layer coupled key schedule + polymorphic entry cipher (3 modes) -- */
-    const uint32_t k1     = _rotl(opt->SizeOfStackCommit, 7) ^ (((uint32_t)rand() << 16) | (uint32_t)rand());
-    const uint32_t k2     = (opt->SizeOfCode + opt->CheckSum) ^ (((uint32_t)rand() << 16) | (uint32_t)rand());
-    const uint32_t k3     = _rotl(opt->SizeOfHeaders, 3) ^ (((uint32_t)rand() << 16) | (uint32_t)rand());
-    uint32_t       sa     = ((fh->TimeDateStamp + (uint32_t)rand()) & 0x1Eu) + 1u;
+    const uint32_t k1 = _rotl(opt->SizeOfStackCommit, 7) ^ (((uint32_t)rand() << 16) | (uint32_t)rand());
+    const uint32_t k2 = (opt->SizeOfCode + opt->CheckSum) ^ (((uint32_t)rand() << 16) | (uint32_t)rand());
+    const uint32_t k3 = _rotl(opt->SizeOfHeaders, 3) ^ (((uint32_t)rand() << 16) | (uint32_t)rand());
+    uint32_t sa = ((fh->TimeDateStamp + (uint32_t)rand()) & 0x1Eu) + 1u;
     if (sa >= 32u) sa = 7u;
-    const uint8_t  ep_mode = (uint8_t)(rand() % 3u);
-    uint32_t       ep_mul  = ((((uint32_t)rand() << 16) ^ (uint32_t)rand()) | 1u) | 0x01000001u;
-    uint32_t       ep_inv  = 1u;
+    const uint8_t ep_mode = (uint8_t)(rand() % 3u);
+    uint32_t ep_mul = ((((uint32_t)rand() << 16) ^ (uint32_t)rand()) | 1u) | 0x01000001u;
+    uint32_t ep_inv = 1u;
     for (int ni = 0; ni < 5; ++ni)
         ep_inv *= (2u - ep_mul * ep_inv);
 
@@ -546,12 +520,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
 
     const uint64_t buf_sz64 = pe->buffer()->size();
     /* ---- Randomized ciphertext slot in [16..224] inside .ndata ---- */
-    if (!sec_keys || !sec_stub ||
-        (uint64_t)sec_keys->VirtualAddress + PE_NDATA_TABLES_OFFSET > buf_sz64 ||
+    if (!sec_keys || !sec_stub || (uint64_t)sec_keys->VirtualAddress + PE_NDATA_TABLES_OFFSET > buf_sz64 ||
         sec_keys->SizeOfRawData < PE_NDATA_TABLES_OFFSET)
         throw runtime_error("inject_entry_trampoline: .ndata buffer out of bounds");
     uint32_t hidden_off = 16u + (((uint32_t)rand() % 52u) * 4u);
-    const uint32_t ndata_rva      = sec_keys->VirtualAddress;
+    const uint32_t ndata_rva = sec_keys->VirtualAddress;
     const uint32_t hidden_off_rva = ndata_rva + hidden_off;
 
     for (uint32_t d_off = 0; d_off < 256u; d_off += 4u) {
@@ -561,37 +534,31 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     memcpy(buf + hidden_off_rva, &enc, sizeof(enc));
 
     // ---- 1. Hide sensitive KERNEL32.dll imports in .idata ----
-    struct HiddenIatEntry { uint32_t iat_rva; uint32_t fnv_hash; };
+    struct HiddenIatEntry {
+        uint32_t iat_rva;
+        uint32_t fnv_hash;
+    };
+
     vector<HiddenIatEntry> hidden_iats;
-    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE &&
-        opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT &&
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT &&
         opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress != 0) {
         const uint32_t imp_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-        const uint32_t imp_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
-        const uint64_t imp_end = (imp_sz > 0)
-            ? min<uint64_t>(buf_sz64, (uint64_t)imp_rva + imp_sz)
-            : buf_sz64;
-        for (uint64_t doff = imp_rva;
-             doff + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= imp_end;
-             doff += sizeof(IMAGE_IMPORT_DESCRIPTOR))
-        {
+        const uint32_t imp_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
+        const uint64_t imp_end = (imp_sz > 0) ? min<uint64_t>(buf_sz64, (uint64_t)imp_rva + imp_sz) : buf_sz64;
+        for (uint64_t doff = imp_rva; doff + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= imp_end;
+             doff += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
             auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(buf + doff);
-            if (desc->Name == 0 && desc->FirstThunk == 0)
-                break;
-            if (desc->Name == 0 || desc->Name >= buf_sz64)
-                continue;
+            if (desc->Name == 0 && desc->FirstThunk == 0) break;
+            if (desc->Name == 0 || desc->Name >= buf_sz64) continue;
             const char* dll_name = reinterpret_cast<const char*>(buf + desc->Name);
             const size_t dll_max = (size_t)(buf_sz64 - desc->Name);
-            if (strnlen(dll_name, dll_max) == dll_max || _stricmp(dll_name, "KERNEL32.dll") != 0)
-                continue;
+            if (strnlen(dll_name, dll_max) == dll_max || _stricmp(dll_name, "KERNEL32.dll") != 0) continue;
             uint32_t ilt_rva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
             uint32_t iat_rva = desc->FirstThunk;
-            if (!ilt_rva || !iat_rva || (uint64_t)ilt_rva >= buf_sz64 || (uint64_t)iat_rva >= buf_sz64)
-                continue;
+            if (!ilt_rva || !iat_rva || (uint64_t)ilt_rva >= buf_sz64 || (uint64_t)iat_rva >= buf_sz64) continue;
             auto* ilt = reinterpret_cast<uint64_t*>(buf + ilt_rva);
-            const size_t max_thunks = min<size_t>(
-                (size_t)((buf_sz64 - ilt_rva) / sizeof(uint64_t)),
-                (size_t)((buf_sz64 - iat_rva) / sizeof(uint64_t)));
+            const size_t max_thunks = min<size_t>((size_t)((buf_sz64 - ilt_rva) / sizeof(uint64_t)),
+                                                  (size_t)((buf_sz64 - iat_rva) / sizeof(uint64_t)));
             uint64_t dummy_ilt = 0;
             for (size_t i = 0; i < max_thunks && ilt[i] != 0; ++i) {
                 if (ilt[i] & IMAGE_ORDINAL_FLAG64) continue;
@@ -607,19 +574,36 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                 }
             }
             if (dummy_ilt == 0) continue;
-            static const char* const kSensitiveApis[] = {
-                "IsDebuggerPresent", "CheckRemoteDebuggerPresent", "GetProcAddress",
-                "LoadLibraryA", "LoadLibraryW", "LoadLibraryExA", "LoadLibraryExW",
-                "VirtualProtect", "VirtualAlloc", "VirtualFree",
-                "OutputDebugStringA", "OutputDebugStringW",
-                "GetModuleHandleA", "GetModuleHandleW",
-                "GetModuleFileNameA", "GetModuleFileNameW",
-                "CreateFileA", "CreateFileW", "ReadFile", "WriteFile", "CloseHandle",
-                "GetCommandLineA", "GetCommandLineW",
-                "GetEnvironmentVariableA", "GetEnvironmentVariableW",
-                "QueryPerformanceCounter", "GetTickCount64",
-                "GetCurrentProcessId", "Sleep", "TerminateProcess"
-            };
+            static const char* const kSensitiveApis[] = {"IsDebuggerPresent",
+                                                         "CheckRemoteDebuggerPresent",
+                                                         "GetProcAddress",
+                                                         "LoadLibraryA",
+                                                         "LoadLibraryW",
+                                                         "LoadLibraryExA",
+                                                         "LoadLibraryExW",
+                                                         "VirtualProtect",
+                                                         "VirtualAlloc",
+                                                         "VirtualFree",
+                                                         "OutputDebugStringA",
+                                                         "OutputDebugStringW",
+                                                         "GetModuleHandleA",
+                                                         "GetModuleHandleW",
+                                                         "GetModuleFileNameA",
+                                                         "GetModuleFileNameW",
+                                                         "CreateFileA",
+                                                         "CreateFileW",
+                                                         "ReadFile",
+                                                         "WriteFile",
+                                                         "CloseHandle",
+                                                         "GetCommandLineA",
+                                                         "GetCommandLineW",
+                                                         "GetEnvironmentVariableA",
+                                                         "GetEnvironmentVariableW",
+                                                         "QueryPerformanceCounter",
+                                                         "GetTickCount64",
+                                                         "GetCurrentProcessId",
+                                                         "Sleep",
+                                                         "TerminateProcess"};
             for (size_t i = 0; i < max_thunks && ilt[i] != 0 && hidden_iats.size() < 64; ++i) {
                 if (ilt[i] & IMAGE_ORDINAL_FLAG64) continue;
                 if (ilt[i] == dummy_ilt) continue;
@@ -631,16 +615,23 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                 if (fn_len == fn_max) continue;
                 bool match = false;
                 for (const char* s : kSensitiveApis) {
-                    if (strcmp(fn, s) == 0) { match = true; break; }
+                    if (strcmp(fn, s) == 0) {
+                        match = true;
+                        break;
+                    }
                 }
                 if (!match) continue;
                 uint32_t h = 0x811C9DC5u;
-                for (const char* p = fn; *p; ++p) { h ^= (uint8_t)*p; h *= 0x01000193u; }
+                for (const char* p = fn; *p; ++p) {
+                    h ^= (uint8_t)*p;
+                    h *= 0x01000193u;
+                }
                 uint32_t slot_rva = iat_rva + (uint32_t)(i * sizeof(uint64_t));
-                hidden_iats.push_back({ slot_rva, h });
+                hidden_iats.push_back({slot_rva, h});
                 memset(buf + ibn_rva, 0, 2 + fn_len);
                 ilt[i] = dummy_ilt;
-                auto* nt_hdr = reinterpret_cast<IMAGE_NT_HEADERS64*>(buf + reinterpret_cast<IMAGE_DOS_HEADER*>(buf)->e_lfanew);
+                auto* nt_hdr =
+                    reinterpret_cast<IMAGE_NT_HEADERS64*>(buf + reinterpret_cast<IMAGE_DOS_HEADER*>(buf)->e_lfanew);
                 auto* sec_hdr = IMAGE_FIRST_SECTION(nt_hdr);
                 const WORD n_secs = min<WORD>(nt_hdr->FileHeader.NumberOfSections, 96);
                 for (WORD si = 0; si < n_secs; ++si, ++sec_hdr) {
@@ -656,12 +647,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     last_hidden_imports = (uint32_t)hidden_iats.size();
 
     // ---- 2. Multi-cipher polymorphic .rdata string encryption (ASCII, UTF-16LE, Rust &str) ----
-    uint8_t  str_rot = (uint8_t)(5 + (rand() % 11));
+    uint8_t str_rot = (uint8_t)(5 + (rand() % 11));
     uint32_t str_mul = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 1u) | 0x01000001u;
-    uint8_t  aff_mul = (uint8_t)((rand() & 0xFEu) | 1u);
-    if (aff_mul == 1u)
-        aff_mul = 0xB5u;
-    uint8_t  aff_inv = 1u;
+    uint8_t aff_mul = (uint8_t)((rand() & 0xFEu) | 1u);
+    if (aff_mul == 1u) aff_mul = 0xB5u;
+    uint8_t aff_inv = 1u;
     for (int ni = 0; ni < 4; ++ni)
         aff_inv = (uint8_t)(aff_inv * (uint8_t)(2u - aff_mul * aff_inv));
 
@@ -671,17 +661,19 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         uint32_t key0;
         uint32_t key1;
     };
+
     vector<EncStrEntry> enc_strings;
 
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
         if (auto* sec_rdata = pe->section(".rdata")) {
-            const uint32_t buf_sz   = (uint32_t)pe->buffer()->size();
+            const uint32_t buf_sz = (uint32_t)pe->buffer()->size();
             const uint32_t rd_start = (sec_rdata->VirtualAddress < buf_sz) ? sec_rdata->VirtualAddress : 0u;
-            const uint32_t rd_span  = (sec_rdata->VirtualAddress < buf_sz)
-                ? min(sec_rdata->Misc.VirtualSize, sec_rdata->SizeOfRawData) : 0u;
-            const uint32_t rd_end   = (sec_rdata->VirtualAddress < buf_sz)
-                ? (uint32_t)min<uint64_t>(buf_sz, (uint64_t)rd_start + rd_span) : 0u;
-            const uint64_t fb       = (uint64_t)pe->buffer()->data();
+            const uint32_t rd_span =
+                (sec_rdata->VirtualAddress < buf_sz) ? min(sec_rdata->Misc.VirtualSize, sec_rdata->SizeOfRawData) : 0u;
+            const uint32_t rd_end = (sec_rdata->VirtualAddress < buf_sz)
+                                        ? (uint32_t)min<uint64_t>(buf_sz, (uint64_t)rd_start + rd_span)
+                                        : 0u;
+            const uint64_t fb = (uint64_t)pe->buffer()->data();
             const uint64_t img_base = opt->ImageBase;
 
             // Build protected interval list in .rdata so PE directories, .xdata unwind tables,
@@ -692,12 +684,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                 uint32_t dsz = opt->DataDirectory[di].Size;
                 if (dva && dsz && (uint64_t)dva < buf_sz) {
                     uint32_t dend = (uint32_t)min<uint64_t>(buf_sz, (uint64_t)dva + dsz);
-                    excluded.push_back({ dva, dend });
+                    excluded.push_back({dva, dend});
                 }
             }
             if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
                 uint32_t p_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
-                uint32_t p_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+                uint32_t p_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
                 if (p_rva && p_sz && (uint64_t)p_rva + p_sz <= buf_sz) {
                     uint32_t np = p_sz / 12u;
                     for (uint32_t pi = 0; pi < np; ++pi) {
@@ -706,10 +698,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                         if (uw >= rd_start && (uint64_t)uw + 4u <= rd_end) {
                             uint8_t uflags = buf[uw] >> 3;
                             uint8_t ucodes = buf[uw + 2];
-                            uint32_t usz   = 4u + ((uint32_t)((ucodes + 1u) & ~1u) * 2u);
-                            if (uflags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER | UNW_FLAG_CHAININFO))
-                                usz += 64u;
-                            excluded.push_back({ uw, (uint32_t)min<uint64_t>(rd_end, (uint64_t)uw + usz) });
+                            uint32_t usz = 4u + ((uint32_t)((ucodes + 1u) & ~1u) * 2u);
+                            if (uflags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER | UNW_FLAG_CHAININFO)) usz += 64u;
+                            excluded.push_back({uw, (uint32_t)min<uint64_t>(rd_end, (uint64_t)uw + usz)});
                         }
                     }
                 }
@@ -718,7 +709,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             unordered_set<uint32_t> reloc_dir64_rvas;
             if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
                 uint32_t rel_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
-                uint32_t rel_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+                uint32_t rel_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
                 if (rel_rva && rel_sz && (uint64_t)rel_rva + rel_sz <= buf_sz) {
                     uint32_t pos = 0;
                     while ((uint64_t)pos + sizeof(IMAGE_BASE_RELOCATION) <= rel_sz) {
@@ -731,14 +722,13 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                         for (uint32_t ei = 0; ei < cnt; ++ei) {
                             uint16_t typ = ents[ei] >> 12;
                             uint64_t tr64 = (uint64_t)blk->VirtualAddress + (ents[ei] & 0x0FFFu);
-                            if (tr64 + 8ULL > buf_sz)
-                                continue;
+                            if (tr64 + 8ULL > buf_sz) continue;
                             uint32_t tr = (uint32_t)tr64;
                             if (typ == IMAGE_REL_BASED_DIR64) {
                                 reloc_dir64_rvas.insert(tr);
-                                excluded.push_back({ tr, tr + 8u });
+                                excluded.push_back({tr, tr + 8u});
                             } else if (typ != IMAGE_REL_BASED_ABSOLUTE) {
-                                excluded.push_back({ tr, tr + 4u });
+                                excluded.push_back({tr, tr + 4u});
                             }
                         }
                         pos += blk->SizeOfBlock;
@@ -758,15 +748,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             }
             auto overlaps_excluded = [&](uint32_t s, uint32_t e) -> bool {
                 auto it = upper_bound(merged_excl.begin(), merged_excl.end(), s,
-                                      [](uint32_t val, const pair<uint32_t, uint32_t>& iv) {
-                                          return val < iv.first;
-                                      });
-                if (it != merged_excl.end() && it->first < e)
-                    return true;
+                                      [](uint32_t val, const pair<uint32_t, uint32_t>& iv) { return val < iv.first; });
+                if (it != merged_excl.end() && it->first < e) return true;
                 if (it != merged_excl.begin()) {
                     const auto& prev = *(it - 1);
-                    if (prev.second > s)
-                        return true;
+                    if (prev.second > s) return true;
                 }
                 return false;
             };
@@ -778,57 +764,53 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             struct RawStrCand {
                 uint32_t rva;
                 uint32_t blen;
-                int      priority; // 0 = high (app string), 1 = low (compiler panic path)
+                int priority; // 0 = high (app string), 1 = low (compiler panic path)
             };
+
             vector<RawStrCand> candidates;
             unordered_set<uint32_t> seen_starts;
             seen_starts.reserve(cached_str_cands.size() * 2u + 256u);
 
             auto classify_priority = [&](uint32_t rva, uint32_t blen) -> int {
                 const char* p = reinterpret_cast<const char*>(buf + rva);
-                if (blen >= 7 && (memcmp(p, "/rustc/", 7) == 0 || memcmp(p, "library\\", 8) == 0))
-                    return 1;
+                if (blen >= 7 && (memcmp(p, "/rustc/", 7) == 0 || memcmp(p, "library\\", 8) == 0)) return 1;
                 for (uint32_t k = 0; k + 6 <= blen; ++k) {
-                    if (memcmp(p + k, ".rs", 3) == 0 || memcmp(p + k, "cargo\\", 6) == 0)
-                        return 1;
+                    if (memcmp(p + k, ".rs", 3) == 0 || memcmp(p + k, "cargo\\", 6) == 0) return 1;
                 }
                 return 0;
             };
 
             // Source A: Use pre-scanned LEA [rip + disp32] .rdata string candidates collected prior to compaction
             for (const auto& sc : cached_str_cands) {
-                if (!seen_starts.insert(sc.rva).second)
-                    continue;
-                if (!overlaps_excluded(sc.rva, sc.rva + sc.blen))
-                    candidates.push_back({ sc.rva, sc.blen, sc.priority });
+                if (!seen_starts.insert(sc.rva).second) continue;
+                if (!overlaps_excluded(sc.rva, sc.rva + sc.blen)) candidates.push_back({sc.rva, sc.blen, sc.priority});
             }
 
             // Source B: Rust indirect (ptr, len) slices & static fmt::Arguments templates in .rdata
             for (uint32_t drva = rd_start; drva + 16u <= rd_end; drva += 8u) {
-                if (!reloc_dir64_rvas.count(drva))
-                    continue;
+                if (!reloc_dir64_rvas.count(drva)) continue;
                 uint64_t ptr_va = *reinterpret_cast<const uint64_t*>(buf + drva);
-                if (ptr_va < img_base + rd_start || ptr_va >= img_base + rd_end)
-                    continue;
+                if (ptr_va < img_base + rd_start || ptr_va >= img_base + rd_end) continue;
                 uint32_t srva = (uint32_t)(ptr_va - img_base);
 
                 if (!reloc_dir64_rvas.count(drva + 8u)) {
                     uint64_t slen64 = *reinterpret_cast<const uint64_t*>(buf + drva + 8u);
                     if (slen64 >= 4 && slen64 <= 220) {
                         uint32_t slen = (uint32_t)slen64;
-                        if (srva + slen <= rd_end &&
-                            !(srva + 4 < rd_end && memcmp(buf + srva, ".?A", 3) == 0) &&
-                            seen_starts.insert(srva).second)
-                        {
+                        if (srva + slen <= rd_end && !(srva + 4 < rd_end && memcmp(buf + srva, ".?A", 3) == 0) &&
+                            seen_starts.insert(srva).second) {
                             bool slice_ok = true;
                             int alpha_cnt = 0;
                             for (uint32_t k = 0; k < slen; ++k) {
                                 uint8_t c = buf[srva + k];
-                                if (!is_printable_ascii(c)) { slice_ok = false; break; }
+                                if (!is_printable_ascii(c)) {
+                                    slice_ok = false;
+                                    break;
+                                }
                                 if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++alpha_cnt;
                             }
                             if (slice_ok && alpha_cnt >= 2 && !overlaps_excluded(srva, srva + slen))
-                                candidates.push_back({ srva, slen, classify_priority(srva, slen) });
+                                candidates.push_back({srva, slen, classify_priority(srva, slen)});
                         }
                     }
                 }
@@ -836,40 +818,65 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                 // Indirect static fmt::Arguments packed bytecode template: [L0][ASCII...][0x00 | >=0xC0]
                 if (srva + 7u <= rd_end && buf[srva] >= 5u && buf[srva] <= 120u) {
                     const uint32_t L0 = buf[srva];
-                    if (srva + 1u + L0 < rd_end &&
-                        (buf[srva + 1u + L0] == 0u || buf[srva + 1u + L0] >= 0xC0u) &&
-                        !(L0 >= 3 && memcmp(buf + srva + 1u, ".?A", 3) == 0))
-                    {
+                    if (srva + 1u + L0 < rd_end && (buf[srva + 1u + L0] == 0u || buf[srva + 1u + L0] >= 0xC0u) &&
+                        !(L0 >= 3 && memcmp(buf + srva + 1u, ".?A", 3) == 0)) {
                         bool f_ok = true;
                         int f_alpha = 0;
                         for (uint32_t k = 0; k < L0; ++k) {
                             uint8_t c = buf[srva + 1u + k];
-                            if (!is_printable_ascii(c)) { f_ok = false; break; }
+                            if (!is_printable_ascii(c)) {
+                                f_ok = false;
+                                break;
+                            }
                             if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ++f_alpha;
                         }
                         if (f_ok && f_alpha >= 3 && !overlaps_excluded(srva + 1u, srva + 1u + L0) &&
-                            seen_starts.insert(srva + 1u).second)
-                        {
-                            candidates.push_back({ srva + 1u, L0, classify_priority(srva + 1u, L0) });
+                            seen_starts.insert(srva + 1u).second) {
+                            candidates.push_back({srva + 1u, L0, classify_priority(srva + 1u, L0)});
                         }
                     }
                 }
             }
 
+            // Source C: Inline [uint32 len][ASCII] literals in .rdata (e.g. merged Rust panic! messages)
+            for (uint32_t drva = (rd_start + 3u) & ~3u; drva + 12u <= rd_end; drva += 4u) {
+                uint32_t ilen = *reinterpret_cast<const uint32_t*>(buf + drva);
+                if (ilen < 8u || ilen > 120u || drva + 4u + ilen > rd_end) continue;
+                uint32_t srva = drva + 4u;
+                if (seen_starts.count(srva)) continue;
+                if (srva + 4u <= rd_end && memcmp(buf + srva, ".?A", 3) == 0) continue;
+                bool ok = true;
+                int alpha_cnt = 0;
+                int space_cnt = 0;
+                for (uint32_t k = 0; k < ilen; ++k) {
+                    uint8_t c = buf[srva + k];
+                    if (!is_printable_ascii(c)) {
+                        ok = false;
+                        break;
+                    }
+                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                        ++alpha_cnt;
+                    else if (c == ' ')
+                        ++space_cnt;
+                }
+                if (ok && alpha_cnt >= 6 && space_cnt >= 1 && !overlaps_excluded(srva, srva + ilen) &&
+                    seen_starts.insert(srva).second) {
+                    candidates.push_back({srva, ilen, classify_priority(srva, ilen)});
+                }
+            }
+
             stable_sort(candidates.begin(), candidates.end(),
-                        [](const RawStrCand& a, const RawStrCand& b) {
-                            return a.priority < b.priority;
-                        });
+                        [](const RawStrCand& a, const RawStrCand& b) { return a.priority < b.priority; });
 
             const uint32_t iat_tbl_bytes = (uint32_t)hidden_iats.size() * (uint32_t)sizeof(HiddenIatEntry);
             const uint32_t max_str_cap = (sec_keys->SizeOfRawData > PE_NDATA_TABLES_OFFSET + iat_tbl_bytes)
-                ? ((sec_keys->SizeOfRawData - PE_NDATA_TABLES_OFFSET - iat_tbl_bytes) / (uint32_t)sizeof(EncStrEntry))
-                : 0u;
+                                             ? ((sec_keys->SizeOfRawData - PE_NDATA_TABLES_OFFSET - iat_tbl_bytes) /
+                                                (uint32_t)sizeof(EncStrEntry))
+                                             : 0u;
 
             vector<pair<uint32_t, uint32_t>> chosen_spans;
             for (const auto& cand : candidates) {
-                if (enc_strings.size() >= max_str_cap)
-                    break;
+                if (enc_strings.size() >= max_str_cap) break;
                 bool clash = false;
                 for (const auto& sp : chosen_spans) {
                     if (cand.rva < sp.second && (cand.rva + cand.blen) > sp.first) {
@@ -877,11 +884,10 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                         break;
                     }
                 }
-                if (clash)
-                    continue;
-                chosen_spans.push_back({ cand.rva, cand.rva + cand.blen });
+                if (clash) continue;
+                chosen_spans.push_back({cand.rva, cand.rva + cand.blen});
 
-                uint8_t  cmode = (uint8_t)(enc_strings.size() % 4u);
+                uint8_t cmode = (uint8_t)(enc_strings.size() % 4u);
                 uint32_t skey0 = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u);
                 uint32_t skey1 = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x02040811u);
 
@@ -897,13 +903,13 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                 } else if (cmode == 1u) {
                     // Mode 1: 3-round XTEA Feistel block-keystream cipher
                     for (uint32_t j = 0; j < cand.blen; ++j) {
-                        uint32_t v0  = skey0 ^ (j * 0x85EBCA6Bu);
-                        uint32_t v1  = skey1 + (j * 0xC2B2AE35u);
+                        uint32_t v0 = skey0 ^ (j * 0x85EBCA6Bu);
+                        uint32_t v1 = skey1 + (j * 0xC2B2AE35u);
                         uint32_t sum = 0x9E3779B9u;
                         for (int r = 0; r < 3; ++r) {
-                            v0  += ((((v1 << 4) ^ (v1 >> 5)) + v1) ^ (sum + skey0));
+                            v0 += ((((v1 << 4) ^ (v1 >> 5)) + v1) ^ (sum + skey0));
                             sum += 0x9E3779B9u;
-                            v1  += ((((v0 << 4) ^ (v0 >> 5)) + v0) ^ (sum + skey1));
+                            v1 += ((((v0 << 4) ^ (v0 >> 5)) + v0) ^ (sum + skey1));
                         }
                         uint32_t fold = v0 ^ v1 ^ (v0 >> 16);
                         buf[cand.rva + j] ^= (uint8_t)fold;
@@ -915,7 +921,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                         uint32_t mix1 = skey1 ^ (j * 0x165667B1u);
                         uint8_t k_add = (uint8_t)(mix0 ^ (mix0 >> 16));
                         uint8_t k_xor = (uint8_t)(mix1 ^ (mix1 >> 13));
-                        uint8_t p     = buf[cand.rva + j];
+                        uint8_t p = buf[cand.rva + j];
                         buf[cand.rva + j] = (uint8_t)(((uint8_t)((p ^ k_xor) + k_add)) * aff_mul);
                     }
                 } else {
@@ -926,8 +932,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                         mix = ((mix << 7) | (mix >> 25)) * 0xC2B2AE35u;
                         uint8_t ks = (uint8_t)(mix ^ (mix >> 16));
                         uint8_t s8 = (uint8_t)(state >> 8);
-                        uint8_t p  = buf[cand.rva + j];
-                        uint8_t c  = (uint8_t)(((uint8_t)(p + ks)) ^ s8);
+                        uint8_t p = buf[cand.rva + j];
+                        uint8_t c = (uint8_t)(((uint8_t)(p + ks)) ^ s8);
                         buf[cand.rva + j] = c;
                         uint32_t sc = state ^ (uint32_t)c;
                         state = ((sc << 5) | (sc >> 27)) + skey1;
@@ -935,21 +941,20 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                 }
 
                 uint32_t packed_len = (cand.blen & 0x00FFFFFFu) | ((uint32_t)cmode << 24);
-                enc_strings.push_back({ cand.rva, packed_len, skey0, skey1 });
+                enc_strings.push_back({cand.rva, packed_len, skey0, skey1});
             }
 
-            if (!enc_strings.empty())
-                sec_rdata->Characteristics |= IMAGE_SCN_MEM_WRITE;
+            if (!enc_strings.empty()) sec_rdata->Characteristics |= IMAGE_SCN_MEM_WRITE;
         }
     }
     last_enc_strings = (uint32_t)enc_strings.size();
 
     // ---- 2b. Compute PE Structural Hash & Immutable Sealed Code Windows ----
-    const uint32_t stub_rva       = sec_stub->VirtualAddress;
-    const uint32_t stub_base      = stub_rva + 5u;
+    const uint32_t stub_rva = sec_stub->VirtualAddress;
+    const uint32_t stub_base = stub_rva + 5u;
     const uint32_t ndata_seal_rva = ndata_rva + PE_NDATA_SEAL_OFFSET;
     constexpr uint32_t kPreInitCookiePoison = 0x5A3C96C3u;
-    opt->AddressOfEntryPoint      = stub_rva;
+    opt->AddressOfEntryPoint = stub_rva;
 
     auto fnv1a_span = [](const uint8_t* p, size_t n) -> uint32_t {
         uint32_t h = 0x811C9DC5u;
@@ -999,20 +1004,18 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     vector<pair<uint32_t, uint32_t>> active_relocs;
     if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
         const uint32_t rel_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
-        const uint32_t rel_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+        const uint32_t rel_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
         if (rel_rva && rel_sz && (uint64_t)rel_rva + rel_sz <= buf_sz64) {
             uint32_t pos = 0;
             while ((uint64_t)pos + sizeof(IMAGE_BASE_RELOCATION) <= rel_sz) {
                 const auto* blk = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(buf + rel_rva + pos);
-                if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
-                    (uint64_t)pos + blk->SizeOfBlock > rel_sz)
+                if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) || (uint64_t)pos + blk->SizeOfBlock > rel_sz)
                     break;
-                const uint32_t cnt  = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
-                const auto*    ents = reinterpret_cast<const uint16_t*>(blk + 1);
+                const uint32_t cnt = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
+                const auto* ents = reinterpret_cast<const uint16_t*>(blk + 1);
                 for (uint32_t ei = 0; ei < cnt; ++ei) {
                     const uint16_t typ = ents[ei] >> 12;
-                    if (typ == IMAGE_REL_BASED_ABSOLUTE)
-                        continue;
+                    if (typ == IMAGE_REL_BASED_ABSOLUTE) continue;
                     const uint32_t tr = blk->VirtualAddress + (ents[ei] & 0x0FFFu);
                     active_relocs.emplace_back(tr, tr + (typ == IMAGE_REL_BASED_DIR64 ? 8u : 4u));
                 }
@@ -1022,16 +1025,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         }
     }
     auto clip_reloc_end = [&](uint32_t start, uint32_t cand_end) -> uint32_t {
-        if (cand_end <= start)
-            return start;
+        if (cand_end <= start) return start;
         auto it = upper_bound(active_relocs.begin(), active_relocs.end(), start,
-                              [](uint32_t v, const pair<uint32_t, uint32_t>& iv) {
-                                  return v < iv.first;
-                              });
-        if (it != active_relocs.begin() && (it - 1)->second > start)
-            return start;
-        if (it != active_relocs.end() && it->first < cand_end)
-            cand_end = it->first;
+                              [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+        if (it != active_relocs.begin() && (it - 1)->second > start) return start;
+        if (it != active_relocs.end() && it->first < cand_end) cand_end = it->first;
         return (cand_end > start) ? cand_end : start;
     };
 
@@ -1039,28 +1037,23 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     seal_hdr.session_salt = ((((uint32_t)rand() << 16) ^ (uint32_t)rand()) | 0x01010101u);
 
     auto add_seal_window = [&](uint32_t rva, uint32_t len, uint32_t flags) {
-        if (seal_hdr.win_count >= 4u || rva == 0u || len < 16u || (uint64_t)rva + len > buf_sz64)
-            return;
+        if (seal_hdr.win_count >= 4u || rva == 0u || len < 16u || (uint64_t)rva + len > buf_sz64) return;
         for (uint32_t w = 0; w < seal_hdr.win_count; ++w) {
-            if (rva < seal_hdr.windows[w].rva + seal_hdr.windows[w].len &&
-                (rva + len) > seal_hdr.windows[w].rva)
+            if (rva < seal_hdr.windows[w].rva + seal_hdr.windows[w].len && (rva + len) > seal_hdr.windows[w].rva)
                 return;
         }
         auto& dst = seal_hdr.windows[seal_hdr.win_count++];
-        dst.rva        = rva;
-        dst.len        = len;
+        dst.rva = rva;
+        dst.len = len;
         dst.masked_fnv = 0u;
-        dst.flags      = flags;
+        dst.flags = flags;
     };
 
     auto* sec_textx = pe->section(".textx");
     if (sec_textx && total_size_used >= 64u) {
-        const uint32_t max_w0 = (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE)
-            ? (256u * 1024u)
-            : (4u * 1024u * 1024u);
-        const uint32_t raw_end = (uint32_t)min<uint64_t>(
-            buf_sz64,
-            (uint64_t)sec_textx->VirtualAddress + min<uint32_t>(total_size_used, max_w0));
+        const uint32_t max_w0 = (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE) ? (256u * 1024u) : (4u * 1024u * 1024u);
+        const uint32_t raw_end = (uint32_t)min<uint64_t>(buf_sz64, (uint64_t)sec_textx->VirtualAddress +
+                                                                       min<uint32_t>(total_size_used, max_w0));
         const uint32_t safe_end = clip_reloc_end(sec_textx->VirtualAddress, raw_end);
         if (safe_end > sec_textx->VirtualAddress + 32u)
             add_seal_window(sec_textx->VirtualAddress, safe_end - sec_textx->VirtualAddress, 1u);
@@ -1071,25 +1064,20 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             w_cands.reserve(min<size_t>(functions.size(), 512u));
             for (size_t fi = 0; fi < functions.size(); ++fi) {
                 const auto& fn = functions[fi];
-                if (fn.has_jumptables || fn.reloc_base_va == 0 || fn.size < 24u)
-                    continue;
+                if (fn.has_jumptables || fn.reloc_base_va == 0 || fn.size < 24u) continue;
                 const uint32_t wrva = txt_s->VirtualAddress + fn.offset;
-                if (wrva < buf_sz64 && buf[wrva] == 0xE9)
-                    w_cands.push_back(fi);
+                if (wrva < buf_sz64 && buf[wrva] == 0xE9) w_cands.push_back(fi);
             }
-            sort(w_cands.begin(), w_cands.end(), [&](size_t a, size_t b) {
-                return functions[a].size > functions[b].size;
-            });
+            sort(w_cands.begin(), w_cands.end(),
+                 [&](size_t a, size_t b) { return functions[a].size > functions[b].size; });
             for (size_t fi : w_cands) {
-                if (seal_hdr.win_count >= 4u)
-                    break;
+                if (seal_hdr.win_count >= 4u) break;
                 const auto& fn = functions[fi];
                 const uint32_t w_rva = txt_s->VirtualAddress + fn.offset;
-                const uint32_t w_lim = (uint32_t)min<uint64_t>(
-                    buf_sz64, (uint64_t)w_rva + min<uint32_t>(fn.size, 4096u));
+                const uint32_t w_lim =
+                    (uint32_t)min<uint64_t>(buf_sz64, (uint64_t)w_rva + min<uint32_t>(fn.size, 4096u));
                 const uint32_t w_end = clip_reloc_end(w_rva, w_lim);
-                if (w_end > w_rva + 16u)
-                    add_seal_window(w_rva, w_end - w_rva, 2u);
+                if (w_end > w_rva + 16u) add_seal_window(w_rva, w_end - w_rva, 2u);
             }
         }
     }
@@ -1104,12 +1092,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     }
 
     // ---- 3. Polymorphic .ndata descriptor table encryption (3 selectable modes) ----
-    uint8_t  tbl_mode = (uint8_t)(rand() % 3u);
-    uint32_t tbl_key  = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u);
+    uint8_t tbl_mode = (uint8_t)(rand() % 3u);
+    uint32_t tbl_key = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u);
     const uint32_t tbl_key_obf = tbl_key ^ real_win_mix;
-    uint8_t  tbl_rot  = (uint8_t)(7 + (rand() % 11));
-    uint32_t tbl_mul  = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 1u) | 0x01000001u;
-    uint32_t tbl_inv  = 1u;
+    uint8_t tbl_rot = (uint8_t)(7 + (rand() % 11));
+    uint32_t tbl_mul = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 1u) | 0x01000001u;
+    uint32_t tbl_inv = 1u;
     for (int ni = 0; ni < 5; ++ni)
         tbl_inv *= (2u - tbl_mul * tbl_inv);
 
@@ -1128,8 +1116,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     };
 
     auto enc_tbl_word = [&](uint32_t w, uint32_t m) -> uint32_t {
-        if (tbl_mode == 2u)
-            return (w ^ m) * tbl_mul;
+        if (tbl_mode == 2u) return (w ^ m) * tbl_mul;
         return w ^ m;
     };
 
@@ -1142,7 +1129,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         for (uint32_t idx = 0; idx < iat_cnt; ++idx) {
             HiddenIatEntry e = hidden_iats[idx];
             uint32_t m = compute_tbl_mask(idx);
-            e.iat_rva  = enc_tbl_word(e.iat_rva, m);
+            e.iat_rva = enc_tbl_word(e.iat_rva, m);
             e.fnv_hash = enc_tbl_word(e.fnv_hash, m);
             memcpy(buf + iat_tbl_rva + idx * sizeof(HiddenIatEntry), &e, sizeof(e));
         }
@@ -1155,10 +1142,10 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         for (uint32_t idx = 0; idx < str_cnt; ++idx) {
             EncStrEntry e = enc_strings[idx];
             uint32_t m = compute_tbl_mask(idx);
-            e.rva      = enc_tbl_word(e.rva, m);
+            e.rva = enc_tbl_word(e.rva, m);
             e.len_mode = enc_tbl_word(e.len_mode, m);
-            e.key0     = enc_tbl_word(e.key0, m);
-            e.key1     = enc_tbl_word(e.key1, m);
+            e.key0 = enc_tbl_word(e.key0, m);
+            e.key1 = enc_tbl_word(e.key1, m);
             memcpy(buf + str_tbl_rva + idx * sizeof(EncStrEntry), &e, sizeof(e));
         }
         nd_off += (uint32_t)(str_cnt * sizeof(EncStrEntry));
@@ -1167,14 +1154,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     }
 
     /* ---- Locate pre-OEP TLS callback slot if IMAGE_DIRECTORY_ENTRY_TLS has active callbacks ---- */
-    bool     has_tls       = false;
-    uint32_t cb_arr_rva    = 0u;
-    uint32_t cb0_rva       = 0u;
+    bool has_tls = false;
+    uint32_t cb_arr_rva = 0u;
+    uint32_t cb0_rva = 0u;
     uint32_t tls_thunk_rva = 0u;
-    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE &&
-        opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS &&
-        opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress != 0)
-    {
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS &&
+        opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress != 0) {
         const uint32_t tls_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
         if ((uint64_t)tls_rva + sizeof(IMAGE_TLS_DIRECTORY64) <= buf_sz64) {
             uint64_t cb_arr_va = 0;
@@ -1184,32 +1169,42 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
                 uint64_t cb0_va = 0;
                 memcpy(&cb0_va, buf + arr_rva, sizeof(cb0_va));
                 if (cb0_va > opt->ImageBase && (cb0_va - opt->ImageBase) < buf_sz64) {
-                    has_tls    = true;
+                    has_tls = true;
                     cb_arr_rva = arr_rva;
-                    cb0_rva    = (uint32_t)(cb0_va - opt->ImageBase);
+                    cb0_rva = (uint32_t)(cb0_va - opt->ImageBase);
                 }
             }
         }
     }
 
     /* ---- Polymorphic key-chained decryptor & integrity verifier (.rsdata) ---- */
-    asmjit::CodeHolder   ch; ch.init(rt.environment());
+    asmjit::CodeHolder ch;
+    ch.init(rt.environment());
     asmjit::x86::Assembler a(&ch);
-    a.embed("\xE8\x00\x00\x00\x00", 5);   // call $+5
-    a.pop(x86::r11);                      // r11 = image_base + stub_base
-    a.sub(x86::r11, (int32_t)stub_base);  // r11 = image_base
+    a.embed("\xE8\x00\x00\x00\x00", 5);  // call $+5
+    a.pop(x86::r11);                     // r11 = image_base + stub_base
+    a.sub(x86::r11, (int32_t)stub_base); // r11 = image_base
 
     // Save all entry caller registers (DLL hinstDLL/fdwReason/lpvReserved, SYS DriverObject/RegistryPath)
-    a.push(x86::rcx); a.push(x86::rdx); a.push(x86::r8);  a.push(x86::r9);
-    a.push(x86::rbx); a.push(x86::rbp); a.push(x86::rsi); a.push(x86::rdi);
-    a.push(x86::r12); a.push(x86::r13); a.push(x86::r14); a.push(x86::r15);
+    a.push(x86::rcx);
+    a.push(x86::rdx);
+    a.push(x86::r8);
+    a.push(x86::r9);
+    a.push(x86::rbx);
+    a.push(x86::rbp);
+    a.push(x86::rsi);
+    a.push(x86::rdi);
+    a.push(x86::r12);
+    a.push(x86::r13);
+    a.push(x86::r14);
+    a.push(x86::r15);
 
     if (has_tls) {
         a.push(0); // mode = 0 (OEP path)
         asmjit::Label common_body = a.newLabel();
         a.jmp(common_body);
 
-        const uint32_t tls_off  = ch.textSection() ? (uint32_t)ch.textSection()->buffer().size() : 0u;
+        const uint32_t tls_off = ch.textSection() ? (uint32_t)ch.textSection()->buffer().size() : 0u;
         tls_thunk_rva = stub_rva + tls_off;
         const uint32_t tls_base = tls_thunk_rva + 5u;
         a.embed("\xE8\x00\x00\x00\x00", 5);
@@ -1235,9 +1230,18 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         a.jmp(x86::rax);
 
         a.bind(tls_slow);
-        a.push(x86::rcx); a.push(x86::rdx); a.push(x86::r8);  a.push(x86::r9);
-        a.push(x86::rbx); a.push(x86::rbp); a.push(x86::rsi); a.push(x86::rdi);
-        a.push(x86::r12); a.push(x86::r13); a.push(x86::r14); a.push(x86::r15);
+        a.push(x86::rcx);
+        a.push(x86::rdx);
+        a.push(x86::r8);
+        a.push(x86::r9);
+        a.push(x86::rbx);
+        a.push(x86::rbp);
+        a.push(x86::rsi);
+        a.push(x86::rdi);
+        a.push(x86::r12);
+        a.push(x86::r13);
+        a.push(x86::r14);
+        a.push(x86::r15);
         a.push(1); // mode = 1 (TLS pre-OEP init -> jump to cb0_rva)
         a.bind(common_body);
     }
@@ -1270,16 +1274,19 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         // Runtime ntdll ProcessDebugPort (class 7) & Hardware Breakpoint (Dr0..Dr3) check
         auto fnv_cstr = [](const char* s) -> uint32_t {
             uint32_t h = 0x811C9DC5u;
-            for (; *s; ++s) { h ^= (uint8_t)*s; h *= 0x01000193u; }
+            for (; *s; ++s) {
+                h ^= (uint8_t)*s;
+                h *= 0x01000193u;
+            }
             return h;
         };
         const uint32_t h_nt_qip = fnv_cstr("NtQueryInformationProcess");
         const uint32_t h_nt_gct = fnv_cstr("NtGetContextThread");
-        const int32_t  off_cflags = (int32_t)offsetof(CONTEXT, ContextFlags);
-        const int32_t  off_dr0    = (int32_t)offsetof(CONTEXT, Dr0);
-        const int32_t  off_dr1    = (int32_t)offsetof(CONTEXT, Dr1);
-        const int32_t  off_dr2    = (int32_t)offsetof(CONTEXT, Dr2);
-        const int32_t  off_dr3    = (int32_t)offsetof(CONTEXT, Dr3);
+        const int32_t off_cflags = (int32_t)offsetof(CONTEXT, ContextFlags);
+        const int32_t off_dr0 = (int32_t)offsetof(CONTEXT, Dr0);
+        const int32_t off_dr1 = (int32_t)offsetof(CONTEXT, Dr1);
+        const int32_t off_dr2 = (int32_t)offsetof(CONTEXT, Dr2);
+        const int32_t off_dr3 = (int32_t)offsetof(CONTEXT, Dr3);
 
         // Helper inline walker over PEB -> Ldr -> InMemoryOrderModuleList -> ntdll.dll (2nd entry)
         asmjit::Label nt_find = a.newLabel(), nt_after = a.newLabel();
@@ -1292,8 +1299,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18)); // Ldr
             a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x20)); // InMemoryOrder.Flink (exe)
             a.mov(x86::rax, x86::qword_ptr(x86::rax));       // ntdll.dll
-            a.mov(x86::r8,  x86::qword_ptr(x86::rax, 0x20)); // DllBase
-            a.mov(x86::edx, x86::dword_ptr(x86::r8,  0x3C));
+            a.mov(x86::r8, x86::qword_ptr(x86::rax, 0x20));  // DllBase
+            a.mov(x86::edx, x86::dword_ptr(x86::r8, 0x3C));
             a.add(x86::rdx, x86::r8);
             a.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88));
             a.add(x86::rdx, x86::r8);
@@ -1350,12 +1357,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.jne(bp_qip_ok);
             a.ud2();
             a.bind(bp_qip_ok);
-            a.mov(x86::qword_ptr(x86::rsp, 0x30), 0); // dbg_port = 0
-            a.mov(x86::qword_ptr(x86::rsp, 0x20), 0); // arg5: ReturnLength = NULL
-            a.mov(x86::r9d, 8);                       // arg4: len = 8
-            a.lea(x86::r8,  x86::qword_ptr(x86::rsp, 0x30)); // arg3: &dbg_port
-            a.mov(x86::edx, 7);                       // arg2: ProcessDebugPort
-            a.mov(x86::rcx, -1);                      // arg1: NtCurrentProcess()
+            a.mov(x86::qword_ptr(x86::rsp, 0x30), 0);       // dbg_port = 0
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), 0);       // arg5: ReturnLength = NULL
+            a.mov(x86::r9d, 8);                             // arg4: len = 8
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x30)); // arg3: &dbg_port
+            a.mov(x86::edx, 7);                             // arg2: ProcessDebugPort
+            a.mov(x86::rcx, -1);                            // arg1: NtCurrentProcess()
             a.call(x86::rax);
             a.test(x86::eax, x86::eax);
             a.jnz(skip_qip);
@@ -1383,8 +1390,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.mov(x86::qword_ptr(x86::rdi, off_dr1), x86::rdx);
             a.mov(x86::qword_ptr(x86::rdi, off_dr2), x86::rdx);
             a.mov(x86::qword_ptr(x86::rdi, off_dr3), x86::rdx);
-            a.mov(x86::rdx, x86::rdi);                // arg2: &ctx
-            a.mov(x86::rcx, -2);                      // arg1: NtCurrentThread()
+            a.mov(x86::rdx, x86::rdi); // arg2: &ctx
+            a.mov(x86::rcx, -2);       // arg1: NtCurrentThread()
             a.call(x86::rax);
             a.test(x86::eax, x86::eax);
             a.jnz(skip_ctx);
@@ -1465,10 +1472,14 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         a.test(x86::r14d, x86::r14d);
         asmjit::Label sec_done = a.newLabel();
         a.jz(sec_done);
-        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 0));  mix_r32(x86::edx);
-        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 4));  mix_r32(x86::edx);
-        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 12)); mix_r32(x86::edx);
-        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 36)); mix_r32(x86::edx);
+        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 0));
+        mix_r32(x86::edx);
+        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 4));
+        mix_r32(x86::edx);
+        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 12));
+        mix_r32(x86::edx);
+        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 36));
+        mix_r32(x86::edx);
         a.add(x86::rcx, 40);
         a.dec(x86::r14d);
         a.jmp(sec_lp);
@@ -1513,8 +1524,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.jae(wm_done);
             a.mov(x86::r14, x86::rbx);
             a.shl(x86::r14, 4);
-            for (int32_t foff : { 0, 4, 12 }) {
-                a.xor_(x86::eax, x86::dword_ptr(x86::r15, x86::r14, 0, (int32_t)offsetof(Ent8SealHeader, windows) + foff));
+            for (int32_t foff : {0, 4, 12}) {
+                a.xor_(x86::eax,
+                       x86::dword_ptr(x86::r15, x86::r14, 0, (int32_t)offsetof(Ent8SealHeader, windows) + foff));
                 a.imul(x86::eax, x86::eax, (int32_t)0x01000193u);
                 a.rol(x86::eax, 5);
             }
@@ -1615,8 +1627,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
 
     auto emit_dec_tbl_word = [&](const x86::Gp& dst32, int32_t disp) {
         a.mov(dst32, x86::dword_ptr(x86::rsi, disp));
-        if (tbl_mode == 2u)
-            a.imul(dst32, dst32, (int32_t)tbl_inv);
+        if (tbl_mode == 2u) a.imul(dst32, dst32, (int32_t)tbl_inv);
         a.xor_(dst32, x86::eax);
     };
 
@@ -1802,9 +1813,15 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             emit_tbl_mask(x86::ebx);
             emit_dec_tbl_word(x86::edi, 0);
             emit_dec_tbl_word(x86::ecx, 4);
-            a.push(x86::rsi); a.push(x86::rdi); a.push(x86::rbx); a.push(x86::r11);
+            a.push(x86::rsi);
+            a.push(x86::rdi);
+            a.push(x86::rbx);
+            a.push(x86::r11);
             a.call(resolver_lbl);
-            a.pop(x86::r11); a.pop(x86::rbx); a.pop(x86::rdi); a.pop(x86::rsi);
+            a.pop(x86::r11);
+            a.pop(x86::rbx);
+            a.pop(x86::rdi);
+            a.pop(x86::rsi);
             a.test(x86::rax, x86::rax);
             asmjit::Label iskip = a.newLabel();
             a.jz(iskip);
@@ -1905,11 +1922,20 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     }
 
     // Restore caller entry registers and transfer to recovered OEP (or TLS callback)
-    a.pop(x86::r15); a.pop(x86::r14); a.pop(x86::r13); a.pop(x86::r12);
-    a.pop(x86::rdi); a.pop(x86::rsi); a.pop(x86::rbp); a.pop(x86::rbx);
-    a.pop(x86::r9);  a.pop(x86::r8);  a.pop(x86::rdx); a.pop(x86::rcx);
+    a.pop(x86::r15);
+    a.pop(x86::r14);
+    a.pop(x86::r13);
+    a.pop(x86::r12);
+    a.pop(x86::rdi);
+    a.pop(x86::rsi);
+    a.pop(x86::rbp);
+    a.pop(x86::rbx);
+    a.pop(x86::r9);
+    a.pop(x86::r8);
+    a.pop(x86::rdx);
+    a.pop(x86::rcx);
 
-    a.add(x86::rax, x86::r11);            // rax = image_base + ep
+    a.add(x86::rax, x86::r11); // rax = image_base + ep
     a.jmp(x86::rax);
     if (iat_cnt > 0) {
         a.bind(resolver_lbl);
@@ -1920,8 +1946,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x20));
         a.mov(x86::rax, x86::qword_ptr(x86::rax));
         a.mov(x86::rax, x86::qword_ptr(x86::rax));
-        a.mov(x86::r8,  x86::qword_ptr(x86::rax, 0x20));
-        a.mov(x86::edx, x86::dword_ptr(x86::r8,  0x3C));
+        a.mov(x86::r8, x86::qword_ptr(x86::rax, 0x20));
+        a.mov(x86::edx, x86::dword_ptr(x86::r8, 0x3C));
         a.add(x86::rdx, x86::r8);
         a.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88));
         a.add(x86::rdx, x86::r8);
@@ -1960,10 +1986,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         a.ret();
     }
 
-    const uint8_t*  sb = ch.textSection()->buffer().data();
-    const size_t    ssz = ch.textSection()->buffer().size();
-    if (ssz > 3584u || (uint64_t)stub_rva + ssz > buf_sz64 ||
-        ssz > sec_stub->SizeOfRawData)
+    const uint8_t* sb = ch.textSection()->buffer().data();
+    const size_t ssz = ch.textSection()->buffer().size();
+    if (ssz > 3584u || (uint64_t)stub_rva + ssz > buf_sz64 || ssz > sec_stub->SizeOfRawData)
         throw runtime_error("Entry stub exceeded .rsdata reserved region");
     memcpy(buf + stub_rva, sb, ssz);
     if (has_tls && tls_thunk_rva != 0 && (uint64_t)cb_arr_rva + sizeof(uint64_t) <= buf_sz64) {
@@ -1973,30 +1998,30 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
 
     // Seal key-chained OEP ciphertext with real_win_mix ^ real_tail_fnv
     const uint32_t real_tail_fnv = fnv1a_span(sb, tail_hash_off);
-    const uint32_t final_enc     = enc ^ real_win_mix ^ real_tail_fnv;
+    const uint32_t final_enc = enc ^ real_win_mix ^ real_tail_fnv;
     memcpy(buf + hidden_off_rva, &final_enc, sizeof(final_enc));
 
     // Populate Ent8SealHeader in .ndata for cross-function runtime tamper checks
     const uint32_t full_stub_fnv = fnv1a_span(sb, ssz);
-    const uint32_t head_fnv      = fnv1a_span(sb, min<size_t>(ssz, 128u));
-    seal_hdr.stub_rva        = stub_rva;
-    seal_hdr.stub_len        = (uint32_t)ssz;
+    const uint32_t head_fnv = fnv1a_span(sb, min<size_t>(ssz, 128u));
+    seal_hdr.stub_rva = stub_rva;
+    seal_hdr.stub_len = (uint32_t)ssz;
     seal_hdr.sealed_stub_fnv = full_stub_fnv ^ seal_hdr.session_salt;
-    seal_hdr.tamper_cookie   = (ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison) ^ seal_hdr.session_salt;
+    seal_hdr.tamper_cookie = (ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison) ^ seal_hdr.session_salt;
     seal_hdr.sealed_head_fnv = head_fnv ^ seal_hdr.session_salt;
     seal_hdr.sealed_hdr_hash = real_hdr_hash ^ seal_hdr.session_salt;
     memcpy(buf + ndata_seal_rva, &seal_hdr, sizeof(seal_hdr));
 
-    dbg_log("[dbg] layered entry: hidden_off=%u stub_size=%zu stub_fnv=0x%08X windows=%u hdr=0x%08X\n",
-            hidden_off, ssz, full_stub_fnv, seal_hdr.win_count, real_hdr_hash);
+    dbg_log("[dbg] layered entry: hidden_off=%u stub_size=%zu stub_fnv=0x%08X windows=%u hdr=0x%08X\n", hidden_off, ssz,
+            full_stub_fnv, seal_hdr.win_count, real_hdr_hash);
 
     // Emit position-independent PEB + Export Table FNV-1a API resolver into .rsdata
     // (after the entry stub, before kNullUnwindOffset=4096) so runtime checks can resolve
     // kernel32/ntdll APIs dynamically without static .idata entries.
     const uint32_t resolver_rva = stub_rva + (uint32_t)((ssz + 15) & ~15ull);
-    const uint64_t stub_limit = min<uint64_t>(buf_sz64, (uint64_t)sec_stub->VirtualAddress + min<uint32_t>(4096u, sec_stub->SizeOfRawData));
-    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE &&
-        (uint64_t)resolver_rva + 128u <= stub_limit) {
+    const uint64_t stub_limit =
+        min<uint64_t>(buf_sz64, (uint64_t)sec_stub->VirtualAddress + min<uint32_t>(4096u, sec_stub->SizeOfRawData));
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && (uint64_t)resolver_rva + 128u <= stub_limit) {
         asmjit::CodeHolder rch;
         rch.init(rt.environment());
         asmjit::x86::Assembler ra(&rch);
@@ -2005,26 +2030,27 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
         peb_m.setSegment(x86::gs);
         ra.mov(x86::rax, peb_m);
-        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18)); // Ldr
-        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x20)); // InMemoryOrderModuleList.Flink (exe)
-        ra.mov(x86::rax, x86::qword_ptr(x86::rax));       // ntdll.dll
-        ra.mov(x86::rax, x86::qword_ptr(x86::rax));       // kernel32.dll
-        ra.mov(x86::r8,  x86::qword_ptr(x86::rax, 0x20)); // DllBase
-        ra.mov(x86::edx, x86::dword_ptr(x86::r8,  0x3C)); // e_lfanew
-        ra.add(x86::rdx, x86::r8);                        // IMAGE_NT_HEADERS64
-        ra.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88)); // ExportDir RVA
-        ra.add(x86::rdx, x86::r8);                        // IMAGE_EXPORT_DIRECTORY
-        ra.mov(x86::r9d, x86::dword_ptr(x86::rdx, 0x18)); // NumberOfNames
-        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20));// AddressOfNames RVA
+        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18));  // Ldr
+        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x20));  // InMemoryOrderModuleList.Flink (exe)
+        ra.mov(x86::rax, x86::qword_ptr(x86::rax));        // ntdll.dll
+        ra.mov(x86::rax, x86::qword_ptr(x86::rax));        // kernel32.dll
+        ra.mov(x86::r8, x86::qword_ptr(x86::rax, 0x20));   // DllBase
+        ra.mov(x86::edx, x86::dword_ptr(x86::r8, 0x3C));   // e_lfanew
+        ra.add(x86::rdx, x86::r8);                         // IMAGE_NT_HEADERS64
+        ra.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88));  // ExportDir RVA
+        ra.add(x86::rdx, x86::r8);                         // IMAGE_EXPORT_DIRECTORY
+        ra.mov(x86::r9d, x86::dword_ptr(x86::rdx, 0x18));  // NumberOfNames
+        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20)); // AddressOfNames RVA
         ra.add(x86::r10, x86::r8);
-        asmjit::Label loop_n = ra.newLabel(), not_found = ra.newLabel(), hash_l = ra.newLabel(), hash_done = ra.newLabel();
+        asmjit::Label loop_n = ra.newLabel(), not_found = ra.newLabel(), hash_l = ra.newLabel(),
+                      hash_done = ra.newLabel();
         ra.bind(loop_n);
         ra.test(x86::r9d, x86::r9d);
         ra.jz(not_found);
         ra.dec(x86::r9d);
         ra.mov(x86::r11d, x86::dword_ptr(x86::r10, x86::r9, 2));
-        ra.add(x86::r11, x86::r8);                        // name ptr
-        ra.mov(x86::eax, 0x811C9DC5u);                    // FNV-1a basis
+        ra.add(x86::r11, x86::r8);     // name ptr
+        ra.mov(x86::eax, 0x811C9DC5u); // FNV-1a basis
         ra.bind(hash_l);
         ra.movzx(x86::esi, x86::byte_ptr(x86::r11));
         ra.test(x86::esi, x86::esi);
@@ -2036,10 +2062,10 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         ra.bind(hash_done);
         ra.cmp(x86::eax, x86::ecx);
         ra.jne(loop_n);
-        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x24));// AddressOfNameOrdinals
+        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x24)); // AddressOfNameOrdinals
         ra.add(x86::r10, x86::r8);
         ra.movzx(x86::r9d, x86::word_ptr(x86::r10, x86::r9, 1));
-        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C));// AddressOfFunctions
+        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C)); // AddressOfFunctions
         ra.add(x86::r10, x86::r8);
         ra.mov(x86::eax, x86::dword_ptr(x86::r10, x86::r9, 2));
         ra.add(x86::rax, x86::r8);
@@ -2048,7 +2074,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         ra.xor_(x86::eax, x86::eax);
         ra.ret();
         const uint8_t* rb = rch.textSection()->buffer().data();
-        const size_t   rsz = rch.textSection()->buffer().size();
+        const size_t rsz = rch.textSection()->buffer().size();
         if (resolver_rva + rsz <= stub_limit) {
             memcpy(buf + resolver_rva, rb, rsz);
             if (hidden_off + 12 <= sec_keys->SizeOfRawData) {
@@ -2058,29 +2084,23 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     }
     vector<str_cand_t>().swap(cached_str_cands);
 }
-bool obfuscator::resolve_va_to_instr(uint64_t va,
-                                     instruction_t** out_instr,
-                                     function_t**    out_func)
-{
+
+bool obfuscator::resolve_va_to_instr(uint64_t va, instruction_t** out_instr, function_t** out_func) {
     const uint64_t fb = (uint64_t)pe->buffer()->data();
     const uint64_t bsz = pe->buffer()->size();
-    if (va < fb || (va - fb) >= bsz)
-        return false;
+    if (va < fb || (va - fb) >= bsz) return false;
     const uint32_t rva = (uint32_t)(va - fb);
-    auto it = lower_bound(va_table.begin(), va_table.end(), rva,
-                          [](const va_entry_t& e, uint32_t r) { return e.rva < r; });
-    if (it == va_table.end() || it->rva != rva)
-        return false;
+    auto it =
+        lower_bound(va_table.begin(), va_table.end(), rva, [](const va_entry_t& e, uint32_t r) { return e.rva < r; });
+    if (it == va_table.end() || it->rva != rva) return false;
     function_t* fp = nullptr;
     size_t fidx = find_func_idx(it->func_id);
-    if (fidx < functions.size())
-        fp = &functions[fidx];
-    if (!fp || fp->has_jumptables)
-        return false;
+    if (fidx < functions.size()) fp = &functions[fidx];
+    if (!fp || fp->has_jumptables) return false;
     for (auto& ins : fp->instructions) {
         if (ins.inst_id == it->inst_id) {
             *out_instr = &ins;
-            *out_func  = fp;
+            *out_func = fp;
             return true;
         }
     }
@@ -2088,19 +2108,30 @@ bool obfuscator::resolve_va_to_instr(uint64_t va,
 }
 
 static bool is_unwind_runtime_symbol(const string& n) {
-    static const char* const kUnwindPrefixes[] = {
-        "panic_unwind::", "panic_abort::",
-        "gimli::", "addr2line::", "rustc_demangle::",
-        "rust_eh_personality", "rust_begin_unwind", "__rust_start_panic",
-        "__rust_drop_panic", "__rust_foreign_exception",
-        "_ZN12panic_unwind", "_ZN11panic_abort",
-        "_ZN5gimli", "_ZN9addr2line", "_ZN14rustc_demangle",
-        "__C_specific_handler", "__CxxFrameHandler", "__GSHandlerCheck",
-        "_CxxThrowException", "_Unwind_", "RtlVirtualUnwind", "RtlUnwindEx"
-    };
+    static const char* const kUnwindPrefixes[] = {"panic_unwind::",
+                                                  "panic_abort::",
+                                                  "gimli::",
+                                                  "addr2line::",
+                                                  "rustc_demangle::",
+                                                  "rust_eh_personality",
+                                                  "rust_begin_unwind",
+                                                  "__rust_start_panic",
+                                                  "__rust_drop_panic",
+                                                  "__rust_foreign_exception",
+                                                  "_ZN12panic_unwind",
+                                                  "_ZN11panic_abort",
+                                                  "_ZN5gimli",
+                                                  "_ZN9addr2line",
+                                                  "_ZN14rustc_demangle",
+                                                  "__C_specific_handler",
+                                                  "__CxxFrameHandler",
+                                                  "__GSHandlerCheck",
+                                                  "_CxxThrowException",
+                                                  "_Unwind_",
+                                                  "RtlVirtualUnwind",
+                                                  "RtlUnwindEx"};
     for (const char* p : kUnwindPrefixes) {
-        if (n.find(p) != string::npos)
-            return true;
+        if (n.find(p) != string::npos) return true;
     }
     return false;
 }
@@ -2113,41 +2144,38 @@ void obfuscator::mark_dispatch_tables() {
     struct RawPdataSpan {
         uint32_t begin_rva;
         uint32_t end_rva;
-        uint8_t  flags;
-        uint8_t  prolog_size;
+        uint8_t flags;
+        uint8_t prolog_size;
     };
+
     vector<RawPdataSpan> pdata_spans;
     if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
         const uint32_t pdata_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
-        const uint32_t pdata_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+        const uint32_t pdata_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
         if (pdata_rva && pdata_sz && (uint64_t)pdata_rva < buf_size) {
             const uint32_t max_bytes = min<uint32_t>(pdata_sz, buf_size - pdata_rva);
             const uint32_t n = max_bytes / 12u;
             pdata_spans.reserve(n);
             for (uint32_t i = 0; i < n; ++i) {
                 const uint64_t ent_off = (uint64_t)pdata_rva + (uint64_t)i * 12u;
-                if (ent_off + 12u > buf_size)
-                    break;
+                if (ent_off + 12u > buf_size) break;
                 auto* e = reinterpret_cast<const uint32_t*>(pe->buffer()->data() + ent_off);
-                uint32_t begin_rva  = e[0];
-                uint32_t end_rva    = e[1];
+                uint32_t begin_rva = e[0];
+                uint32_t end_rva = e[1];
                 uint32_t unwind_rva = e[2] & ~1u;
-                if (begin_rva == 0 || end_rva <= begin_rva)
-                    continue;
-                uint8_t flags  = 0;
+                if (begin_rva == 0 || end_rva <= begin_rva) continue;
+                uint8_t flags = 0;
                 uint8_t prolog = 0;
                 if (unwind_rva != 0 && (uint64_t)unwind_rva + 4u <= buf_size) {
-                    flags  = pe->buffer()->data()[unwind_rva] >> 3;
+                    flags = pe->buffer()->data()[unwind_rva] >> 3;
                     prolog = pe->buffer()->data()[unwind_rva + 1];
                 } else {
                     flags = UNW_FLAG_CHAININFO;
                 }
-                pdata_spans.push_back({ begin_rva, end_rva, flags, prolog });
+                pdata_spans.push_back({begin_rva, end_rva, flags, prolog});
             }
             sort(pdata_spans.begin(), pdata_spans.end(),
-                 [](const RawPdataSpan& a, const RawPdataSpan& b) {
-                     return a.begin_rva < b.begin_rva;
-                 });
+                 [](const RawPdataSpan& a, const RawPdataSpan& b) { return a.begin_rva < b.begin_rva; });
         }
     }
 
@@ -2168,9 +2196,7 @@ void obfuscator::mark_dispatch_tables() {
             const uint32_t fn_rva = (uint32_t)fn_rva64;
             const uint32_t fn_end = (uint32_t)fn_end64;
             auto it = lower_bound(pdata_spans.begin(), pdata_spans.end(), fn_rva,
-                                  [](const RawPdataSpan& s, uint32_t rva) {
-                                      return s.end_rva <= rva;
-                                  });
+                                  [](const RawPdataSpan& s, uint32_t rva) { return s.end_rva <= rva; });
             int overlap_cnt = 0;
             bool unsafe_unwind = false;
             for (; it != pdata_spans.end() && it->begin_rva < fn_end; ++it) {
@@ -2193,32 +2219,28 @@ void obfuscator::mark_dispatch_tables() {
                 continue;
             }
         }
-        if (fn.has_jumptables)
-            vector<pre_insn_t>().swap(fn.pre_insns);
+        if (fn.has_jumptables) vector<pre_insn_t>().swap(fn.pre_insns);
     }
 }
+
 bool obfuscator::index_reloc_refs() {
     mark_dispatch_tables();
 
     auto* txt = pe->section(".text");
-    const uint64_t fb         = (uint64_t)pe->buffer()->data();
-    const uint64_t buf_sz64   = pe->buffer()->size();
+    const uint64_t fb = (uint64_t)pe->buffer()->data();
+    const uint64_t buf_sz64 = pe->buffer()->size();
     const uint64_t text_begin = txt ? (fb + txt->VirtualAddress) : 0ULL;
-    const uint64_t text_end   = txt
-        ? (fb + min<uint64_t>(buf_sz64, (uint64_t)txt->VirtualAddress + txt->Misc.VirtualSize))
-        : 0ULL;
+    const uint64_t text_end =
+        txt ? (fb + min<uint64_t>(buf_sz64, (uint64_t)txt->VirtualAddress + txt->Misc.VirtualSize)) : 0ULL;
 
     // Pass A: detect functions with unresolved in-section branches (e.g. jump
     // tables, mid-instruction offsets, or unmapped helpers in .text) so their
     // original .text body stays intact and reachable.
     for (auto& fn : functions) {
-        if (fn.has_jumptables)
-            continue;
+        if (fn.has_jumptables) continue;
         for (const auto& pi : fn.pre_insns) {
-            if ((pi.flags & 6u) != 6u)
-                continue;
-            if ((pi.flags & 8u) != 0 || pi.location_of_data == 0)
-                continue;
+            if ((pi.flags & 6u) != 6u) continue;
+            if ((pi.flags & 8u) != 0 || pi.location_of_data == 0) continue;
             bool in_va_table = false;
             if (pi.location_of_data >= fb && (pi.location_of_data - fb) < buf_sz64) {
                 const uint32_t tgt_rva = (uint32_t)(pi.location_of_data - fb);
@@ -2240,8 +2262,7 @@ bool obfuscator::index_reloc_refs() {
     // cross-function target instruction IDs.
     cross_target_iids.clear();
     for (auto& fn : functions) {
-        if (fn.has_jumptables)
-            continue;
+        if (fn.has_jumptables) continue;
         bool drop_fn = false;
         for (auto& pi : fn.pre_insns) {
             if ((pi.flags & 6u) != 6u || (pi.flags & 8u) != 0 || pi.location_of_data == 0) {
@@ -2269,8 +2290,7 @@ bool obfuscator::index_reloc_refs() {
                 continue;
             }
             auto fit = find_func_idx(it->func_id);
-            if (fit >= functions.size() || functions[fit].has_jumptables)
-            {
+            if (fit >= functions.size() || functions[fit].has_jumptables) {
                 if (pi.rel_size == 8) {
                     drop_fn = true;
                     break;
@@ -2280,8 +2300,7 @@ bool obfuscator::index_reloc_refs() {
             pi.flags |= 8u;
             pi.tgt.target_func_id = it->func_id;
             pi.tgt.target_inst_id = it->inst_id;
-            if (it->func_id != fn.func_id)
-                cross_target_iids.push_back(it->inst_id);
+            if (it->func_id != fn.func_id) cross_target_iids.push_back(it->inst_id);
         }
         if (drop_fn) {
             fn.has_jumptables = true;
@@ -2290,26 +2309,24 @@ bool obfuscator::index_reloc_refs() {
     }
 
     sort(cross_target_iids.begin(), cross_target_iids.end());
-    cross_target_iids.erase(unique(cross_target_iids.begin(), cross_target_iids.end()),
-                            cross_target_iids.end());
+    cross_target_iids.erase(unique(cross_target_iids.begin(), cross_target_iids.end()), cross_target_iids.end());
     cross_target_iids.shrink_to_fit();
     vector<va_entry_t>().swap(va_table);
     return true;
 }
+
 bool obfuscator::rehydrate_function(function_t& fn) {
-    if (fn.has_jumptables || fn.pre_insns.empty())
-        return false;
+    if (fn.has_jumptables || fn.pre_insns.empty()) return false;
     auto* txt = pe->section(".text");
-    if (!txt)
-        return false;
-    const uint8_t* buf      = pe->buffer()->data();
+    if (!txt) return false;
+    const uint8_t* buf = pe->buffer()->data();
     const uint64_t buf_size = pe->buffer()->size();
-    const uint64_t fn_rva   = (uint64_t)txt->VirtualAddress + fn.offset;
+    const uint64_t fn_rva = (uint64_t)txt->VirtualAddress + fn.offset;
     if (fn_rva >= buf_size) {
         vector<pre_insn_t>().swap(fn.pre_insns);
         return false;
     }
-    const uint8_t* fn_base  = buf + fn_rva;
+    const uint8_t* fn_base = buf + fn_rva;
 
     fn.instructions.clear();
     fn.instructions.reserve(fn.pre_insns.size());
@@ -2320,41 +2337,41 @@ bool obfuscator::rehydrate_function(function_t& fn) {
             return false;
         }
         const uint8_t* ptr = fn_base + pi.off_in_fn;
-        const uint64_t va  = (uint64_t)ptr;
+        const uint64_t va = (uint64_t)ptr;
         instruction_t ins{};
-        ins.inst_id              = pi.inst_id;
-        ins.func_id              = fn.func_id;
-        ins.block_id             = -1;
+        ins.inst_id = pi.inst_id;
+        ins.func_id = fn.func_id;
+        ins.block_id = -1;
         ins.is_first_instruction = (pi.flags & 1u) != 0;
-        ins.runtime_address      = va;
-        ins.relocated_address    = 0;
+        ins.runtime_address = va;
+        ins.relocated_address = 0;
         if (!fast_decode_insn(ptr, pi.len, va, ins.zyinstr)) {
             vector<instruction_t>().swap(fn.instructions);
             vector<pre_insn_t>().swap(fn.pre_insns);
             return false;
         }
         ins.raw_bytes.assign(ptr, ptr + pi.len);
-        ins.has_relative            = (pi.flags & 2u) != 0;
-        ins.isjmpcall               = (pi.flags & 4u) != 0;
-        ins.relative.offset         = pi.rel_off;
-        ins.relative.size           = pi.rel_size;
+        ins.has_relative = (pi.flags & 2u) != 0;
+        ins.isjmpcall = (pi.flags & 4u) != 0;
+        ins.relative.offset = pi.rel_off;
+        ins.relative.size = pi.rel_size;
         if (pi.flags & 8u) {
             ins.relative.target_func_id = pi.tgt.target_func_id;
             ins.relative.target_inst_id = pi.tgt.target_inst_id;
-            ins.location_of_data        = 0;
+            ins.location_of_data = 0;
         } else {
             ins.relative.target_func_id = -1;
             ins.relative.target_inst_id = -1;
-            ins.location_of_data        = pi.location_of_data;
+            ins.location_of_data = pi.location_of_data;
         }
         fn.instructions.push_back(move(ins));
     }
     vector<pre_insn_t>().swap(fn.pre_insns);
     return !fn.instructions.empty();
 }
+
 void obfuscator::compact_function(function_t& fn, vector<pair<int, cross_target_t>>& local_cross) {
-    if (fn.fast_inst_lut.size() != fn.instructions.size())
-        rebuild_fast_lookup(fn);
+    if (fn.fast_inst_lut.size() != fn.instructions.size()) rebuild_fast_lookup(fn);
     const size_t n = fn.instructions.size();
     vector<uint32_t> slot_off(n, 0u);
     uint32_t total_bytes = 0u;
@@ -2363,9 +2380,8 @@ void obfuscator::compact_function(function_t& fn, vector<pair<int, cross_target_
         const auto& ins = fn.instructions[i];
         total_bytes += (uint32_t)ins.zyinstr.info.length;
         if (!cross_target_iids.empty() &&
-            binary_search(cross_target_iids.begin(), cross_target_iids.end(), ins.inst_id))
-        {
-            local_cross.push_back({ ins.inst_id, { fn.func_id, slot_off[i], ins.is_first_instruction } });
+            binary_search(cross_target_iids.begin(), cross_target_iids.end(), ins.inst_id)) {
+            local_cross.push_back({ins.inst_id, {fn.func_id, slot_off[i], ins.is_first_instruction}});
         }
     }
 
@@ -2374,27 +2390,21 @@ void obfuscator::compact_function(function_t& fn, vector<pair<int, cross_target_
     for (size_t i = 0; i < n; ++i) {
         const auto& ins = fn.instructions[i];
         const uint32_t len = (uint32_t)ins.zyinstr.info.length;
-        if (len == 0)
-            continue;
+        if (len == 0) continue;
         const size_t copy_len = min<size_t>(len, ins.raw_bytes.size());
-        if (copy_len > 0)
-            memcpy(fn.compacted_code.data() + slot_off[i], ins.raw_bytes.data(), copy_len);
+        if (copy_len > 0) memcpy(fn.compacted_code.data() + slot_off[i], ins.raw_bytes.data(), copy_len);
 
-        if (ins.runtime_address == 0 && ins.relative.target_inst_id == -1)
-            continue;
-        if (!ins.has_relative)
-            continue;
+        if (ins.runtime_address == 0 && ins.relative.target_inst_id == -1) continue;
+        if (!ins.has_relative) continue;
 
         compact_reloc_t cr{};
         cr.code_off = slot_off[i];
-        cr.len      = (uint8_t)len;
-        cr.rel_off  = (uint8_t)ins.relative.offset;
+        cr.len = (uint8_t)len;
+        cr.rel_off = (uint8_t)ins.relative.offset;
         cr.rel_size = (uint8_t)ins.relative.size;
         const uint32_t disp_bytes = cr.rel_size / 8u;
-        if (disp_bytes == 0 ||
-            static_cast<uint64_t>(cr.code_off) + cr.rel_off + disp_bytes > total_bytes)
-            continue;
-        cr.flags    = ins.isjmpcall ? 1u : 0u;
+        if (disp_bytes == 0 || static_cast<uint64_t>(cr.code_off) + cr.rel_off + disp_bytes > total_bytes) continue;
+        cr.flags = ins.isjmpcall ? 1u : 0u;
 
         if (!ins.isjmpcall) {
             cr.addr = ins.location_of_data;
@@ -2402,15 +2412,12 @@ void obfuscator::compact_function(function_t& fn, vector<pair<int, cross_target_
             cr.addr = ins.runtime_address;
         } else if (ins.relative.target_func_id == fn.func_id) {
             const int32_t slot = lookup_fast_slot(fn, ins.relative.target_inst_id);
-            if (slot < 0 || (size_t)slot >= n ||
-                fn.instructions[(size_t)slot].inst_id != ins.relative.target_inst_id)
-            {
+            if (slot < 0 || (size_t)slot >= n || fn.instructions[(size_t)slot].inst_id != ins.relative.target_inst_id) {
                 continue;
             }
             cr.tgt_byte_off = slot_off[(size_t)slot];
             cr.flags |= 2u | 8u;
-            if (fn.instructions[(size_t)slot].is_first_instruction)
-                cr.flags |= 4u;
+            if (fn.instructions[(size_t)slot].is_first_instruction) cr.flags |= 4u;
         } else {
             cr.flags |= 8u;
             cr.ext.func_id = ins.relative.target_func_id;
@@ -2419,38 +2426,35 @@ void obfuscator::compact_function(function_t& fn, vector<pair<int, cross_target_
         fn.compacted_relocs.push_back(cr);
     }
 
-    if (fn.compacted_relocs.capacity() > fn.compacted_relocs.size() + 32u)
-        fn.compacted_relocs.shrink_to_fit();
+    if (fn.compacted_relocs.capacity() > fn.compacted_relocs.size() + 32u) fn.compacted_relocs.shrink_to_fit();
     fn.compacted_size = total_bytes;
     vector<instruction_t>().swap(fn.instructions);
     vector<pair<int32_t, uint32_t>>().swap(fn.fast_inst_lut);
 }
+
 void obfuscator::assign_vmoffsets(PIMAGE_SECTION_HEADER sec) {
-    uint8_t* vm_base    = pe->buffer()->data();
+    uint8_t* vm_base = pe->buffer()->data();
     const uint64_t buf_sz = pe->buffer()->size();
-    const uint32_t sec_limit = (sec->VirtualAddress < buf_sz)
-        ? (uint32_t)min<uint64_t>(sec->SizeOfRawData, buf_sz - sec->VirtualAddress)
-        : 0u;
-    uint32_t consumed   = 0;
-    int      n_overflow = 0;
+    const uint32_t sec_limit =
+        (sec->VirtualAddress < buf_sz) ? (uint32_t)min<uint64_t>(sec->SizeOfRawData, buf_sz - sec->VirtualAddress) : 0u;
+    uint32_t consumed = 0;
+    int n_overflow = 0;
     for (auto& fn : functions) {
-        if (fn.has_jumptables || fn.compacted_size == 0)
-            continue;
+        if (fn.has_jumptables || fn.compacted_size == 0) continue;
         if (fn.reloc_base_va != 0) {
-            uint32_t fn_end_off = (uint32_t)(fn.reloc_base_va - (uint64_t)(vm_base + sec->VirtualAddress))
-                                + fn.compacted_size;
-            if (fn_end_off > consumed)
-                consumed = fn_end_off;
+            uint32_t fn_end_off =
+                (uint32_t)(fn.reloc_base_va - (uint64_t)(vm_base + sec->VirtualAddress)) + fn.compacted_size;
+            if (fn_end_off > consumed) consumed = fn_end_off;
             continue;
         }
         uint32_t fn_bytes = fn.compacted_size;
         if ((uint64_t)consumed + fn_bytes > sec_limit) {
             println("[warn] assign_vmoffsets: section full (%u/%u bytes), "
-                   "skipping '%s' (%u bytes)",
-                   consumed, sec_limit, fn.name.c_str(), fn_bytes);
+                    "skipping '%s' (%u bytes)",
+                    consumed, sec_limit, fn.name.c_str(), fn_bytes);
             fn.has_jumptables = true;
             fn.compacted_size = 0;
-            fn.reloc_base_va  = 0;
+            fn.reloc_base_va = 0;
             vector<uint8_t>().swap(fn.compacted_code);
             vector<compact_reloc_t>().swap(fn.compacted_relocs);
             ++n_overflow;
@@ -2464,17 +2468,16 @@ void obfuscator::assign_vmoffsets(PIMAGE_SECTION_HEADER sec) {
         consumed += fn_bytes;
     }
     total_size_used = consumed;
-    dbg_log("[dbg] assign_vmoffsets: %u / %u bytes used in .textx (%d overflow-skipped)\n",
-           consumed, sec_limit, n_overflow);
+    dbg_log("[dbg] assign_vmoffsets: %u / %u bytes used in .textx (%d overflow-skipped)\n", consumed, sec_limit,
+            n_overflow);
 }
+
 bool obfuscator::query_instr_by_id(int fid, int iid, instruction_t* out) {
     const size_t fidx = find_func_idx(fid);
     if (fidx < functions.size()) {
         const auto& fn = functions[fidx];
         const int32_t slot = lookup_fast_slot(fn, iid);
-        if (slot >= 0 && (size_t)slot < fn.instructions.size() &&
-            fn.instructions[(size_t)slot].inst_id == iid)
-        {
+        if (slot >= 0 && (size_t)slot < fn.instructions.size() && fn.instructions[(size_t)slot].inst_id == iid) {
             *out = fn.instructions[(size_t)slot];
             return true;
         }
@@ -2488,16 +2491,17 @@ bool obfuscator::query_instr_by_id(int fid, int iid, instruction_t* out) {
     }
     return false;
 }
+
 static uint16_t expand_cc_opcode(ZydisMnemonic mn) {
     if (mn == ZYDIS_MNEMONIC_JMP) return 0xE990;
     int idx = (int)mn - (int)ZYDIS_MNEMONIC_JB;
     if (idx < 0 || idx > 21) return 0;
-    static const uint8_t cc[] = {
-        2,6, 0xFF,0xFF,0xFF,0xFF, 12,14, 0xFF, 3,7,13,15,1,11,9,5,0,10, 0xFF,8,4
-    };
+    static const uint8_t cc[] = {2,  6,  0xFF, 0xFF, 0xFF, 0xFF, 12, 14, 0xFF, 3, 7,
+                                 13, 15, 1,    11,   9,    5,    0,  10, 0xFF, 8, 4};
     if (cc[idx] == 0xFF) return 0;
     return (uint16_t)((0x80 + cc[idx]) << 8 | 0x0F);
 }
+
 bool obfuscator::widen_short_branches(function_t* fn) {
     // Fast single-pass widening: every non-jcxz rel8 branch inside or leaving
     // a relocated function must become rel32 (patch_vmcode overwrites final rel32).
@@ -2513,26 +2517,22 @@ bool obfuscator::widen_short_branches(function_t* fn) {
 
     if (!has_jcxz) {
         for (auto& ins : fn->instructions) {
-            if (!ins.isjmpcall || ins.relative.target_inst_id == -1 || ins.relative.size != 8)
-                continue;
+            if (!ins.isjmpcall || ins.relative.target_inst_id == -1 || ins.relative.size != 8) continue;
             if (ins.relative.target_func_id == fn->func_id) {
                 const int32_t slot = lookup_fast_slot(*fn, ins.relative.target_inst_id);
-                if (slot < 0 || (size_t)slot >= fn->instructions.size())
-                    continue;
+                if (slot < 0 || (size_t)slot >= fn->instructions.size()) continue;
             } else {
                 const size_t fidx = find_func_idx(ins.relative.target_func_id);
-                if (fidx >= functions.size() || functions[fidx].has_jumptables)
-                    continue;
+                if (fidx >= functions.size() || functions[fidx].has_jumptables) continue;
             }
             if (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
-                ins.raw_bytes = { 0xE9, 0,0,0,0 };
+                ins.raw_bytes = {0xE9, 0, 0, 0, 0};
                 ins.reload();
             } else {
                 uint16_t op = expand_cc_opcode(ins.zyinstr.info.mnemonic);
                 if (!op) {
                     println("[warn] widen: cannot expand %s in '%s' — skipped",
-                           ZydisMnemonicGetString(ins.zyinstr.info.mnemonic),
-                           fn->name.c_str());
+                            ZydisMnemonicGetString(ins.zyinstr.info.mnemonic), fn->name.c_str());
                     continue;
                 }
                 ins.raw_bytes.resize(6);
@@ -2552,37 +2552,28 @@ bool obfuscator::widen_short_branches(function_t* fn) {
             tmp_off += ins.zyinstr.info.length;
         }
         bool any_widened = false;
-        for (auto it = fn->instructions.begin();
-             it != fn->instructions.end(); ++it)
-        {
-            if (!it->isjmpcall || it->relative.target_inst_id == -1)
-                continue;
-            if (it->relative.size != 8)
-                continue;
+        for (auto it = fn->instructions.begin(); it != fn->instructions.end(); ++it) {
+            if (!it->isjmpcall || it->relative.target_inst_id == -1) continue;
+            if (it->relative.size != 8) continue;
             int64_t dist = 0;
-            bool is_jcxz = (it->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JRCXZ ||
-                            it->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JCXZ  ||
-                            it->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JECXZ);
+            bool is_jcxz =
+                (it->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JRCXZ ||
+                 it->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JCXZ || it->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JECXZ);
             bool must_widen = true;
             if (it->relative.target_func_id == fn->func_id) {
                 const int32_t slot = lookup_fast_slot(*fn, it->relative.target_inst_id);
-                if (slot < 0 || (size_t)slot >= fn->instructions.size())
-                    continue;
+                if (slot < 0 || (size_t)slot >= fn->instructions.size()) continue;
                 const auto& tgt = fn->instructions[(size_t)slot];
-                dist = (int64_t)tgt.relocated_address
-                     - (int64_t)it->relocated_address
-                     - (int64_t)it->zyinstr.info.length;
-                if (is_jcxz && dist >= -128 && dist <= 127)
-                    must_widen = false;
+                dist =
+                    (int64_t)tgt.relocated_address - (int64_t)it->relocated_address - (int64_t)it->zyinstr.info.length;
+                if (is_jcxz && dist >= -128 && dist <= 127) must_widen = false;
             } else {
                 const size_t fidx = find_func_idx(it->relative.target_func_id);
-                if (fidx >= functions.size() || functions[fidx].has_jumptables)
-                    continue;
+                if (fidx >= functions.size() || functions[fidx].has_jumptables) continue;
             }
-            if (!must_widen)
-                continue;
+            if (!must_widen) continue;
             if (it->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
-                it->raw_bytes = { 0xE9, 0,0,0,0 };
+                it->raw_bytes = {0xE9, 0, 0, 0, 0};
                 *(int32_t*)(&it->raw_bytes[1]) = (int32_t)dist;
                 it->reload();
                 any_widened = true;
@@ -2591,8 +2582,7 @@ bool obfuscator::widen_short_branches(function_t* fn) {
                 if (!op) {
                     if (!is_jcxz) {
                         println("[warn] widen: cannot expand %s in '%s' dist=%lld — skipped",
-                               ZydisMnemonicGetString(it->zyinstr.info.mnemonic),
-                               fn->name.c_str(), (long long)dist);
+                                ZydisMnemonicGetString(it->zyinstr.info.mnemonic), fn->name.c_str(), (long long)dist);
                         continue;
                     }
                     vector<uint8_t> short_bytes;
@@ -2601,30 +2591,29 @@ bool obfuscator::widen_short_branches(function_t* fn) {
                         short_bytes.push_back(it->raw_bytes[p]);
                     short_bytes.push_back(0xE3);
                     short_bytes.push_back(0x02);
-                    size_t    idx       = distance(fn->instructions.begin(), it);
-                    int       tgt_iid   = it->relative.target_inst_id;
-                    int       tgt_fid   = it->relative.target_func_id;
-                    int       fid       = it->func_id;
-                    int       orig_iid  = it->inst_id;
+                    size_t idx = distance(fn->instructions.begin(), it);
+                    int tgt_iid = it->relative.target_inst_id;
+                    int tgt_fid = it->relative.target_func_id;
+                    int fid = it->func_id;
+                    int orig_iid = it->inst_id;
                     instruction_t ins_short, ins_skip, ins_long;
                     ins_short.load(fid, short_bytes);
-                    ins_short.inst_id      = orig_iid;
+                    ins_short.inst_id = orig_iid;
                     ins_short.has_relative = false;
-                    ins_short.isjmpcall    = false;
-                    ins_skip.load(fid, { 0xEB, 0x05 });
-                    ins_skip.has_relative  = false;
-                    ins_skip.isjmpcall     = false;
-                    ins_long.load(fid, { 0xE9, 0x00, 0x00, 0x00, 0x00 });
-                    ins_long.has_relative              = true;
-                    ins_long.isjmpcall                 = true;
-                    ins_long.relative.target_inst_id   = tgt_iid;
-                    ins_long.relative.target_func_id   = tgt_fid;
-                    ins_long.relative.offset            = 1;
-                    ins_long.relative.size              = 32;
+                    ins_short.isjmpcall = false;
+                    ins_skip.load(fid, {0xEB, 0x05});
+                    ins_skip.has_relative = false;
+                    ins_skip.isjmpcall = false;
+                    ins_long.load(fid, {0xE9, 0x00, 0x00, 0x00, 0x00});
+                    ins_long.has_relative = true;
+                    ins_long.isjmpcall = true;
+                    ins_long.relative.target_inst_id = tgt_iid;
+                    ins_long.relative.target_func_id = tgt_fid;
+                    ins_long.relative.offset = 1;
+                    ins_long.relative.size = 32;
                     fn->instructions.erase(fn->instructions.begin() + (ptrdiff_t)idx);
-                    instruction_t repl[3] = { move(ins_short), move(ins_skip), move(ins_long) };
-                    fn->instructions.insert(fn->instructions.begin() + (ptrdiff_t)idx,
-                                            make_move_iterator(begin(repl)),
+                    instruction_t repl[3] = {move(ins_short), move(ins_skip), move(ins_long)};
+                    fn->instructions.insert(fn->instructions.begin() + (ptrdiff_t)idx, make_move_iterator(begin(repl)),
                                             make_move_iterator(end(repl)));
                     rebuild_fast_lookup(*fn);
                     it = fn->instructions.begin() + (ptrdiff_t)idx + 2;
@@ -2638,16 +2627,16 @@ bool obfuscator::widen_short_branches(function_t* fn) {
                 any_widened = true;
             }
         }
-        if (!any_widened)
-            return true;
+        if (!any_widened) return true;
     }
-    println("[warn] widen: pass limit (%d) reached in '%s' — proceeding anyway",
-           kMaxPasses, fn->name.c_str());
+    println("[warn] widen: pass limit (%d) reached in '%s' — proceeding anyway", kMaxPasses, fn->name.c_str());
     return true;
 }
+
 bool obfuscator::fixup_all_branches() {
     return true;
 }
+
 bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
     assign_vmoffsets(sec);
     sort(cross_target_offs.begin(), cross_target_offs.end(),
@@ -2656,29 +2645,31 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
          });
     auto write_disp_mem = [](uint8_t* ptr, uint32_t width, int64_t disp) -> bool {
         switch (width) {
-            case 8:  *(int8_t* )ptr = (int8_t )disp; return true;
-            case 16: *(int16_t*)ptr = (int16_t)disp; return true;
-            case 32: *(int32_t*)ptr = (int32_t)disp; return true;
-            default: return false;
+        case 8:
+            *(int8_t*)ptr = (int8_t)disp;
+            return true;
+        case 16:
+            *(int16_t*)ptr = (int16_t)disp;
+            return true;
+        case 32:
+            *(int32_t*)ptr = (int32_t)disp;
+            return true;
+        default:
+            return false;
         }
     };
-    uint8_t* const buf       = pe->buffer()->data();
-    const uint64_t buf_sz64  = pe->buffer()->size();
+    uint8_t* const buf = pe->buffer()->data();
+    const uint64_t buf_sz64 = pe->buffer()->size();
     const uint64_t sec_rva64 = sec->VirtualAddress;
-    if (sec_rva64 >= buf_sz64)
-        return false;
+    if (sec_rva64 >= buf_sz64) return false;
     const uint64_t sec_start = (uint64_t)buf + sec_rva64;
-    const uint64_t sec_end   = sec_start + min<uint64_t>(sec->SizeOfRawData, buf_sz64 - sec_rva64);
+    const uint64_t sec_end = sec_start + min<uint64_t>(sec->SizeOfRawData, buf_sz64 - sec_rva64);
     int patch_fn_idx = 0;
     for (auto& fn : functions) {
-        if (fn.has_jumptables || fn.reloc_base_va == 0 || fn.compacted_size == 0)
-            continue;
-        if (fn.reloc_base_va < sec_start ||
-            fn.reloc_base_va + fn.compacted_size > sec_end)
-            continue;
+        if (fn.has_jumptables || fn.reloc_base_va == 0 || fn.compacted_size == 0) continue;
+        if (fn.reloc_base_va < sec_start || fn.reloc_base_va + fn.compacted_size > sec_end) continue;
         if (patch_fn_idx % 200 == 0) {
-            dbg_log("[dbg] patch_vmcode: fn %d '%s' (%u bytes)\n",
-                   patch_fn_idx, fn.name.c_str(), fn.compacted_size);
+            dbg_log("[dbg] patch_vmcode: fn %d '%s' (%u bytes)\n", patch_fn_idx, fn.name.c_str(), fn.compacted_size);
             fflush(stdout);
         }
         ++patch_fn_idx;
@@ -2691,23 +2682,28 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
 
         for (const auto& cr : fn.compacted_relocs) {
             const uint32_t disp_bytes = cr.rel_size / 8u;
-            if (disp_bytes == 0 ||
-                (uint64_t)cr.code_off + cr.rel_off + disp_bytes > fn.compacted_size)
-                continue;
+            if (disp_bytes == 0 || (uint64_t)cr.code_off + cr.rel_off + disp_bytes > fn.compacted_size) continue;
             const uint64_t ins_va = fn.reloc_base_va + cr.code_off;
             uint8_t* const disp_ptr = dst + cr.code_off + cr.rel_off;
             const bool isjmpcall = (cr.flags & 1u) != 0;
-            const bool has_tid   = (cr.flags & 8u) != 0;
+            const bool has_tid = (cr.flags & 8u) != 0;
             int64_t new_disp = 0;
 
             if (isjmpcall) {
                 if (!has_tid) {
                     uint64_t orig_ea = cr.addr + cr.len;
                     switch (cr.rel_size) {
-                        case 8:  orig_ea += (int64_t)*(const int8_t* )disp_ptr; break;
-                        case 16: orig_ea += (int64_t)*(const int16_t*)disp_ptr; break;
-                        case 32: orig_ea += (int64_t)*(const int32_t*)disp_ptr; break;
-                        default: continue;
+                    case 8:
+                        orig_ea += (int64_t)*(const int8_t*)disp_ptr;
+                        break;
+                    case 16:
+                        orig_ea += (int64_t)*(const int16_t*)disp_ptr;
+                        break;
+                    case 32:
+                        orig_ea += (int64_t)*(const int32_t*)disp_ptr;
+                        break;
+                    default:
+                        continue;
                     }
                     new_disp = (int64_t)(orig_ea - ins_va - cr.len);
                 } else {
@@ -2715,18 +2711,15 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
                     bool tgt_is_first = false;
                     if ((cr.flags & 2u) != 0) {
                         tgt_is_first = (cr.flags & 4u) != 0;
-                        tgt_va = (cr.rel_size == 32 && tgt_is_first)
-                            ? fn.first_runtime_va
-                            : (fn.reloc_base_va + cr.tgt_byte_off);
+                        tgt_va = (cr.rel_size == 32 && tgt_is_first) ? fn.first_runtime_va
+                                                                     : (fn.reloc_base_va + cr.tgt_byte_off);
                     } else {
-                        auto cit = lower_bound(cross_target_offs.begin(), cross_target_offs.end(), cr.ext.inst_id,
-                                               [](const pair<int32_t, cross_target_t>& kv, int32_t id) {
-                                                   return kv.first < id;
-                                               });
+                        auto cit = lower_bound(
+                            cross_target_offs.begin(), cross_target_offs.end(), cr.ext.inst_id,
+                            [](const pair<int32_t, cross_target_t>& kv, int32_t id) { return kv.first < id; });
                         if (cit != cross_target_offs.end() && cit->first == cr.ext.inst_id) {
                             const size_t tfi = find_func_idx(cit->second.func_id);
-                            if (tfi >= functions.size())
-                                continue;
+                            if (tfi >= functions.size()) continue;
                             const auto& tfn = functions[tfi];
                             tgt_is_first = cit->second.is_first;
                             if (cr.rel_size == 32 && tgt_is_first) {
@@ -2738,12 +2731,9 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
                             }
                         } else {
                             const size_t tfi = find_func_idx(cr.ext.func_id);
-                            if (tfi >= functions.size())
-                                continue;
+                            if (tfi >= functions.size()) continue;
                             const auto& tfn = functions[tfi];
-                            if (cr.rel_size == 32 && cr.ext.inst_id == tfn.first_inst_id &&
-                                tfn.first_runtime_va != 0)
-                            {
+                            if (cr.rel_size == 32 && cr.ext.inst_id == tfn.first_inst_id && tfn.first_runtime_va != 0) {
                                 tgt_is_first = true;
                                 tgt_va = tfn.first_runtime_va;
                             } else {
@@ -2756,14 +2746,11 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
                         uint64_t computed_target = ins_va + cr.len + new_disp;
                         if (computed_target < sec_start || computed_target >= sec_end) {
                             println("[patch_vmcode] fn '%s': BAD DISP for non-first tgt: "
-                                   "ins_ra=0x%llX new_disp=%lld computed_target=0x%llX "
-                                   "tgt_ra=0x%llX (fid=%d tid=%d)",
-                                   fn.name.c_str(),
-                                   (unsigned long long)ins_va,
-                                   (long long)new_disp,
-                                   (unsigned long long)computed_target,
-                                   (unsigned long long)tgt_va,
-                                   cr.ext.func_id, cr.ext.inst_id);
+                                    "ins_ra=0x%llX new_disp=%lld computed_target=0x%llX "
+                                    "tgt_ra=0x%llX (fid=%d tid=%d)",
+                                    fn.name.c_str(), (unsigned long long)ins_va, (long long)new_disp,
+                                    (unsigned long long)computed_target, (unsigned long long)tgt_va, cr.ext.func_id,
+                                    cr.ext.inst_id);
                             fflush(stdout);
                         }
                     }
@@ -2782,10 +2769,11 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
     vector<pair<int32_t, cross_target_t>>().swap(cross_target_offs);
     return true;
 }
+
 void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
     auto* nt_hdr = pe->nt();
-    auto* sh     = IMAGE_FIRST_SECTION(nt_hdr);
-    int   nsec   = nt_hdr->FileHeader.NumberOfSections;
+    auto* sh = IMAGE_FIRST_SECTION(nt_hdr);
+    int nsec = nt_hdr->FileHeader.NumberOfSections;
     for (int i = 0; i < nsec; ++i) {
         if (sh[i].SizeOfRawData > 0)
             sh[i].PointerToRawData = sh[i].VirtualAddress;
@@ -2795,48 +2783,42 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
     {
         uint32_t min_sec_va = UINT32_MAX;
         for (int i = 0; i < nsec; ++i)
-            if (sh[i].SizeOfRawData > 0 && sh[i].VirtualAddress < min_sec_va)
-                min_sec_va = sh[i].VirtualAddress;
-        if (min_sec_va != UINT32_MAX &&
-            min_sec_va < nt_hdr->OptionalHeader.SizeOfHeaders)
-        {
-            dbg_log("[dbg] Reducing SizeOfHeaders: 0x%08X → 0x%08X\n",
-                   nt_hdr->OptionalHeader.SizeOfHeaders, min_sec_va);
+            if (sh[i].SizeOfRawData > 0 && sh[i].VirtualAddress < min_sec_va) min_sec_va = sh[i].VirtualAddress;
+        if (min_sec_va != UINT32_MAX && min_sec_va < nt_hdr->OptionalHeader.SizeOfHeaders) {
+            dbg_log("[dbg] Reducing SizeOfHeaders: 0x%08X → 0x%08X\n", nt_hdr->OptionalHeader.SizeOfHeaders,
+                    min_sec_va);
             nt_hdr->OptionalHeader.SizeOfHeaders = min_sec_va;
         }
     }
     {
-        auto* fh  = &nt_hdr->FileHeader;
+        auto* fh = &nt_hdr->FileHeader;
         auto* opt = &nt_hdr->OptionalHeader;
         fh->Characteristics &= ~(uint16_t)0x1000u;
         // Preserve DYNAMIC_BASE (0x0040) and HIGH_ENTROPY_VA (0x0020) for full ASLR
         // on both EXEs and DLLs; clear FORCE_INTEGRITY / NX_COMPAT-conflicts / NO_SEH.
-        constexpr uint16_t kClearDll =
-            0x0080u
-          | 0x4000u
-          | 0x0200u;
+        constexpr uint16_t kClearDll = 0x0080u | 0x4000u | 0x0200u;
         opt->DllCharacteristics &= ~kClearDll;
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_SECURITY) {
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress = 0;
-            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].Size            = 0;
+            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].Size = 0;
         }
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT) {
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT].VirtualAddress = 0;
-            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT].Size            = 0;
+            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT].Size = 0;
         }
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DEBUG) {
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0;
-            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size            = 0;
+            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = 0;
         }
         vector<pair<uint32_t, uint32_t>> zeroed_lc_ranges;
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
             uint32_t lc_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
-            uint32_t lc_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
-            auto*    buf    = pe->buffer()->data();
-            uint32_t bsz    = (uint32_t)pe->buffer()->size();
+            uint32_t lc_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
+            auto* buf = pe->buffer()->data();
+            uint32_t bsz = (uint32_t)pe->buffer()->size();
             if (lc_rva && lc_sz >= 4 && (uint64_t)lc_rva + lc_sz <= bsz) {
                 uint32_t struct_sz = *reinterpret_cast<const uint32_t*>(buf + lc_rva);
-                uint32_t eff_sz    = min(lc_sz, struct_sz ? struct_sz : lc_sz);
+                uint32_t eff_sz = min(lc_sz, struct_sz ? struct_sz : lc_sz);
                 // Preserve SecurityCookie (0x58) so CRT/system cookie checks & relocs remain intact;
                 // zero CFG, XFG, RFG, EHContinuation, SEHandler, and DVRT fields cleanly.
                 auto zero_u64 = [&](size_t off) {
@@ -2890,19 +2872,18 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             // pointing into relocated/poisoned .text function bodies or zeroed LoadConfig slots.
             auto* txt_sec = pe->section(".text");
             uint32_t rel_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
-            uint32_t rel_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
-            auto*    buf     = pe->buffer()->data();
-            uint32_t bsz     = (uint32_t)pe->buffer()->size();
+            uint32_t rel_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+            auto* buf = pe->buffer()->data();
+            uint32_t bsz = (uint32_t)pe->buffer()->size();
             if (txt_sec && rel_rva && rel_sz && (uint64_t)rel_rva + rel_sz <= bsz) {
                 vector<pair<uint32_t, uint32_t>> poisoned = zeroed_lc_ranges;
                 for (const auto& fn : functions) {
-                    if (fn.has_jumptables || fn.offset == (uint32_t)-1 ||
-                        fn.compacted_size == 0 || fn.reloc_base_va == 0)
+                    if (fn.has_jumptables || fn.offset == (uint32_t)-1 || fn.compacted_size == 0 ||
+                        fn.reloc_base_va == 0)
                         continue;
                     uint64_t s64 = (uint64_t)txt_sec->VirtualAddress + fn.offset;
                     uint64_t e64 = s64 + fn.size;
-                    if (e64 <= bsz)
-                        poisoned.emplace_back((uint32_t)s64, (uint32_t)e64);
+                    if (e64 <= bsz) poisoned.emplace_back((uint32_t)s64, (uint32_t)e64);
                 }
                 sort(poisoned.begin(), poisoned.end());
                 vector<pair<uint32_t, uint32_t>> merged_poison;
@@ -2917,21 +2898,17 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                 int neutralized = 0;
                 while (pos + sizeof(IMAGE_BASE_RELOCATION) <= rel_sz) {
                     auto* blk = reinterpret_cast<IMAGE_BASE_RELOCATION*>(buf + rel_rva + pos);
-                    if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
-                        pos + blk->SizeOfBlock > rel_sz)
-                        break;
+                    if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) || pos + blk->SizeOfBlock > rel_sz) break;
                     uint32_t count = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
                     auto* entries = reinterpret_cast<uint16_t*>(blk + 1);
                     for (uint32_t ei = 0; ei < count; ++ei) {
                         uint16_t val = entries[ei];
                         uint16_t typ = val >> 12;
-                        if (typ == IMAGE_REL_BASED_ABSOLUTE)
-                            continue;
+                        if (typ == IMAGE_REL_BASED_ABSOLUTE) continue;
                         uint32_t rva = blk->VirtualAddress + (val & 0x0FFFu);
-                        auto it = upper_bound(merged_poison.begin(), merged_poison.end(), rva,
-                                              [](uint32_t v, const pair<uint32_t, uint32_t>& p) {
-                                                  return v < p.first;
-                                              });
+                        auto it =
+                            upper_bound(merged_poison.begin(), merged_poison.end(), rva,
+                                        [](uint32_t v, const pair<uint32_t, uint32_t>& p) { return v < p.first; });
                         if (it != merged_poison.begin()) {
                             const auto& prev = *(it - 1);
                             if (rva >= prev.first && rva < prev.second) {
@@ -2947,47 +2924,44 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             }
         }
         dbg_log("[dbg] PE headers sanitized:\n");
-        dbg_log("       FileHeader.Characteristics now: 0x%04X (IMAGE_FILE_SYSTEM cleared)\n",
-               fh->Characteristics);
+        dbg_log("       FileHeader.Characteristics now: 0x%04X (IMAGE_FILE_SYSTEM cleared)\n", fh->Characteristics);
         dbg_log("       DllCharacteristics now:         0x%04X (GUARD_CF cleared, ASLR preserved)\n",
-               opt->DllCharacteristics);
+                opt->DllCharacteristics);
         dbg_log("       SizeOfHeaders:                  0x%08X\n", opt->SizeOfHeaders);
         fflush(stdout);
     }
-    auto* txt  = pe->section(".text");
+    auto* txt = pe->section(".text");
     if (!txt) {
         println("[error] emit_trampolines: .text section not found!");
         return;
     }
-    auto*    base       = pe->buffer()->data();
-    uint32_t buf_size   = (uint32_t)pe->buffer()->size();
-    int      n_written  = 0;
-    int      n_skipped  = 0;
+    auto* base = pe->buffer()->data();
+    uint32_t buf_size = (uint32_t)pe->buffer()->size();
+    int n_written = 0;
+    int n_skipped = 0;
     for (const auto& fn : functions) {
-        if (fn.has_jumptables || fn.offset == (uint32_t)-1)
-            continue;
+        if (fn.has_jumptables || fn.offset == (uint32_t)-1) continue;
         if (fn.compacted_size == 0 || fn.reloc_base_va == 0) {
             ++n_skipped;
             continue;
         }
         uint64_t first_reloc = fn.reloc_base_va;
         if (first_reloc < (uint64_t)base) {
-            println("[warn] emit_trampolines: '%s' invalid relocated_address — skipped",
-                   fn.name.c_str());
+            println("[warn] emit_trampolines: '%s' invalid relocated_address — skipped", fn.name.c_str());
             ++n_skipped;
             continue;
         }
         const uint64_t src_rva64 = (uint64_t)txt->VirtualAddress + fn.offset;
         const uint64_t dst_rva64 = first_reloc - (uint64_t)base;
         if (src_rva64 + 5ULL > buf_size) {
-            println("[warn] emit_trampolines: '%s' src_rva=0x%llX out of buffer — skipped",
-                   fn.name.c_str(), (unsigned long long)src_rva64);
+            println("[warn] emit_trampolines: '%s' src_rva=0x%llX out of buffer — skipped", fn.name.c_str(),
+                    (unsigned long long)src_rva64);
             ++n_skipped;
             continue;
         }
         if (dst_rva64 >= buf_size) {
-            println("[warn] emit_trampolines: '%s' dst_rva=0x%llX out of buffer — skipped",
-                   fn.name.c_str(), (unsigned long long)dst_rva64);
+            println("[warn] emit_trampolines: '%s' dst_rva=0x%llX out of buffer — skipped", fn.name.c_str(),
+                    (unsigned long long)dst_rva64);
             ++n_skipped;
             continue;
         }
@@ -3001,15 +2975,13 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
         *(int32_t*)(base + src_rva + 1) = disp;
         ++n_written;
     }
-    dbg_log("[dbg] emit_trampolines: %d trampolines written, %d skipped\n",
-           n_written, n_skipped);
+    dbg_log("[dbg] emit_trampolines: %d trampolines written, %d skipped\n", n_written, n_skipped);
 }
-void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
-                                   PIMAGE_SECTION_HEADER sec_stub)
-{
-    auto*    buf      = pe->buffer()->data();
-    auto*    nt       = pe->nt();
-    auto*    opt      = &nt->OptionalHeader;
+
+void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_stub) {
+    auto* buf = pe->buffer()->data();
+    auto* nt = pe->nt();
+    auto* opt = &nt->OptionalHeader;
     uint32_t buf_size = (uint32_t)pe->buffer()->size();
     if (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE) {
         dbg_log("[dbg] emit_textx_pdata: skipped (NATIVE subsystem — kernel image)\n");
@@ -3017,27 +2989,24 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
     }
     unordered_map<uint32_t, uint32_t> orig_unwind;
     auto* txt = pe->section(".text");
-    if (txt &&
-        opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+    if (txt && opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
         uint32_t old_pdata_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
-        uint32_t old_pdata_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+        uint32_t old_pdata_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
         if (old_pdata_rva && old_pdata_sz && (uint64_t)old_pdata_rva < buf_size) {
             uint32_t n = min<uint32_t>(old_pdata_sz, buf_size - old_pdata_rva) / 12u;
             for (uint32_t i = 0; i < n; ++i) {
                 const uint64_t ent_off = (uint64_t)old_pdata_rva + (uint64_t)i * 12u;
-                if (ent_off + 12ULL > buf_size)
-                    break;
+                if (ent_off + 12ULL > buf_size) break;
                 auto* e = reinterpret_cast<uint32_t*>(buf + ent_off);
                 orig_unwind[e[0]] = e[2];
             }
         }
     }
-    dbg_log("[dbg] emit_textx_pdata: loaded %zu original .pdata entries\n",
-           orig_unwind.size());
+    dbg_log("[dbg] emit_textx_pdata: loaded %zu original .pdata entries\n", orig_unwind.size());
     // Reserve the first 4096 bytes of .rsdata for the polymorphic entry decryptor
     // stub and multi-DLL PEB export resolver so UNWIND_INFO and .pdata never collide.
     constexpr uint32_t kNullUnwindOffset = 4096u;
-    constexpr uint32_t kPdataOffset      = 4104u;
+    constexpr uint32_t kPdataOffset = 4104u;
     const uint64_t null_unwind_rva64 = (uint64_t)sec_stub->VirtualAddress + kNullUnwindOffset;
     if (kNullUnwindOffset + 4u > sec_stub->SizeOfRawData || null_unwind_rva64 + 4ULL > buf_size) {
         println("[warn] emit_textx_pdata: no space for null UNWIND_INFO — skipped");
@@ -3048,25 +3017,27 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
     buf[null_unwind_rva + 1] = 0x00;
     buf[null_unwind_rva + 2] = 0x00;
     buf[null_unwind_rva + 3] = 0x00;
-    struct PdataEntry { uint32_t begin_rva, end_rva, unwind_rva; };
+
+    struct PdataEntry {
+        uint32_t begin_rva, end_rva, unwind_rva;
+    };
+
     vector<PdataEntry> entries;
     entries.reserve(functions.size() + 4096);
     {
         uint32_t old_rva = 0, old_sz = 0;
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
             old_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
-            old_sz  = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+            old_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
         }
         uint32_t orig_count = 0;
         if (old_rva && old_sz && (uint64_t)old_rva < buf_size) {
             uint32_t n = min<uint32_t>(old_sz, buf_size - old_rva) / 12u;
             for (uint32_t i = 0; i < n; ++i) {
                 const uint64_t ent_off = (uint64_t)old_rva + (uint64_t)i * 12u;
-                if (ent_off + 12ULL > buf_size)
-                    break;
+                if (ent_off + 12ULL > buf_size) break;
                 auto* e = reinterpret_cast<uint32_t*>(buf + ent_off);
-                if (e[0] == 0)
-                    continue;
+                if (e[0] == 0) continue;
                 entries.push_back({e[0], e[1], e[2]});
                 ++orig_count;
             }
@@ -3075,23 +3046,20 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
     }
     uint32_t textx_count = 0;
     for (const auto& fn : functions) {
-        if (fn.has_jumptables || fn.compacted_size == 0 || fn.reloc_base_va == 0)
-            continue;
+        if (fn.has_jumptables || fn.compacted_size == 0 || fn.reloc_base_va == 0) continue;
         uint32_t begin_rva = (uint32_t)(fn.reloc_base_va - (uint64_t)buf);
-        uint32_t end_rva   = begin_rva + fn.compacted_size;
-        if (begin_rva < sec_code->VirtualAddress ||
-            end_rva   > sec_code->VirtualAddress + sec_code->SizeOfRawData) continue;
+        uint32_t end_rva = begin_rva + fn.compacted_size;
+        if (begin_rva < sec_code->VirtualAddress || end_rva > sec_code->VirtualAddress + sec_code->SizeOfRawData)
+            continue;
         uint32_t unwind_rva = null_unwind_rva;
         if (txt) {
             auto uit = orig_unwind.find(txt->VirtualAddress + fn.offset);
-            if (uit != orig_unwind.end() && uit->second != 0)
-                unwind_rva = uit->second;
+            if (uit != orig_unwind.end() && uit->second != 0) unwind_rva = uit->second;
         }
         entries.push_back({begin_rva, end_rva, unwind_rva});
         ++textx_count;
     }
-    dbg_log("[dbg] emit_textx_pdata: added %u .textx entries (NULL UNWIND_INFO)\n",
-           textx_count);
+    dbg_log("[dbg] emit_textx_pdata: added %u .textx entries (NULL UNWIND_INFO)\n", textx_count);
     // Emit standalone realistic decoy x64 functions at the tail of .textx and
     // register valid .pdata RUNTIME_FUNCTION entries so static disassemblers
     // (IDA/Ghidra/Binary Ninja) discover convincing cross-calling decoy bodies.
@@ -3106,12 +3074,12 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
             auto& ch = acquire_code_holder();
             x86::Assembler a(&ch);
             asmjit::Label loop_lbl = a.newLabel();
-            asmjit::Label alt_lbl  = a.newLabel();
+            asmjit::Label alt_lbl = a.newLabel();
             asmjit::Label done_lbl = a.newLabel();
 
             uint32_t k1 = decoy_rng() | 1u;
             uint32_t k2 = decoy_rng();
-            uint8_t  r1 = (uint8_t)(1u + (decoy_rng() % 31u));
+            uint8_t r1 = (uint8_t)(1u + (decoy_rng() % 31u));
             uint32_t iters = 8u + (decoy_rng() % 25u);
 
             a.push(x86::rbp);
@@ -3139,11 +3107,11 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
             a.bind(done_lbl);
             if (!decoy_rvas.empty() && (di % 3 == 2)) {
                 // Emit a real relative CALL to an earlier decoy function
-                uint32_t cur_rva  = sec_code->VirtualAddress + cursor;
+                uint32_t cur_rva = sec_code->VirtualAddress + cursor;
                 uint32_t call_off = (uint32_t)ch.textSection()->buffer().size();
-                uint32_t tgt_rva  = decoy_rvas[decoy_rng() % decoy_rvas.size()];
-                int32_t  rel32    = (int32_t)(tgt_rva - (cur_rva + call_off + 5u));
-                uint8_t  call_ins[5] = { 0xE8, 0, 0, 0, 0 };
+                uint32_t tgt_rva = decoy_rvas[decoy_rng() % decoy_rvas.size()];
+                int32_t rel32 = (int32_t)(tgt_rva - (cur_rva + call_off + 5u));
+                uint8_t call_ins[5] = {0xE8, 0, 0, 0, 0};
                 memcpy(call_ins + 1, &rel32, 4);
                 a.embed(call_ins, 5);
             }
@@ -3151,38 +3119,31 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
             a.pop(x86::rbp);
             a.ret();
 
-            if (!ch.textSection())
-                break;
+            if (!ch.textSection()) break;
             const auto& cbuf = ch.textSection()->buffer();
             uint32_t fsz = (uint32_t)cbuf.size();
-            if (fsz == 0 || static_cast<uint64_t>(cursor) + fsz > sec_limit)
-                break;
+            if (fsz == 0 || static_cast<uint64_t>(cursor) + fsz > sec_limit) break;
             const uint64_t begin_rva64 = static_cast<uint64_t>(sec_code->VirtualAddress) + cursor;
-            const uint64_t end_rva64   = begin_rva64 + fsz;
-            if (end_rva64 > buf_size)
-                break;
+            const uint64_t end_rva64 = begin_rva64 + fsz;
+            if (end_rva64 > buf_size) break;
             uint32_t begin_rva = (uint32_t)begin_rva64;
-            uint32_t end_rva   = (uint32_t)end_rva64;
+            uint32_t end_rva = (uint32_t)end_rva64;
             memcpy(buf + begin_rva, cbuf.data(), fsz);
-            entries.push_back({ begin_rva, end_rva, null_unwind_rva });
+            entries.push_back({begin_rva, end_rva, null_unwind_rva});
             decoy_rvas.push_back(begin_rva);
             cursor = (cursor + fsz + 15u) & ~15u;
             ++emitted_decoys;
         }
-        if (cursor > total_size_used)
-            total_size_used = cursor;
-        dbg_log("[dbg] emit_textx_pdata: emitted %d standalone decoy functions\n",
-                emitted_decoys);
+        if (cursor > total_size_used) total_size_used = cursor;
+        dbg_log("[dbg] emit_textx_pdata: emitted %d standalone decoy functions\n", emitted_decoys);
     }
     sort(entries.begin(), entries.end(),
-              [](const PdataEntry& a, const PdataEntry& b) {
-                  return a.begin_rva < b.begin_rva;
-              });
+         [](const PdataEntry& a, const PdataEntry& b) { return a.begin_rva < b.begin_rva; });
     const uint64_t pdata_rva64 = (uint64_t)sec_stub->VirtualAddress + kPdataOffset;
-    const uint64_t stub_raw_avail = (sec_stub->SizeOfRawData > kPdataOffset)
-        ? (sec_stub->SizeOfRawData - kPdataOffset) : 0ULL;
+    const uint64_t stub_raw_avail =
+        (sec_stub->SizeOfRawData > kPdataOffset) ? (sec_stub->SizeOfRawData - kPdataOffset) : 0ULL;
     const uint64_t buf_avail = (pdata_rva64 < buf_size) ? (buf_size - pdata_rva64) : 0ULL;
-    uint32_t max_cap   = (uint32_t)(min(stub_raw_avail, buf_avail) / 12ULL);
+    uint32_t max_cap = (uint32_t)(min(stub_raw_avail, buf_avail) / 12ULL);
     if (max_cap == 0) {
         println("[warn] emit_textx_pdata: no space in .rsdata — skipped");
         return;
@@ -3195,66 +3156,85 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code,
             break;
         }
         auto* p = reinterpret_cast<uint32_t*>(buf + pdata_rva + count * 12);
-        p[0] = e.begin_rva; p[1] = e.end_rva; p[2] = e.unwind_rva;
+        p[0] = e.begin_rva;
+        p[1] = e.end_rva;
+        p[2] = e.unwind_rva;
         ++count;
     }
-    if (count == 0) { println("[warn] emit_textx_pdata: no entries written"); return; }
+    if (count == 0) {
+        println("[warn] emit_textx_pdata: no entries written");
+        return;
+    }
     if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
         opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = pdata_rva;
-        opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size           = count * 12;
+        opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size = count * 12;
     }
     dbg_log("[dbg] emit_textx_pdata: wrote %u merged entries (null_unwind=0x%08X "
-           "pdata=0x%08X cap=%u)\n", count, null_unwind_rva, pdata_rva, max_cap);
+            "pdata=0x%08X cap=%u)\n",
+            count, null_unwind_rva, pdata_rva, max_cap);
     fflush(stdout);
 }
+
 void obfuscator::run_semantic_scan() {
     auto* sec = pe->section(".text");
-    if (!sec)
-        return;
+    if (!sec) return;
     const uint8_t* txt_base = pe->buffer()->data() + sec->VirtualAddress;
     int n_ok = 0, n_crypto = 0, n_skip = 0, n_cfg_large = 0;
-    int total_bbs      = 0;
-    int total_instrs   = 0;
-    int total_loops    = 0;
-    int total_merges   = 0;
-    int total_phi_nodes= 0;
+    int total_bbs = 0;
+    int total_instrs = 0;
+    int total_loops = 0;
+    int total_merges = 0;
+    int total_phi_nodes = 0;
     int total_ssa_defs = 0;
-    int total_consts   = 0;
-    int total_callsites= 0;
+    int total_consts = 0;
+    int total_callsites = 0;
     int fns_with_loops = 0;
+
     struct FnStat {
         string name;
-        uint64_t    rva      = 0;
-        int         blocks   = 0;
-        int         instrs   = 0;
-        int         callees  = 0;
-        int         consts   = 0;
+        uint64_t rva = 0;
+        int blocks = 0;
+        int instrs = 0;
+        int callees = 0;
+        int consts = 0;
     };
+
     vector<FnStat> fn_stats;
     fn_stats.reserve(6);
     auto t_start = chrono::high_resolution_clock::now();
     for (auto& fn : functions) {
-        if (fn.size > 32768) { ++n_skip; ++n_cfg_large; continue; }
-        if (fn.has_jumptables || fn.size < 8) { ++n_skip; continue; }
+        if (fn.size > 32768) {
+            ++n_skip;
+            ++n_cfg_large;
+            continue;
+        }
+        if (fn.has_jumptables || fn.size < 8) {
+            ++n_skip;
+            continue;
+        }
         uint64_t base_rva = (uint64_t)sec->VirtualAddress + fn.offset;
         auto fa = analyze_function_ent8(txt_base + fn.offset, fn.size, base_rva);
-        if (!fa.valid) { ++n_skip; continue; }
-        if ((int)fa.blocks.size() > 2000) { ++n_skip; continue; }
+        if (!fa.valid) {
+            ++n_skip;
+            continue;
+        }
+        if ((int)fa.blocks.size() > 2000) {
+            ++n_skip;
+            continue;
+        }
         if (fa.profile.is_crypto_func) {
-            fn.movobf          = true;
+            fn.movobf = true;
             fn.antidisassembly = true;
             ++n_crypto;
         }
-        if (fa.profile.intensity >= 8 && fa.merge_count > 0)
-            fn.antidisassembly = true;
+        if (fa.profile.intensity >= 8 && fa.merge_count > 0) fn.antidisassembly = true;
         int nb = (int)fa.blocks.size();
-        total_bbs    += nb;
+        total_bbs += nb;
         total_instrs += fa.total_instrs;
-        total_loops  += fa.loop_count;
+        total_loops += fa.loop_count;
         total_consts += fa.crypto_count;
         total_ssa_defs += fa.total_instrs;
-        if (fa.loop_count > 0)
-            ++fns_with_loops;
+        if (fa.loop_count > 0) ++fns_with_loops;
         for (auto& bb : fa.blocks) {
             if ((int)bb.preds.size() >= 2) {
                 ++total_merges;
@@ -3264,76 +3244,65 @@ void obfuscator::run_semantic_scan() {
         int callees = 0;
         for (const auto& pi : fn.pre_insns) {
             DecodedInsn z{};
-            if (fast_decode_insn(txt_base + fn.offset + pi.off_in_fn, pi.len,
-                                 base_rva + pi.off_in_fn, z) &&
+            if (fast_decode_insn(txt_base + fn.offset + pi.off_in_fn, pi.len, base_rva + pi.off_in_fn, z) &&
                 z.info.mnemonic == ZYDIS_MNEMONIC_CALL) {
                 ++callees;
             }
         }
         total_callsites += callees;
         if (fn_stats.size() < 5u || nb > fn_stats.back().blocks) {
-            fn_stats.push_back({ fn.name,
-                                 (uint64_t)sec->VirtualAddress + fn.offset,
-                                 nb, fa.total_instrs, callees, fa.crypto_count });
+            fn_stats.push_back(
+                {fn.name, (uint64_t)sec->VirtualAddress + fn.offset, nb, fa.total_instrs, callees, fa.crypto_count});
             sort(fn_stats.begin(), fn_stats.end(),
                  [](const FnStat& a, const FnStat& b) { return a.blocks > b.blocks; });
-            if (fn_stats.size() > 5u)
-                fn_stats.pop_back();
+            if (fn_stats.size() > 5u) fn_stats.pop_back();
         }
         ++n_ok;
     }
-    auto t_end   = chrono::high_resolution_clock::now();
-    double ms    = chrono::duration<double, milli>(t_end - t_start).count();
+    auto t_end = chrono::high_resolution_clock::now();
+    double ms = chrono::duration<double, milli>(t_end - t_start).count();
     println("\n=== Statistics ===");
-    println("  Functions analysed:     %d",   n_ok);
-    println("  CFG skipped (>32K):     %d",   n_cfg_large);
-    println("  SSA skipped (>2k bb):   %d",   n_skip - n_cfg_large);
+    println("  Functions analysed:     %d", n_ok);
+    println("  CFG skipped (>32K):     %d", n_cfg_large);
+    println("  SSA skipped (>2k bb):   %d", n_skip - n_cfg_large);
     if (n_ok > 0) {
-        println("  Basic blocks:           %-6d (avg %.1f/fn)",
-               total_bbs,    (double)total_bbs    / n_ok);
-        println("  Instructions:           %-6d (avg %.1f/fn)",
-               total_instrs, (double)total_instrs / n_ok);
+        println("  Basic blocks:           %-6d (avg %.1f/fn)", total_bbs, (double)total_bbs / n_ok);
+        println("  Instructions:           %-6d (avg %.1f/fn)", total_instrs, (double)total_instrs / n_ok);
     }
-    println("  Functions with loops:   %d (%.1f%%)",
-           fns_with_loops, n_ok ? 100.0 * fns_with_loops / n_ok : 0.0);
-    println("  Natural loops:          %d",   total_loops);
-    println("  SSA phi nodes:          %d",   total_phi_nodes);
-    println("  SSA definitions:        %d",   total_ssa_defs);
-    println("  Crypto constants:       %d",   total_consts);
-    println("  Call sites:             %d",   total_callsites);
+    println("  Functions with loops:   %d (%.1f%%)", fns_with_loops, n_ok ? 100.0 * fns_with_loops / n_ok : 0.0);
+    println("  Natural loops:          %d", total_loops);
+    println("  SSA phi nodes:          %d", total_phi_nodes);
+    println("  SSA definitions:        %d", total_ssa_defs);
+    println("  Crypto constants:       %d", total_consts);
+    println("  Call sites:             %d", total_callsites);
     println("  Total wall time:        %.2f ms\n", ms);
     println("Top 5 largest functions:");
     for (int i = 0; i < min(5, (int)fn_stats.size()); ++i) {
         auto& fs = fn_stats[i];
-        println("  %-38s  RVA=%08llX  blocks=%-4d  instrs=%-5d  callees=%-3d  consts=%d",
-               fs.name.c_str(), (unsigned long long)fs.rva,
-               fs.blocks, fs.instrs, fs.callees, fs.consts);
+        println("  %-38s  RVA=%08llX  blocks=%-4d  instrs=%-5d  callees=%-3d  consts=%d", fs.name.c_str(),
+                (unsigned long long)fs.rva, fs.blocks, fs.instrs, fs.callees, fs.consts);
     }
     println("");
     // println("[ent8] Analyzed %d / %d functions (%d crypto, %d skipped)",
     //        n_ok, (int)functions.size(), n_crypto, n_skip);
 }
-void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
-                     PIMAGE_SECTION_HEADER sec_keys,
-                     PIMAGE_SECTION_HEADER sec_stub,
+
+void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
                      bool patch_ep) {
     _set_se_translator([](unsigned int code, EXCEPTION_POINTERS* ep) {
         uintptr_t mod_base = (uintptr_t)GetModuleHandleW(nullptr);
-        uintptr_t fault_ip = (ep && ep->ExceptionRecord)
-            ? (uintptr_t)ep->ExceptionRecord->ExceptionAddress : 0;
+        uintptr_t fault_ip = (ep && ep->ExceptionRecord) ? (uintptr_t)ep->ExceptionRecord->ExceptionAddress : 0;
         uintptr_t rel_ip = (fault_ip >= mod_base) ? (fault_ip - mod_base) : fault_ip;
         char buf[128];
-        snprintf(buf, sizeof(buf), "SEH exception (0x%08X @ +0x%llX)",
-                 code, (unsigned long long)rel_ip);
+        snprintf(buf, sizeof(buf), "SEH exception (0x%08X @ +0x%llX)", code, (unsigned long long)rel_ip);
         throw runtime_error(buf);
     });
-    if (!index_reloc_refs())
-        throw runtime_error("couldn't index relative references");
+    if (!index_reloc_refs()) throw runtime_error("couldn't index relative references");
     ndata_seal_rva_ = sec_keys ? (sec_keys->VirtualAddress + PE_NDATA_SEAL_OFFSET) : 0u;
     auto* opt = &pe->nt()->OptionalHeader;
     const bool is_kernel = (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE);
     const size_t cff_instr_limit = is_kernel ? 400u : 600u;
-    const size_t cff_block_limit = is_kernel ? 96u  : 128u;
+    const size_t cff_block_limit = is_kernel ? 96u : 128u;
     const int progress_interval = 100;
     if (is_kernel) {
         dbg_log("[dbg] Kernel binary detected (NATIVE subsystem)\n");
@@ -3347,12 +3316,12 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
     const uint8_t* txt_base = text_sec ? (pe->buffer()->data() + text_sec->VirtualAddress) : nullptr;
     const size_t textx_cap = sec_code ? (size_t)sec_code->SizeOfRawData : 0u;
     const uint32_t original_ep_rva = pe->nt()->OptionalHeader.AddressOfEntryPoint;
-    const bool ep_in_text = text_sec &&
-        original_ep_rva >= text_sec->VirtualAddress &&
-        original_ep_rva <  text_sec->VirtualAddress + text_sec->Misc.VirtualSize;
+    const bool ep_in_text = text_sec && original_ep_rva >= text_sec->VirtualAddress &&
+                            original_ep_rva < text_sec->VirtualAddress + text_sec->Misc.VirtualSize;
     const uint32_t ep_text_off = ep_in_text ? (original_ep_rva - text_sec->VirtualAddress) : 0;
     bool ep_focus_announced = false;
     bool ep_function_found = false;
+
     struct FnWorkStats {
         int cff = 0, opaque = 0, dead = 0, fake_dep = 0, fake_cg = 0, fake_ctrl = 0;
         int reg_pressure = 0, loop_obf = 0, data_corrupt = 0, dead_aa = 0;
@@ -3362,37 +3331,63 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
         int canary = 0, cfi = 0, anti_patch = 0, poly = 0, anti_disasm = 0;
         int push_exp = 0, pop_exp = 0, shuffle = 0, junk_splice = 0, interleave = 0;
         int cmov = 0, div_opaque = 0, adv_opaque = 0, branch_poison = 0;
+
         void add_from(const FnWorkStats& s) {
-            cff += s.cff; opaque += s.opaque; dead += s.dead;
-            fake_dep += s.fake_dep; fake_cg += s.fake_cg; fake_ctrl += s.fake_ctrl;
-            reg_pressure += s.reg_pressure; loop_obf += s.loop_obf;
-            data_corrupt += s.data_corrupt; dead_aa += s.dead_aa;
-            mov += s.mov; add += s.add; sub += s.sub; neg += s.neg;
-            not_ += s.not_; incdec += s.incdec; xor_ += s.xor_;
-            and_ += s.and_; or_ += s.or_; mba += s.mba; vm += s.vm;
-            lea += s.lea; reg_rand += s.reg_rand; junk += s.junk;
-            widen += s.widen; ff += s.ff; mem_fence += s.mem_fence;
-            integrity += s.integrity; timing += s.timing; canary += s.canary;
-            cfi += s.cfi; anti_patch += s.anti_patch; poly += s.poly;
-            anti_disasm += s.anti_disasm; push_exp += s.push_exp;
-            pop_exp += s.pop_exp; shuffle += s.shuffle;
-            junk_splice += s.junk_splice; interleave += s.interleave;
-            cmov += s.cmov; div_opaque += s.div_opaque;
-            adv_opaque += s.adv_opaque; branch_poison += s.branch_poison;
+            cff += s.cff;
+            opaque += s.opaque;
+            dead += s.dead;
+            fake_dep += s.fake_dep;
+            fake_cg += s.fake_cg;
+            fake_ctrl += s.fake_ctrl;
+            reg_pressure += s.reg_pressure;
+            loop_obf += s.loop_obf;
+            data_corrupt += s.data_corrupt;
+            dead_aa += s.dead_aa;
+            mov += s.mov;
+            add += s.add;
+            sub += s.sub;
+            neg += s.neg;
+            not_ += s.not_;
+            incdec += s.incdec;
+            xor_ += s.xor_;
+            and_ += s.and_;
+            or_ += s.or_;
+            mba += s.mba;
+            vm += s.vm;
+            lea += s.lea;
+            reg_rand += s.reg_rand;
+            junk += s.junk;
+            widen += s.widen;
+            ff += s.ff;
+            mem_fence += s.mem_fence;
+            integrity += s.integrity;
+            timing += s.timing;
+            canary += s.canary;
+            cfi += s.cfi;
+            anti_patch += s.anti_patch;
+            poly += s.poly;
+            anti_disasm += s.anti_disasm;
+            push_exp += s.push_exp;
+            pop_exp += s.pop_exp;
+            shuffle += s.shuffle;
+            junk_splice += s.junk_splice;
+            interleave += s.interleave;
+            cmov += s.cmov;
+            div_opaque += s.div_opaque;
+            adv_opaque += s.adv_opaque;
+            branch_poison += s.branch_poison;
         }
     };
+
     FnWorkStats total_stats{};
     int cnt_fns_done = 0;
 
     auto is_targeted_vm_fn = [](const string& nm) -> bool {
-        if (nm == "main" || nm == "wmain" ||
-            nm == "WinMain" || nm == "wWinMain" ||
-            nm == "DllMain" || nm.rfind("ent8_vm_", 0) == 0)
+        if (nm == "main" || nm == "wmain" || nm == "WinMain" || nm == "wWinMain" || nm == "DllMain" ||
+            nm.rfind("ent8_vm_", 0) == 0)
             return true;
-        if (nm.size() >= 6 && nm.compare(nm.size() - 6, 6, "::main") == 0)
-            return true;
-        if (nm.find("4main17h") != string::npos)
-            return true;
+        if (nm.size() >= 6 && nm.compare(nm.size() - 6, 6, "::main") == 0) return true;
+        if (nm.find("4main17h") != string::npos) return true;
         return false;
     };
 
@@ -3401,39 +3396,33 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
     vector<size_t> work_indices;
     work_indices.reserve(functions.size());
     for (size_t fi = 0; fi < functions.size(); ++fi) {
-        if (!functions[fi].has_jumptables && !functions[fi].pre_insns.empty())
-            work_indices.push_back(fi);
+        if (!functions[fi].has_jumptables && !functions[fi].pre_insns.empty()) work_indices.push_back(fi);
     }
 
     auto fn_priority = [&](size_t fi) -> uint64_t {
         const auto& fn = functions[fi];
-        const bool is_ep = ep_in_text &&
-            fn.offset <= ep_text_off && ep_text_off < (fn.offset + fn.size);
+        const bool is_ep = ep_in_text && fn.offset <= ep_text_off && ep_text_off < (fn.offset + fn.size);
         const bool is_tgt = is_ep || is_targeted_vm_fn(fn.name);
         return (is_tgt ? (1ULL << 60) : 0ULL) | (uint64_t)fn.pre_insns.size();
     };
-    sort(work_indices.begin(), work_indices.end(),
-         [&](size_t a, size_t b) { return fn_priority(a) > fn_priority(b); });
+    sort(work_indices.begin(), work_indices.end(), [&](size_t a, size_t b) { return fn_priority(a) > fn_priority(b); });
 
     const size_t total_work = work_indices.size();
     vector<size_t> failed_or_skipped;
     atomic<size_t> next_k{0};
     atomic<uint32_t> approx_consumed{0};
     uint32_t textx_consumed = 0;
-    uint8_t* const textx_base = (sec_code && pe->buffer())
-        ? (pe->buffer()->data() + sec_code->VirtualAddress)
-        : nullptr;
+    uint8_t* const textx_base =
+        (sec_code && pe->buffer()) ? (pe->buffer()->data() + sec_code->VirtualAddress) : nullptr;
     mutex commit_mtx;
 
     auto worker_main = [&]() {
         _set_se_translator([](unsigned int code, EXCEPTION_POINTERS* ep) {
             uintptr_t mod_base = (uintptr_t)GetModuleHandleW(nullptr);
-            uintptr_t fault_ip = (ep && ep->ExceptionRecord)
-                ? (uintptr_t)ep->ExceptionRecord->ExceptionAddress : 0;
+            uintptr_t fault_ip = (ep && ep->ExceptionRecord) ? (uintptr_t)ep->ExceptionRecord->ExceptionAddress : 0;
             uintptr_t rel_ip = (fault_ip >= mod_base) ? (fault_ip - mod_base) : fault_ip;
             char buf[128];
-            snprintf(buf, sizeof(buf), "SEH exception (0x%08X @ +0x%llX)",
-                     code, (unsigned long long)rel_ip);
+            snprintf(buf, sizeof(buf), "SEH exception (0x%08X @ +0x%llX)", code, (unsigned long long)rel_ip);
             throw runtime_error(buf);
         });
 
@@ -3442,22 +3431,20 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
 
         while (true) {
             const size_t k = next_k.fetch_add(1u, memory_order_relaxed);
-            if (k >= total_work)
-                break;
+            if (k >= total_work) break;
 
             const size_t fi = work_indices[k];
             auto func = functions.begin() + (ptrdiff_t)fi;
 
             if (textx_cap > 0 &&
-                (uint64_t)approx_consumed.load(memory_order_relaxed) + func->size + 4096u > (textx_cap * 97u) / 100u)
-            {
+                (uint64_t)approx_consumed.load(memory_order_relaxed) + func->size + 4096u > (textx_cap * 97u) / 100u) {
                 vector<pre_insn_t>().swap(func->pre_insns);
                 lock_guard<mutex> lk(commit_mtx);
                 failed_or_skipped.push_back(fi);
                 continue;
             }
-            const bool budget_light = (textx_cap > 0 &&
-                approx_consumed.load(memory_order_relaxed) >= (textx_cap * 88u) / 100u);
+            const bool budget_light =
+                (textx_cap > 0 && approx_consumed.load(memory_order_relaxed) >= (textx_cap * 88u) / 100u);
 
             const char* phase = "rehydrate";
             if (!rehydrate_function(*func)) {
@@ -3467,49 +3454,49 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
             }
 
             FnWorkStats slot{};
-            int& cnt_cff             = slot.cff;
-            int& cnt_opaque          = slot.opaque;
-            int& cnt_dead            = slot.dead;
-            int& cnt_fake_dep        = slot.fake_dep;
+            int& cnt_cff = slot.cff;
+            int& cnt_opaque = slot.opaque;
+            int& cnt_dead = slot.dead;
+            int& cnt_fake_dep = slot.fake_dep;
             int& cnt_fake_call_graph = slot.fake_cg;
-            int& cnt_fake_ctrl       = slot.fake_ctrl;
-            int& cnt_reg_pressure    = slot.reg_pressure;
-            int& cnt_loop_obf        = slot.loop_obf;
-            int& cnt_data_corrupt    = slot.data_corrupt;
-            int& cnt_dead_aa         = slot.dead_aa;
-            int& cnt_mov             = slot.mov;
-            int& cnt_add             = slot.add;
-            int& cnt_sub             = slot.sub;
-            int& cnt_neg             = slot.neg;
-            int& cnt_not             = slot.not_;
-            int& cnt_incdec          = slot.incdec;
-            int& cnt_xor             = slot.xor_;
-            int& cnt_and             = slot.and_;
-            int& cnt_or              = slot.or_;
-            int& cnt_mba_ops         = slot.mba;
-            int& cnt_vm_ops          = slot.vm;
-            int& cnt_lea             = slot.lea;
-            int& cnt_reg_rand        = slot.reg_rand;
-            int& cnt_junk            = slot.junk;
-            int& cnt_widen           = slot.widen;
-            int& cnt_ff              = slot.ff;
-            int& cnt_mem_fence       = slot.mem_fence;
-            int& cnt_integrity       = slot.integrity;
-            int& cnt_timing          = slot.timing;
-            int& cnt_canary          = slot.canary;
-            int& cnt_cfi             = slot.cfi;
-            int& cnt_anti_patch      = slot.anti_patch;
-            int& cnt_poly_inst       = slot.poly;
-            int& cnt_anti_disasm     = slot.anti_disasm;
-            int& cnt_push_expand     = slot.push_exp;
-            int& cnt_pop_expand      = slot.pop_exp;
-            int& cnt_shuffle         = slot.shuffle;
-            int& cnt_junk_splice     = slot.junk_splice;
-            int& cnt_interleave      = slot.interleave;
-            int& cnt_cmov            = slot.cmov;
+            int& cnt_fake_ctrl = slot.fake_ctrl;
+            int& cnt_reg_pressure = slot.reg_pressure;
+            int& cnt_loop_obf = slot.loop_obf;
+            int& cnt_data_corrupt = slot.data_corrupt;
+            int& cnt_dead_aa = slot.dead_aa;
+            int& cnt_mov = slot.mov;
+            int& cnt_add = slot.add;
+            int& cnt_sub = slot.sub;
+            int& cnt_neg = slot.neg;
+            int& cnt_not = slot.not_;
+            int& cnt_incdec = slot.incdec;
+            int& cnt_xor = slot.xor_;
+            int& cnt_and = slot.and_;
+            int& cnt_or = slot.or_;
+            int& cnt_mba_ops = slot.mba;
+            int& cnt_vm_ops = slot.vm;
+            int& cnt_lea = slot.lea;
+            int& cnt_reg_rand = slot.reg_rand;
+            int& cnt_junk = slot.junk;
+            int& cnt_widen = slot.widen;
+            int& cnt_ff = slot.ff;
+            int& cnt_mem_fence = slot.mem_fence;
+            int& cnt_integrity = slot.integrity;
+            int& cnt_timing = slot.timing;
+            int& cnt_canary = slot.canary;
+            int& cnt_cfi = slot.cfi;
+            int& cnt_anti_patch = slot.anti_patch;
+            int& cnt_poly_inst = slot.poly;
+            int& cnt_anti_disasm = slot.anti_disasm;
+            int& cnt_push_expand = slot.push_exp;
+            int& cnt_pop_expand = slot.pop_exp;
+            int& cnt_shuffle = slot.shuffle;
+            int& cnt_junk_splice = slot.junk_splice;
+            int& cnt_interleave = slot.interleave;
+            int& cnt_cmov = slot.cmov;
             int& cnt_division_opaque = slot.div_opaque;
             int& cnt_advanced_opaque = slot.adv_opaque;
-            int& cnt_branch_poison   = slot.branch_poison;
+            int& cnt_branch_poison = slot.branch_poison;
 
             int ep_block_id = -1, ep_focus_cnt = -1;
             bool ep_found = false;
@@ -3518,10 +3505,9 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
             local_cross.clear();
 
             try {
-                const uint64_t buf_base    = (uint64_t)pe->buffer()->data();
-                const uint64_t fn_va_start = text_sec
-                    ? (buf_base + text_sec->VirtualAddress + func->offset)
-                    : func->instructions.front().runtime_address;
+                const uint64_t buf_base = (uint64_t)pe->buffer()->data();
+                const uint64_t fn_va_start = text_sec ? (buf_base + text_sec->VirtualAddress + func->offset)
+                                                      : func->instructions.front().runtime_address;
 
                 phase = "analysis_lookup";
                 FuncAnalysis local_fa;
@@ -3534,19 +3520,16 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
                         for (auto& ins : func->instructions) {
                             if (ins.runtime_address >= buf_base) {
                                 const InstrInfo* ii = local_fa.get(ins.runtime_address - buf_base);
-                                if (ii)
-                                    ins.block_id = ii->block_id;
+                                if (ii) ins.block_id = ii->block_id;
                             }
                         }
                     }
                 }
                 set_active_fa(fa, func->func_id);
 
-                bool is_ep_function = ep_in_text &&
-                    func->offset <= ep_text_off &&
-                    ep_text_off < (func->offset + func->size);
-                if (is_ep_function)
-                    ep_found = true;
+                bool is_ep_function =
+                    ep_in_text && func->offset <= ep_text_off && ep_text_off < (func->offset + func->size);
+                if (is_ep_function) ep_found = true;
 
                 unordered_set<int> ep_focus_blocks;
                 if (is_ep_function && fa) {
@@ -3564,479 +3547,484 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
                     }
                 }
 
-            const bool targeted_fn = is_ep_function || is_targeted_vm_fn(func->name);
-            bool complex_fn = (fa && (int)fa->blocks.size() > 60) ||
-                              (!targeted_fn && func->instructions.size() > 1500u);
+                const bool targeted_fn = is_ep_function || is_targeted_vm_fn(func->name);
+                bool complex_fn =
+                    (fa && (int)fa->blocks.size() > 60) || (!targeted_fn && func->instructions.size() > 1500u);
 
-            // 1. Control-flow flattening runs first while instruction slots match FuncAnalysis 1:1.
-            phase = "cff";
-            bool allow_cff = func->ctfflattening && !budget_light &&
-                func->instructions.size() < cff_instr_limit &&
-                (!fa || fa->blocks.size() <= cff_block_limit);
-            if (allow_cff) {
-                if (flatten_control_flow(func))
-                    ++cnt_cff;
-            }
+                // 1. Control-flow flattening runs first while instruction slots match FuncAnalysis 1:1.
+                phase = "cff";
+                bool allow_cff = func->ctfflattening && !budget_light && func->instructions.size() < cff_instr_limit &&
+                                 (!fa || fa->blocks.size() <= cff_block_limit);
+                if (allow_cff) {
+                    if (flatten_control_flow(func)) ++cnt_cff;
+                }
 
-            // 2. Targeted function virtualization for C/C++ and Rust main/entry routines.
-            phase = "vm_function";
-            if (func->mutateobf && !complex_fn && is_targeted_vm_fn(func->name)) {
-                if (vm_virtualize_function(func))
-                    ++cnt_vm_ops;
-            }
+                // 2. Targeted function virtualization for C/C++ and Rust main/entry routines.
+                phase = "vm_function";
+                if (func->mutateobf && !complex_fn && is_targeted_vm_fn(func->name)) {
+                    if (vm_virtualize_function(func)) ++cnt_vm_ops;
+                }
 
-            // 3. Opaque-predicate prepass (skipping prolog bytes and basic-block entry heads).
-            phase = "prepass";
-            if (fa && (!budget_light || is_ep_function)) {
-                for (auto ins = func->instructions.begin();
-                     ins != func->instructions.end(); ++ins)
-                {
-                    if (ins->runtime_address == 0)
-                        continue;
-                    if (func->prolog_size > 0 && (ins->runtime_address - fn_va_start) < func->prolog_size)
-                        continue;
-                    const InstrInfo* ii = fa->get(ins->runtime_address - buf_base);
-                    if (!ii || ii->block_id < 0 || ii->block_id >= (int)fa->blocks.size())
-                        continue;
-                    if (ii->rva == fa->blocks[ii->block_id].start_rva)
-                        continue;
-                    if (fa->profile.do_opaque_pred && !ii->dead_in.empty()) {
-                        const bool ep_focus = is_ep_function && ep_focus_blocks.count(ii->block_id) != 0;
-                        if (ep_focus) {
-                            if (insert_opaque_predicate(func, ins, *ii))
-                                ++cnt_opaque;
-                        } else if (complex_fn ? OBF_GATE(18) : OBF_GATE(3)) {
-                            if (insert_opaque_predicate(func, ins, *ii))
-                                ++cnt_opaque;
+                // 3. Opaque-predicate prepass (skipping prolog bytes and basic-block entry heads).
+                phase = "prepass";
+                if (fa && (!budget_light || is_ep_function)) {
+                    for (auto ins = func->instructions.begin(); ins != func->instructions.end(); ++ins) {
+                        if (ins->runtime_address == 0) continue;
+                        if (func->prolog_size > 0 && (ins->runtime_address - fn_va_start) < func->prolog_size) continue;
+                        const InstrInfo* ii = fa->get(ins->runtime_address - buf_base);
+                        if (!ii || ii->block_id < 0 || ii->block_id >= (int)fa->blocks.size()) continue;
+                        if (ii->rva == fa->blocks[ii->block_id].start_rva) continue;
+                        if (fa->profile.do_opaque_pred && !ii->dead_in.empty()) {
+                            const bool ep_focus = is_ep_function && ep_focus_blocks.count(ii->block_id) != 0;
+                            if (ep_focus) {
+                                if (insert_opaque_predicate(func, ins, *ii)) ++cnt_opaque;
+                            } else if (complex_fn ? OBF_GATE(18) : OBF_GATE(3)) {
+                                if (insert_opaque_predicate(func, ins, *ii)) ++cnt_opaque;
+                            }
                         }
                     }
                 }
-            }
 
-            // 4. Single-replacement instruction mutation loop (never stacks replacements on one slot).
-            phase = "mutation_loop";
-            if (!complex_fn) {
-                int fn_vm_sites = 0;
-                const int fn_vm_cap = targeted_fn ? 64 : 6;
-                for (auto ins = func->instructions.begin();
-                     ins != func->instructions.end(); ++ins)
-                {
-                    if (ins->runtime_address == 0)
-                        continue;
-                    if (func->prolog_size > 0 && (ins->runtime_address - fn_va_start) < func->prolog_size)
-                        continue;
+                // 4. Single-replacement instruction mutation loop (never stacks replacements on one slot).
+                phase = "mutation_loop";
+                if (!complex_fn) {
+                    int fn_vm_sites = 0;
+                    const int fn_vm_cap = targeted_fn ? 64 : 6;
+                    for (auto ins = func->instructions.begin(); ins != func->instructions.end(); ++ins) {
+                        if (ins->runtime_address == 0) continue;
+                        if (func->prolog_size > 0 && (ins->runtime_address - fn_va_start) < func->prolog_size) continue;
 
-                    const bool cap_heavy = !targeted_fn && func->instructions.size() > 6000u;
-                    const auto mnem = ins->zyinstr.info.mnemonic;
-                    const bool fragile_point =
-                        mnem == ZYDIS_MNEMONIC_CALL  || mnem == ZYDIS_MNEMONIC_JMP ||
-                        mnem == ZYDIS_MNEMONIC_RET   || mnem == ZYDIS_MNEMONIC_PUSH ||
-                        mnem == ZYDIS_MNEMONIC_POP   || mnem == ZYDIS_MNEMONIC_LEAVE ||
-                        mnem == ZYDIS_MNEMONIC_ENTER;
-                    const InstrInfo* ii = fa ? fa->get(ins->runtime_address - buf_base) : nullptr;
-                    const bool is_block_head = (ii && ii->block_id >= 0 &&
-                                                ii->block_id < (int)fa->blocks.size() &&
-                                                ii->rva == fa->blocks[ii->block_id].start_rva);
+                        const bool cap_heavy = !targeted_fn && func->instructions.size() > 6000u;
+                        const auto mnem = ins->zyinstr.info.mnemonic;
+                        const bool fragile_point = mnem == ZYDIS_MNEMONIC_CALL || mnem == ZYDIS_MNEMONIC_JMP ||
+                                                   mnem == ZYDIS_MNEMONIC_RET || mnem == ZYDIS_MNEMONIC_PUSH ||
+                                                   mnem == ZYDIS_MNEMONIC_POP || mnem == ZYDIS_MNEMONIC_LEAVE ||
+                                                   mnem == ZYDIS_MNEMONIC_ENTER;
+                        const InstrInfo* ii = fa ? fa->get(ins->runtime_address - buf_base) : nullptr;
+                        const bool is_block_head = (ii && ii->block_id >= 0 && ii->block_id < (int)fa->blocks.size() &&
+                                                    ii->rva == fa->blocks[ii->block_id].start_rva);
 
-                    // At most one insert-before gadget per original non-head instruction.
-                    bool inserted_before = false;
-                    if (!budget_light && !cap_heavy && !is_block_head && !fragile_point) {
-                        if (!inserted_before && func->antidisassembly && !ins->isjmpcall &&
-                            ins->raw_bytes[0] == 0xFF && mangle_ff(func, ins)) {
-                            ++cnt_ff; inserted_before = true;
-                        }
-                        if (!inserted_before && func->mutateobf && OBF_GATE(14) &&
-                            polymorphic_instruction(func, ins)) {
-                            ++cnt_poly_inst; inserted_before = true;
-                        }
-                        if (!inserted_before && func->antidisassembly && OBF_GATE(8) &&
-                            insert_memory_fence(func, ins)) {
-                            ++cnt_mem_fence; inserted_before = true;
-                        }
-                        if (!inserted_before && func->antidisassembly && OBF_GATE(7) &&
-                            splice_junk(func, ins)) {
-                            ++cnt_junk_splice; inserted_before = true;
-                        }
-                        if (!inserted_before && func->antidisassembly && OBF_GATE(14) &&
-                            widen_cf_noise(func, ins)) {
-                            ++cnt_widen; inserted_before = true;
-                        }
-                        if (!inserted_before && func->antidisassembly && OBF_GATE(22) &&
-                            interleave_instructions(func, ins)) {
-                            ++cnt_interleave; inserted_before = true;
-                        }
-                        if (!inserted_before && func->mutateobf && OBF_GATE(24) &&
-                            transform_to_cmov(func, ins)) {
-                            ++cnt_cmov; inserted_before = true;
-                        }
-                        if (!inserted_before && fa && ii) {
-                            const int fn_tamper_cnt =
-                                slot.integrity + slot.canary + slot.cfi +
-                                slot.anti_patch + slot.data_corrupt;
-                            const int fn_tamper_cap = is_kernel ? 1 : (targeted_fn ? 4 : 2);
-                            const bool allow_tamper = func->antidisassembly && (fn_tamper_cnt < fn_tamper_cap);
-                            const bool g_int = is_kernel ? OBF_GATE(48) : (targeted_fn ? OBF_GATE(8)  : OBF_GATE(14));
-                            const bool g_can = is_kernel ? OBF_GATE(56) : (targeted_fn ? OBF_GATE(10) : OBF_GATE(18));
-                            const bool g_cfi = is_kernel ? OBF_GATE(56) : (targeted_fn ? OBF_GATE(10) : OBF_GATE(18));
-                            const bool g_pat = is_kernel ? OBF_GATE(48) : (targeted_fn ? OBF_GATE(8)  : OBF_GATE(16));
-                            const bool g_cor = is_kernel ? OBF_GATE(64) : (targeted_fn ? OBF_GATE(12) : OBF_GATE(20));
+                        // At most one insert-before gadget per original non-head instruction.
+                        bool inserted_before = false;
+                        if (!budget_light && !cap_heavy && !is_block_head && !fragile_point) {
+                            if (!inserted_before && func->antidisassembly && !ins->isjmpcall &&
+                                ins->raw_bytes[0] == 0xFF && mangle_ff(func, ins)) {
+                                ++cnt_ff;
+                                inserted_before = true;
+                            }
+                            if (!inserted_before && func->mutateobf && OBF_GATE(14) &&
+                                polymorphic_instruction(func, ins)) {
+                                ++cnt_poly_inst;
+                                inserted_before = true;
+                            }
+                            if (!inserted_before && func->antidisassembly && OBF_GATE(8) &&
+                                insert_memory_fence(func, ins)) {
+                                ++cnt_mem_fence;
+                                inserted_before = true;
+                            }
+                            if (!inserted_before && func->antidisassembly && OBF_GATE(7) && splice_junk(func, ins)) {
+                                ++cnt_junk_splice;
+                                inserted_before = true;
+                            }
+                            if (!inserted_before && func->antidisassembly && OBF_GATE(14) &&
+                                widen_cf_noise(func, ins)) {
+                                ++cnt_widen;
+                                inserted_before = true;
+                            }
+                            if (!inserted_before && func->antidisassembly && OBF_GATE(22) &&
+                                interleave_instructions(func, ins)) {
+                                ++cnt_interleave;
+                                inserted_before = true;
+                            }
+                            if (!inserted_before && func->mutateobf && OBF_GATE(24) && transform_to_cmov(func, ins)) {
+                                ++cnt_cmov;
+                                inserted_before = true;
+                            }
+                            if (!inserted_before && fa && ii) {
+                                const int fn_tamper_cnt =
+                                    slot.integrity + slot.canary + slot.cfi + slot.anti_patch + slot.data_corrupt;
+                                const int fn_tamper_cap = is_kernel ? 1 : (targeted_fn ? 4 : 2);
+                                const bool allow_tamper = func->antidisassembly && (fn_tamper_cnt < fn_tamper_cap);
+                                const bool g_int =
+                                    is_kernel ? OBF_GATE(48) : (targeted_fn ? OBF_GATE(8) : OBF_GATE(14));
+                                const bool g_can =
+                                    is_kernel ? OBF_GATE(56) : (targeted_fn ? OBF_GATE(10) : OBF_GATE(18));
+                                const bool g_cfi =
+                                    is_kernel ? OBF_GATE(56) : (targeted_fn ? OBF_GATE(10) : OBF_GATE(18));
+                                const bool g_pat =
+                                    is_kernel ? OBF_GATE(48) : (targeted_fn ? OBF_GATE(8) : OBF_GATE(16));
+                                const bool g_cor =
+                                    is_kernel ? OBF_GATE(64) : (targeted_fn ? OBF_GATE(12) : OBF_GATE(20));
 
-                            const bool need_fn_guard = !is_kernel && !budget_light && (fn_tamper_cnt == 0) && !ii->is_loop_body;
-                            if (need_fn_guard && allow_tamper) {
-                                if ((ent8_rand32() % 2u) == 0u) {
-                                    if (inject_code_integrity_check(func, ins, *ii)) {
-                                        ++cnt_integrity; inserted_before = true;
-                                    } else if (insert_anti_patch_trap(func, ins, *ii)) {
-                                        ++cnt_anti_patch; inserted_before = true;
-                                    }
-                                } else {
-                                    if (insert_anti_patch_trap(func, ins, *ii)) {
-                                        ++cnt_anti_patch; inserted_before = true;
-                                    } else if (inject_code_integrity_check(func, ins, *ii)) {
-                                        ++cnt_integrity; inserted_before = true;
+                                const bool need_fn_guard =
+                                    !is_kernel && !budget_light && (fn_tamper_cnt == 0) && !ii->is_loop_body;
+                                if (need_fn_guard && allow_tamper) {
+                                    if ((ent8_rand32() % 2u) == 0u) {
+                                        if (inject_code_integrity_check(func, ins, *ii)) {
+                                            ++cnt_integrity;
+                                            inserted_before = true;
+                                        } else if (insert_anti_patch_trap(func, ins, *ii)) {
+                                            ++cnt_anti_patch;
+                                            inserted_before = true;
+                                        }
+                                    } else {
+                                        if (insert_anti_patch_trap(func, ins, *ii)) {
+                                            ++cnt_anti_patch;
+                                            inserted_before = true;
+                                        } else if (inject_code_integrity_check(func, ins, *ii)) {
+                                            ++cnt_integrity;
+                                            inserted_before = true;
+                                        }
                                     }
                                 }
-                            }
-                            if (!inserted_before && func->antidisassembly && OBF_GATE(8) && inject_garbage_junk(func, ins, *ii)) {
-                                ++cnt_junk; inserted_before = true;
-                            } else if (func->antidisassembly && OBF_GATE(8) && inject_register_confusion(func, ins, *ii)) {
-                                ++cnt_anti_disasm; inserted_before = true;
-                            } else if (func->antidisassembly && OBF_GATE(8) && inject_fake_control_flow(func, ins, *ii)) {
-                                ++cnt_fake_ctrl; inserted_before = true;
-                            } else if (func->mutateobf && OBF_GATE(35) && inject_dead_code(func, ins, *ii)) {
-                                ++cnt_dead; inserted_before = true;
-                            } else if (func->mutateobf && OBF_GATE(25) && obfuscate_loop_instr(func, ins, *ii)) {
-                                ++cnt_loop_obf; inserted_before = true;
-                            } else if (allow_tamper && g_int && inject_code_integrity_check(func, ins, *ii)) {
-                                ++cnt_integrity; inserted_before = true;
-                            } else if (func->antidisassembly && OBF_GATE(22) && insert_timing_check(func, ins, *ii)) {
-                                ++cnt_timing; inserted_before = true;
-                            } else if (allow_tamper && g_can && insert_stack_canary(func, ins, *ii)) {
-                                ++cnt_canary; inserted_before = true;
-                            } else if (allow_tamper && g_cfi && insert_control_flow_guard(func, ins, *ii)) {
-                                ++cnt_cfi; inserted_before = true;
-                            } else if (allow_tamper && g_pat && insert_anti_patch_trap(func, ins, *ii)) {
-                                ++cnt_anti_patch; inserted_before = true;
-                            } else if (allow_tamper && g_cor && insert_data_corruption_trap(func, ins, *ii)) {
-                                ++cnt_data_corrupt; inserted_before = true;
-                            } else if (func->mutateobf && OBF_GATE(30) && inject_fake_dependency(func, ins, *ii)) {
-                                ++cnt_fake_dep; inserted_before = true;
-                            } else if (func->antidisassembly && OBF_GATE(30) && inject_fake_control_dependence(func, ins, *ii)) {
-                                ++cnt_fake_dep; inserted_before = true;
-                            } else if (func->mutateobf && OBF_GATE(35) && manipulate_register_pressure(func, ins, *ii)) {
-                                ++cnt_reg_pressure; inserted_before = true;
-                            } else if (func->mutateobf && OBF_GATE(22) && insert_dead_code_anti_analysis(func, ins, *ii)) {
-                                ++cnt_dead_aa; inserted_before = true;
-                            } else if (func->mutateobf && OBF_GATE(25) && insert_division_opaque(func, ins, *ii)) {
-                                ++cnt_division_opaque; inserted_before = true;
-                            } else if (func->mutateobf && OBF_GATE(28) && insert_advanced_opaque(func, ins, *ii)) {
-                                ++cnt_advanced_opaque; inserted_before = true;
-                            } else if (func->antidisassembly && OBF_GATE(32) && insert_branch_predictor_poison(func, ins, *ii)) {
-                                ++cnt_branch_poison; inserted_before = true;
+                                if (!inserted_before && func->antidisassembly && OBF_GATE(8) &&
+                                    inject_garbage_junk(func, ins, *ii)) {
+                                    ++cnt_junk;
+                                    inserted_before = true;
+                                } else if (func->antidisassembly && OBF_GATE(8) &&
+                                           inject_register_confusion(func, ins, *ii)) {
+                                    ++cnt_anti_disasm;
+                                    inserted_before = true;
+                                } else if (func->antidisassembly && OBF_GATE(8) &&
+                                           inject_fake_control_flow(func, ins, *ii)) {
+                                    ++cnt_fake_ctrl;
+                                    inserted_before = true;
+                                } else if (func->mutateobf && OBF_GATE(35) && inject_dead_code(func, ins, *ii)) {
+                                    ++cnt_dead;
+                                    inserted_before = true;
+                                } else if (func->mutateobf && OBF_GATE(25) && obfuscate_loop_instr(func, ins, *ii)) {
+                                    ++cnt_loop_obf;
+                                    inserted_before = true;
+                                } else if (allow_tamper && g_int && inject_code_integrity_check(func, ins, *ii)) {
+                                    ++cnt_integrity;
+                                    inserted_before = true;
+                                } else if (func->antidisassembly && OBF_GATE(22) &&
+                                           insert_timing_check(func, ins, *ii)) {
+                                    ++cnt_timing;
+                                    inserted_before = true;
+                                } else if (allow_tamper && g_can && insert_stack_canary(func, ins, *ii)) {
+                                    ++cnt_canary;
+                                    inserted_before = true;
+                                } else if (allow_tamper && g_cfi && insert_control_flow_guard(func, ins, *ii)) {
+                                    ++cnt_cfi;
+                                    inserted_before = true;
+                                } else if (allow_tamper && g_pat && insert_anti_patch_trap(func, ins, *ii)) {
+                                    ++cnt_anti_patch;
+                                    inserted_before = true;
+                                } else if (allow_tamper && g_cor && insert_data_corruption_trap(func, ins, *ii)) {
+                                    ++cnt_data_corrupt;
+                                    inserted_before = true;
+                                } else if (func->mutateobf && OBF_GATE(30) && inject_fake_dependency(func, ins, *ii)) {
+                                    ++cnt_fake_dep;
+                                    inserted_before = true;
+                                } else if (func->antidisassembly && OBF_GATE(30) &&
+                                           inject_fake_control_dependence(func, ins, *ii)) {
+                                    ++cnt_fake_dep;
+                                    inserted_before = true;
+                                } else if (func->mutateobf && OBF_GATE(35) &&
+                                           manipulate_register_pressure(func, ins, *ii)) {
+                                    ++cnt_reg_pressure;
+                                    inserted_before = true;
+                                } else if (func->mutateobf && OBF_GATE(22) &&
+                                           insert_dead_code_anti_analysis(func, ins, *ii)) {
+                                    ++cnt_dead_aa;
+                                    inserted_before = true;
+                                } else if (func->mutateobf && OBF_GATE(25) && insert_division_opaque(func, ins, *ii)) {
+                                    ++cnt_division_opaque;
+                                    inserted_before = true;
+                                } else if (func->mutateobf && OBF_GATE(28) && insert_advanced_opaque(func, ins, *ii)) {
+                                    ++cnt_advanced_opaque;
+                                    inserted_before = true;
+                                } else if (func->antidisassembly && OBF_GATE(32) &&
+                                           insert_branch_predictor_poison(func, ins, *ii)) {
+                                    ++cnt_branch_poison;
+                                    inserted_before = true;
+                                }
                             }
                         }
-                    }
 
-                    // At most one instruction-replacement or expansion pass per original instruction.
-                    if (!budget_light && func->mutateobf && !func->is_virtualized &&
-                        fn_vm_sites < fn_vm_cap && OBF_GATE(12)) {
-                        if (vm_virtualize_sequence(func, ins)) {
-                            ++cnt_vm_ops;
-                            ++fn_vm_sites;
-                            continue;
+                        // At most one instruction-replacement or expansion pass per original instruction.
+                        if (!budget_light && func->mutateobf && !func->is_virtualized && fn_vm_sites < fn_vm_cap &&
+                            OBF_GATE(12)) {
+                            if (vm_virtualize_sequence(func, ins)) {
+                                ++cnt_vm_ops;
+                                ++fn_vm_sites;
+                                continue;
+                            }
                         }
-                    }
-                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_PUSH && OBF_GATE(3)) {
-                        if (mangle_push(func, ins)) {
-                            ++cnt_push_expand;
-                            continue;
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_PUSH && OBF_GATE(3)) {
+                            if (mangle_push(func, ins)) {
+                                ++cnt_push_expand;
+                                continue;
+                            }
                         }
-                    }
-                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_POP && OBF_GATE(3)) {
-                        if (mangle_pop(func, ins)) {
-                            ++cnt_pop_expand;
-                            continue;
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_POP && OBF_GATE(3)) {
+                            if (mangle_pop(func, ins)) {
+                                ++cnt_pop_expand;
+                                continue;
+                            }
                         }
-                    }
-                    if (func->movobf && mnem == ZYDIS_MNEMONIC_MOV && OBF_GATE(2)) {
-                        if (mangle_mov(func, ins)) {
-                            ++cnt_mov;
-                            continue;
+                        if (func->movobf && mnem == ZYDIS_MNEMONIC_MOV && OBF_GATE(2)) {
+                            if (mangle_mov(func, ins)) {
+                                ++cnt_mov;
+                                continue;
+                            }
                         }
-                    }
-                    if (func->leaobf && mnem == ZYDIS_MNEMONIC_LEA && OBF_GATE(2)) {
-                        if (mangle_lea(func, ins)) {
-                            ++cnt_lea;
-                            continue;
+                        if (func->leaobf && mnem == ZYDIS_MNEMONIC_LEA && OBF_GATE(2)) {
+                            if (mangle_lea(func, ins)) {
+                                ++cnt_lea;
+                                continue;
+                            }
                         }
-                    }
-                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_ADD) {
-                        if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
-                            if (mba_mutate_add(func, ins)) {
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_ADD) {
+                            if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                                if (mba_mutate_add(func, ins)) {
+                                    ++cnt_mba_ops;
+                                    continue;
+                                }
+                            }
+                            if (OBF_GATE(2) && mangle_add(func, ins)) {
+                                ++cnt_add;
+                                continue;
+                            }
+                        }
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_SUB) {
+                            if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                                if (mba_mutate_sub(func, ins)) {
+                                    ++cnt_mba_ops;
+                                    continue;
+                                }
+                            }
+                            if (OBF_GATE(2) && mangle_sub(func, ins)) {
+                                ++cnt_sub;
+                                continue;
+                            }
+                        }
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_XOR) {
+                            if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                                if (mba_mutate_xor(func, ins)) {
+                                    ++cnt_mba_ops;
+                                    continue;
+                                }
+                            }
+                            if (OBF_GATE(2) && mangle_xor(func, ins)) {
+                                ++cnt_xor;
+                                continue;
+                            }
+                        }
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_AND) {
+                            if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                                if (mba_mutate_and(func, ins)) {
+                                    ++cnt_mba_ops;
+                                    continue;
+                                }
+                            }
+                            if (OBF_GATE(2) && mangle_and(func, ins)) {
+                                ++cnt_and;
+                                continue;
+                            }
+                        }
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_OR) {
+                            if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                                if (mba_mutate_or(func, ins)) {
+                                    ++cnt_mba_ops;
+                                    continue;
+                                }
+                            }
+                            if (OBF_GATE(2) && mangle_or(func, ins)) {
+                                ++cnt_or;
+                                continue;
+                            }
+                        }
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_IMUL && OBF_GATE(2)) {
+                            if (mba_mutate_imul(func, ins)) {
                                 ++cnt_mba_ops;
                                 continue;
                             }
                         }
-                        if (OBF_GATE(2) && mangle_add(func, ins)) {
-                            ++cnt_add;
-                            continue;
-                        }
-                    }
-                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_SUB) {
-                        if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
-                            if (mba_mutate_sub(func, ins)) {
-                                ++cnt_mba_ops;
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_NEG && OBF_GATE(2)) {
+                            if (mangle_neg(func, ins)) {
+                                ++cnt_neg;
                                 continue;
                             }
                         }
-                        if (OBF_GATE(2) && mangle_sub(func, ins)) {
-                            ++cnt_sub;
-                            continue;
-                        }
-                    }
-                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_XOR) {
-                        if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
-                            if (mba_mutate_xor(func, ins)) {
-                                ++cnt_mba_ops;
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_NOT && OBF_GATE(2)) {
+                            if (mangle_not(func, ins)) {
+                                ++cnt_not;
                                 continue;
                             }
                         }
-                        if (OBF_GATE(2) && mangle_xor(func, ins)) {
-                            ++cnt_xor;
-                            continue;
-                        }
-                    }
-                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_AND) {
-                        if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
-                            if (mba_mutate_and(func, ins)) {
-                                ++cnt_mba_ops;
+                        if (func->mutateobf && (mnem == ZYDIS_MNEMONIC_INC || mnem == ZYDIS_MNEMONIC_DEC) &&
+                            OBF_GATE(2)) {
+                            if (mangle_incdec(func, ins)) {
+                                ++cnt_incdec;
                                 continue;
                             }
-                        }
-                        if (OBF_GATE(2) && mangle_and(func, ins)) {
-                            ++cnt_and;
-                            continue;
-                        }
-                    }
-                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_OR) {
-                        if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
-                            if (mba_mutate_or(func, ins)) {
-                                ++cnt_mba_ops;
-                                continue;
-                            }
-                        }
-                        if (OBF_GATE(2) && mangle_or(func, ins)) {
-                            ++cnt_or;
-                            continue;
-                        }
-                    }
-                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_IMUL && OBF_GATE(2)) {
-                        if (mba_mutate_imul(func, ins)) {
-                            ++cnt_mba_ops;
-                            continue;
-                        }
-                    }
-                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_NEG && OBF_GATE(2)) {
-                        if (mangle_neg(func, ins)) {
-                            ++cnt_neg;
-                            continue;
-                        }
-                    }
-                    if (func->mutateobf && mnem == ZYDIS_MNEMONIC_NOT && OBF_GATE(2)) {
-                        if (mangle_not(func, ins)) {
-                            ++cnt_not;
-                            continue;
-                        }
-                    }
-                    if (func->mutateobf &&
-                        (mnem == ZYDIS_MNEMONIC_INC || mnem == ZYDIS_MNEMONIC_DEC) &&
-                        OBF_GATE(2))
-                    {
-                        if (mangle_incdec(func, ins)) {
-                            ++cnt_incdec;
-                            continue;
                         }
                     }
                 }
-            }
 
-            // 5. ABI-safe dead-register operand substitution on remaining untouched instructions.
-            phase = "reg_randomize";
-            if (func->mutateobf && !complex_fn) {
-                if (randomize_register_usage(func, fa))
-                    ++cnt_reg_rand;
-            }
+                // 5. ABI-safe dead-register operand substitution on remaining untouched instructions.
+                phase = "reg_randomize";
+                if (func->mutateobf && !complex_fn) {
+                    if (randomize_register_usage(func, fa)) ++cnt_reg_rand;
+                }
 
-            // 6. Unreachable fake call-graph tail island.
-            phase = "fake_call_graph";
-            if (fa && func->mutateobf && !complex_fn && !budget_light) {
-                if (inject_fake_call_graph(func))
-                    ++cnt_fake_call_graph;
-            }
+                // 6. Unreachable fake call-graph tail island.
+                phase = "fake_call_graph";
+                if (fa && func->mutateobf && !complex_fn && !budget_light) {
+                    if (inject_fake_call_graph(func)) ++cnt_fake_call_graph;
+                }
 
-            // 7. Reorder basic-block chains inside active_fa lifetime.
-            phase = "shuffle";
-            if (!func->has_jumptables && func->instructions.size() < 8000) {
-                if (shuffle_basic_blocks(func, fa))
-                    ++cnt_shuffle;
-            }
-            set_active_fa(nullptr, -1);
+                // 7. Reorder basic-block chains inside active_fa lifetime.
+                phase = "shuffle";
+                if (!func->has_jumptables && func->instructions.size() < 8000) {
+                    if (shuffle_basic_blocks(func, fa)) ++cnt_shuffle;
+                }
+                set_active_fa(nullptr, -1);
 
-            // 8. Build intra-function LUT and widen rel8 branches in a single pass.
-            phase = "widen_branches";
+                // 8. Build intra-function LUT and widen rel8 branches in a single pass.
+                phase = "widen_branches";
+                {
+                    rebuild_fast_lookup(*func);
+                    if (!widen_short_branches(&*func)) throw runtime_error("widen_short_branches failed");
+                }
+
+                // 9. Weaken aligned-memory SIMD instructions to unaligned variants so
+                // obfuscation-induced stack-frame deltas cannot fault on 8-mod-16 frames.
+                phase = "simd_normalize";
+                for (auto& ins : func->instructions) {
+                    if (ins.zyinstr.info.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY) continue;
+                    const auto mn = ins.zyinstr.info.mnemonic;
+                    const bool is_simd_align = mn == ZYDIS_MNEMONIC_MOVAPS || mn == ZYDIS_MNEMONIC_MOVAPD ||
+                                               mn == ZYDIS_MNEMONIC_MOVDQA || mn == ZYDIS_MNEMONIC_MOVNTPS ||
+                                               mn == ZYDIS_MNEMONIC_MOVNTPD || mn == ZYDIS_MNEMONIC_MOVNTDQ;
+                    if (!is_simd_align) continue;
+                    if (ins.zyinstr.operands[0].type != ZYDIS_OPERAND_TYPE_MEMORY &&
+                        ins.zyinstr.operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY)
+                        continue;
+                    size_t pos = 0;
+                    int pos_66 = -1;
+                    while (pos + 2 < ins.raw_bytes.size()) {
+                        const uint8_t b = ins.raw_bytes[pos];
+                        if (b == 0x66) {
+                            pos_66 = (int)pos;
+                            ++pos;
+                        } else if (b == 0x26 || b == 0x2E || b == 0x36 || b == 0x3E || b == 0x64 || b == 0x65 ||
+                                   b == 0x67 || b == 0xF0 || b == 0xF2 || b == 0xF3 || (b & 0xF0u) == 0x40u) {
+                            ++pos;
+                        } else {
+                            break;
+                        }
+                    }
+                    if (pos + 2 >= ins.raw_bytes.size() || ins.raw_bytes[pos] != 0x0F) continue;
+                    const uint8_t op = ins.raw_bytes[pos + 1];
+                    bool changed = false;
+                    if ((mn == ZYDIS_MNEMONIC_MOVAPS || mn == ZYDIS_MNEMONIC_MOVAPD) && (op == 0x28 || op == 0x29)) {
+                        ins.raw_bytes[pos + 1] = (op == 0x28) ? 0x10 : 0x11;
+                        changed = true;
+                    } else if ((mn == ZYDIS_MNEMONIC_MOVNTPS || mn == ZYDIS_MNEMONIC_MOVNTPD) && op == 0x2B) {
+                        ins.raw_bytes[pos + 1] = 0x11;
+                        changed = true;
+                    } else if (mn == ZYDIS_MNEMONIC_MOVDQA && pos_66 != -1 && (op == 0x6F || op == 0x7F)) {
+                        ins.raw_bytes[(size_t)pos_66] = 0xF3;
+                        changed = true;
+                    } else if (mn == ZYDIS_MNEMONIC_MOVNTDQ && pos_66 != -1 && op == 0xE7) {
+                        ins.raw_bytes[(size_t)pos_66] = 0xF3;
+                        ins.raw_bytes[pos + 1] = 0x7F;
+                        changed = true;
+                    }
+                    if (changed) {
+                        const int saved_bid = ins.block_id;
+                        const auto saved_rel = ins.relative;
+                        const uint64_t saved_loc = ins.location_of_data;
+                        const uint64_t saved_ra = ins.runtime_address;
+                        const uint64_t saved_re = ins.relocated_address;
+                        const bool saved_first = ins.is_first_instruction;
+                        const bool saved_relflag = ins.has_relative;
+                        const bool saved_jc = ins.isjmpcall;
+                        ins.reload();
+                        ins.block_id = saved_bid;
+                        ins.relative = saved_rel;
+                        ins.location_of_data = saved_loc;
+                        ins.runtime_address = saved_ra;
+                        ins.relocated_address = saved_re;
+                        ins.is_first_instruction = saved_first;
+                        ins.has_relative = saved_relflag;
+                        ins.isjmpcall = saved_jc;
+                    }
+                }
+
+                // 10. Serialize finalized machine bytes and free instruction_t memory immediately.
+                phase = "compact";
+                compact_function(*func, local_cross);
+            } catch (const exception& ex) {
+                set_active_fa(nullptr, -1);
+                vector<pre_insn_t>().swap(func->pre_insns);
+                vector<instruction_t>().swap(func->instructions);
+                vector<uint8_t>().swap(func->compacted_code);
+                vector<compact_reloc_t>().swap(func->compacted_relocs);
+                vector<pair<int32_t, uint32_t>>().swap(func->fast_inst_lut);
+                func->compacted_size = 0;
+                func->reloc_base_va = 0;
+                failed = true;
+                fail_phase = phase;
+                fail_msg = ex.what();
+            } catch (...) {
+                set_active_fa(nullptr, -1);
+                vector<pre_insn_t>().swap(func->pre_insns);
+                vector<instruction_t>().swap(func->instructions);
+                vector<uint8_t>().swap(func->compacted_code);
+                vector<compact_reloc_t>().swap(func->compacted_relocs);
+                vector<pair<int32_t, uint32_t>>().swap(func->fast_inst_lut);
+                func->compacted_size = 0;
+                func->reloc_base_va = 0;
+                failed = true;
+                fail_phase = phase;
+                fail_msg = "unknown";
+            }
             {
-                rebuild_fast_lookup(*func);
-                if (!widen_short_branches(&*func))
-                    throw runtime_error("widen_short_branches failed");
-            }
+                lock_guard<mutex> lk(commit_mtx);
+                if (!failed && !func->compacted_code.empty() && textx_base &&
+                    (uint64_t)textx_consumed + func->compacted_size <= (uint64_t)textx_cap) {
+                    uint8_t* dst = textx_base + textx_consumed;
+                    memcpy(dst, func->compacted_code.data(), func->compacted_code.size());
+                    func->reloc_base_va = (uint64_t)dst;
+                    textx_consumed += func->compacted_size;
+                    approx_consumed.store(textx_consumed, memory_order_relaxed);
 
-            // 9. Weaken aligned-memory SIMD instructions to unaligned variants so
-            // obfuscation-induced stack-frame deltas cannot fault on 8-mod-16 frames.
-            phase = "simd_normalize";
-            for (auto& ins : func->instructions) {
-                if (ins.zyinstr.info.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY)
-                    continue;
-                const auto mn = ins.zyinstr.info.mnemonic;
-                const bool is_simd_align =
-                    mn == ZYDIS_MNEMONIC_MOVAPS || mn == ZYDIS_MNEMONIC_MOVAPD ||
-                    mn == ZYDIS_MNEMONIC_MOVDQA || mn == ZYDIS_MNEMONIC_MOVNTPS ||
-                    mn == ZYDIS_MNEMONIC_MOVNTPD || mn == ZYDIS_MNEMONIC_MOVNTDQ;
-                if (!is_simd_align)
-                    continue;
-                if (ins.zyinstr.operands[0].type != ZYDIS_OPERAND_TYPE_MEMORY &&
-                    ins.zyinstr.operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY)
-                    continue;
-                size_t pos = 0;
-                int pos_66 = -1;
-                while (pos + 2 < ins.raw_bytes.size()) {
-                    const uint8_t b = ins.raw_bytes[pos];
-                    if (b == 0x66) {
-                        pos_66 = (int)pos;
-                        ++pos;
-                    } else if (b == 0x26 || b == 0x2E || b == 0x36 || b == 0x3E ||
-                               b == 0x64 || b == 0x65 || b == 0x67 ||
-                               b == 0xF0 || b == 0xF2 || b == 0xF3 ||
-                               (b & 0xF0u) == 0x40u) {
-                        ++pos;
-                    } else {
-                        break;
+                    for (const auto& kv : local_cross)
+                        cross_target_offs.push_back(kv);
+
+                    ++cnt_fns_done;
+                    if (cnt_fns_done <= 3 || (cnt_fns_done % progress_interval) == 0) {
+                        dbg_log("[dbg] obf progress: fn %d/%zu '%s' (%u bytes)\n", cnt_fns_done, total_work,
+                                func->name.c_str(), func->compacted_size);
                     }
-                }
-                if (pos + 2 >= ins.raw_bytes.size() || ins.raw_bytes[pos] != 0x0F)
-                    continue;
-                const uint8_t op = ins.raw_bytes[pos + 1];
-                bool changed = false;
-                if ((mn == ZYDIS_MNEMONIC_MOVAPS || mn == ZYDIS_MNEMONIC_MOVAPD) &&
-                    (op == 0x28 || op == 0x29)) {
-                    ins.raw_bytes[pos + 1] = (op == 0x28) ? 0x10 : 0x11;
-                    changed = true;
-                } else if ((mn == ZYDIS_MNEMONIC_MOVNTPS || mn == ZYDIS_MNEMONIC_MOVNTPD) &&
-                           op == 0x2B) {
-                    ins.raw_bytes[pos + 1] = 0x11;
-                    changed = true;
-                } else if (mn == ZYDIS_MNEMONIC_MOVDQA && pos_66 != -1 &&
-                           (op == 0x6F || op == 0x7F)) {
-                    ins.raw_bytes[(size_t)pos_66] = 0xF3;
-                    changed = true;
-                } else if (mn == ZYDIS_MNEMONIC_MOVNTDQ && pos_66 != -1 && op == 0xE7) {
-                    ins.raw_bytes[(size_t)pos_66] = 0xF3;
-                    ins.raw_bytes[pos + 1] = 0x7F;
-                    changed = true;
-                }
-                if (changed) {
-                    const int saved_bid = ins.block_id;
-                    const auto saved_rel = ins.relative;
-                    const uint64_t saved_loc = ins.location_of_data;
-                    const uint64_t saved_ra = ins.runtime_address;
-                    const uint64_t saved_re = ins.relocated_address;
-                    const bool saved_first = ins.is_first_instruction;
-                    const bool saved_relflag = ins.has_relative;
-                    const bool saved_jc = ins.isjmpcall;
-                    ins.reload();
-                    ins.block_id = saved_bid;
-                    ins.relative = saved_rel;
-                    ins.location_of_data = saved_loc;
-                    ins.runtime_address = saved_ra;
-                    ins.relocated_address = saved_re;
-                    ins.is_first_instruction = saved_first;
-                    ins.has_relative = saved_relflag;
-                    ins.isjmpcall = saved_jc;
-                }
-            }
-
-            // 10. Serialize finalized machine bytes and free instruction_t memory immediately.
-            phase = "compact";
-            compact_function(*func, local_cross);
-        } catch (const exception& ex) {
-            set_active_fa(nullptr, -1);
-            vector<pre_insn_t>().swap(func->pre_insns);
-            vector<instruction_t>().swap(func->instructions);
-            vector<uint8_t>().swap(func->compacted_code);
-            vector<compact_reloc_t>().swap(func->compacted_relocs);
-            vector<pair<int32_t, uint32_t>>().swap(func->fast_inst_lut);
-            func->compacted_size = 0;
-            func->reloc_base_va = 0;
-            failed = true;
-            fail_phase = phase;
-            fail_msg = ex.what();
-        } catch (...) {
-            set_active_fa(nullptr, -1);
-            vector<pre_insn_t>().swap(func->pre_insns);
-            vector<instruction_t>().swap(func->instructions);
-            vector<uint8_t>().swap(func->compacted_code);
-            vector<compact_reloc_t>().swap(func->compacted_relocs);
-            vector<pair<int32_t, uint32_t>>().swap(func->fast_inst_lut);
-            func->compacted_size = 0;
-            func->reloc_base_va = 0;
-            failed = true;
-            fail_phase = phase;
-            fail_msg = "unknown";
-        }
-        {
-            lock_guard<mutex> lk(commit_mtx);
-            if (!failed && !func->compacted_code.empty() &&
-                textx_base && (uint64_t)textx_consumed + func->compacted_size <= (uint64_t)textx_cap)
-            {
-                uint8_t* dst = textx_base + textx_consumed;
-                memcpy(dst, func->compacted_code.data(), func->compacted_code.size());
-                func->reloc_base_va = (uint64_t)dst;
-                textx_consumed += func->compacted_size;
-                approx_consumed.store(textx_consumed, memory_order_relaxed);
-
-                for (const auto& kv : local_cross)
-                    cross_target_offs.push_back(kv);
-
-                ++cnt_fns_done;
-                if (cnt_fns_done <= 3 || (cnt_fns_done % progress_interval) == 0) {
-                    dbg_log("[dbg] obf progress: fn %d/%zu '%s' (%u bytes)\n",
-                        cnt_fns_done, total_work, func->name.c_str(), func->compacted_size);
-                }
-                if (ep_found) {
-                    ep_function_found = true;
-                    if (!ep_focus_announced && ep_focus_cnt >= 0) {
-                        dbg_log("[EP-FOCUS] fn='%s' ep_rva=0x%08X block=%d focus_blocks=%d\n",
-                            func->name.c_str(), original_ep_rva, ep_block_id, ep_focus_cnt);
-                        ep_focus_announced = true;
+                    if (ep_found) {
+                        ep_function_found = true;
+                        if (!ep_focus_announced && ep_focus_cnt >= 0) {
+                            dbg_log("[EP-FOCUS] fn='%s' ep_rva=0x%08X block=%d focus_blocks=%d\n", func->name.c_str(),
+                                    original_ep_rva, ep_block_id, ep_focus_cnt);
+                            ep_focus_announced = true;
+                        }
                     }
-                }
 
-                total_stats.add_from(slot);
-            } else {
-                if (!fail_msg.empty()) {
-                    dbg_log("[warn] obfuscation exception in fn '%s' phase=%s: %s\n",
-                        func->name.c_str(), fail_phase.c_str(), fail_msg.c_str());
+                    total_stats.add_from(slot);
+                } else {
+                    if (!fail_msg.empty()) {
+                        dbg_log("[warn] obfuscation exception in fn '%s' phase=%s: %s\n", func->name.c_str(),
+                                fail_phase.c_str(), fail_msg.c_str());
+                    }
+                    failed_or_skipped.push_back(fi);
                 }
-                failed_or_skipped.push_back(fi);
+                vector<uint8_t>().swap(func->compacted_code);
             }
-            vector<uint8_t>().swap(func->compacted_code);
-        }
         }
     };
 
     const unsigned n_hw = thread::hardware_concurrency();
-    const unsigned n_workers = (total_work >= 16u)
-        ? min<unsigned>(max<unsigned>(1u, n_hw), 16u)
-        : 1u;
+    const unsigned n_workers = (total_work >= 16u) ? min<unsigned>(max<unsigned>(1u, n_hw), 16u) : 1u;
     dbg_log("[dbg] parallel obfuscation workers=%u (queued=%zu)\n", n_workers, total_work);
     if (n_workers <= 1u) {
         worker_main();
@@ -4054,7 +4042,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
         auto& fn = functions[fi];
         fn.has_jumptables = true;
         fn.compacted_size = 0;
-        fn.reloc_base_va  = 0;
+        fn.reloc_base_va = 0;
         vector<pre_insn_t>().swap(fn.pre_insns);
         vector<instruction_t>().swap(fn.instructions);
         vector<uint8_t>().swap(fn.compacted_code);
@@ -4065,49 +4053,54 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
 
     dbg_log("[dbg] obfuscation loop: completed (%d processed)\n", cnt_fns_done);
     fflush(stdout);
-    dbg_log("[EP-FOCUS] ep_rva=0x%08X in_text=%d func_found=%d\n",
-        original_ep_rva, ep_in_text ? 1 : 0, ep_function_found ? 1 : 0);
+    dbg_log("[EP-FOCUS] ep_rva=0x%08X in_text=%d func_found=%d\n", original_ep_rva, ep_in_text ? 1 : 0,
+            ep_function_found ? 1 : 0);
     dbg_log("[dbg] shuffle_basic_blocks: %d functions shuffled\n", total_stats.shuffle);
 
     println("\njoined");
-    if (!fixup_all_branches())
-        throw runtime_error("couldn't convert relative jmps");
-    println("\npassed"); fflush(stdout);
+    if (!fixup_all_branches()) throw runtime_error("couldn't convert relative jmps");
+    println("\npassed");
+    fflush(stdout);
 
-    dbg_log("[dbg] patch_vmcode: starting...\n"); fflush(stdout);
-    if (!patch_vmcode(sec_code))
-        throw runtime_error("couldn't apply relocs");
-    dbg_log("[dbg] patch_vmcode: done. total_size_used=%u\n", total_size_used); fflush(stdout);
-    dbg_log("[dbg] emit_trampolines: starting...\n"); fflush(stdout);
+    dbg_log("[dbg] patch_vmcode: starting...\n");
+    fflush(stdout);
+    if (!patch_vmcode(sec_code)) throw runtime_error("couldn't apply relocs");
+    dbg_log("[dbg] patch_vmcode: done. total_size_used=%u\n", total_size_used);
+    fflush(stdout);
+    dbg_log("[dbg] emit_trampolines: starting...\n");
+    fflush(stdout);
     emit_trampolines(sec_code);
-    dbg_log("[dbg] emit_trampolines: done.\n"); fflush(stdout);
-    dbg_log("[dbg] emit_textx_pdata: starting...\n"); fflush(stdout);
+    dbg_log("[dbg] emit_trampolines: done.\n");
+    fflush(stdout);
+    dbg_log("[dbg] emit_textx_pdata: starting...\n");
+    fflush(stdout);
     emit_textx_pdata(sec_code, sec_stub);
-    dbg_log("[dbg] emit_textx_pdata: done.\n"); fflush(stdout);
+    dbg_log("[dbg] emit_textx_pdata: done.\n");
+    fflush(stdout);
     if (patch_ep) {
-        dbg_log("[dbg] inject_entry_trampoline: starting...\n"); fflush(stdout);
+        dbg_log("[dbg] inject_entry_trampoline: starting...\n");
+        fflush(stdout);
         inject_entry_trampoline(sec_keys, sec_stub);
-        dbg_log("[dbg] inject_entry_trampoline: done.\n"); fflush(stdout);
+        dbg_log("[dbg] inject_entry_trampoline: done.\n");
+        fflush(stdout);
     }
     {
-        auto* nt  = pe->nt();
+        auto* nt = pe->nt();
         auto* opt = &nt->OptionalHeader;
         dbg_log("[dbg] PE headers:\n");
-        dbg_log("       Machine=0x%04X  Subsystem=%u  EP_RVA=0x%08X\n",
-               nt->FileHeader.Machine, opt->Subsystem, opt->AddressOfEntryPoint);
-        dbg_log("       SizeOfImage=0x%08X  SizeOfHeaders=0x%08X  CheckSum=0x%08X\n",
-               opt->SizeOfImage, opt->SizeOfHeaders, opt->CheckSum);
-        dbg_log("       SectionAlignment=0x%X  FileAlignment=0x%X\n",
-               opt->SectionAlignment, opt->FileAlignment);
+        dbg_log("       Machine=0x%04X  Subsystem=%u  EP_RVA=0x%08X\n", nt->FileHeader.Machine, opt->Subsystem,
+                opt->AddressOfEntryPoint);
+        dbg_log("       SizeOfImage=0x%08X  SizeOfHeaders=0x%08X  CheckSum=0x%08X\n", opt->SizeOfImage,
+                opt->SizeOfHeaders, opt->CheckSum);
+        dbg_log("       SectionAlignment=0x%X  FileAlignment=0x%X\n", opt->SectionAlignment, opt->FileAlignment);
         dbg_log("       Sections (%d):\n", nt->FileHeader.NumberOfSections);
         auto* sh = IMAGE_FIRST_SECTION(nt);
         for (int i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
-            char name[9] = {}; memcpy(name, sh[i].Name, 8);
-            dbg_log("         [%d] %-8s  VA=0x%08X  VSize=0x%08X  RawPtr=0x%08X  RawSize=0x%08X  Char=0x%08X\n",
-                   i, name,
-                   sh[i].VirtualAddress, sh[i].Misc.VirtualSize,
-                   sh[i].PointerToRawData, sh[i].SizeOfRawData,
-                   sh[i].Characteristics);
+            char name[9] = {};
+            memcpy(name, sh[i].Name, 8);
+            dbg_log("         [%d] %-8s  VA=0x%08X  VSize=0x%08X  RawPtr=0x%08X  RawSize=0x%08X  Char=0x%08X\n", i,
+                    name, sh[i].VirtualAddress, sh[i].Misc.VirtualSize, sh[i].PointerToRawData, sh[i].SizeOfRawData,
+                    sh[i].Characteristics);
         }
     }
     dbg_log("\n=== Obfuscation Summary ===\n");
@@ -4165,15 +4158,16 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
     vector<pair<int32_t, cross_target_t>>().swap(cross_target_offs);
     vector<str_cand_t>().swap(cached_str_cands);
 }
-uint32_t obfuscator::get_added_size() { return total_size_used; }
-vector<obfuscator::instruction_t>
-obfuscator::disassemble_blob(const uint8_t* buf, uint32_t len) {
+
+uint32_t obfuscator::get_added_size() {
+    return total_size_used;
+}
+
+vector<obfuscator::instruction_t> obfuscator::disassemble_blob(const uint8_t* buf, uint32_t len) {
     vector<instruction_t> out;
     uint32_t off = 0;
     DecodedInsn z{};
-    while (off < len &&
-           fast_decode_insn(buf + off, len - off, (uint64_t)(buf + off), z))
-    {
+    while (off < len && fast_decode_insn(buf + off, len - off, (uint64_t)(buf + off), z)) {
         instruction_t ins;
         ins.load(-1, z, (uint64_t)(buf + off));
         out.push_back(move(ins));
@@ -4181,21 +4175,22 @@ obfuscator::disassemble_blob(const uint8_t* buf, uint32_t len) {
     }
     return out;
 }
+
 static bool is_branch_or_call(ZydisDecodedInstruction instr) {
     auto m = instr.mnemonic;
-    return (m >= ZYDIS_MNEMONIC_JB   && m <= ZYDIS_MNEMONIC_JLE) ||
-           (m >= ZYDIS_MNEMONIC_JNB  && m <= ZYDIS_MNEMONIC_JZ)  ||
-            m == ZYDIS_MNEMONIC_JMP  || m == ZYDIS_MNEMONIC_CALL;
+    return (m >= ZYDIS_MNEMONIC_JB && m <= ZYDIS_MNEMONIC_JLE) || (m >= ZYDIS_MNEMONIC_JNB && m <= ZYDIS_MNEMONIC_JZ) ||
+           m == ZYDIS_MNEMONIC_JMP || m == ZYDIS_MNEMONIC_CALL;
 }
+
 void obfuscator::instruction_t::parse_reloc_field() {
     if (!(zyinstr.info.attributes & ZYDIS_ATTRIB_IS_RELATIVE)) {
-        has_relative    = false;
+        has_relative = false;
         relative.offset = 0;
-        relative.size   = 0;
+        relative.size = 0;
         return;
     }
     has_relative = true;
-    isjmpcall    = is_branch_or_call(zyinstr.info);
+    isjmpcall = is_branch_or_call(zyinstr.info);
     ZydisInstructionSegments segs{};
     ZydisGetInstructionSegments(&zyinstr.info, &segs);
     for (uint8_t o = 0; o < zyinstr.info.operand_count; ++o) {
@@ -4204,29 +4199,31 @@ void obfuscator::instruction_t::parse_reloc_field() {
             for (uint8_t s = 0; s < segs.count; ++s) {
                 if (segs.segments[s].type == ZYDIS_INSTR_SEGMENT_IMMEDIATE) {
                     relative.offset = zyinstr.info.raw.imm->offset;
-                    relative.size   = zyinstr.info.raw.imm->size;
+                    relative.size = zyinstr.info.raw.imm->size;
                     return;
                 }
             }
         }
-        if (op.type == ZYDIS_OPERAND_TYPE_MEMORY
-            && op.mem.base == ZYDIS_REGISTER_RIP) {
+        if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base == ZYDIS_REGISTER_RIP) {
             for (uint8_t s = 0; s < segs.count; ++s) {
                 if (segs.segments[s].type == ZYDIS_INSTR_SEGMENT_DISPLACEMENT) {
                     relative.offset = zyinstr.info.raw.disp.offset;
-                    relative.size   = zyinstr.info.raw.disp.size;
+                    relative.size = zyinstr.info.raw.disp.size;
                     return;
                 }
             }
         }
     }
 }
+
 void obfuscator::instruction_t::load(int fid, const vector<uint8_t>& data) {
     load(fid, data.data(), data.size());
 }
+
 void obfuscator::instruction_t::load(int fid, initializer_list<uint8_t> data) {
     load(fid, data.begin(), data.size());
 }
+
 void obfuscator::instruction_t::load(int fid, const uint8_t* ptr, size_t len) {
     inst_id = alloc_inst_id();
     func_id = fid;
@@ -4234,10 +4231,8 @@ void obfuscator::instruction_t::load(int fid, const uint8_t* ptr, size_t len) {
     fast_decode_insn(raw_bytes.data(), raw_bytes.size(), (uint64_t)raw_bytes.data(), zyinstr);
     parse_reloc_field();
 }
-void obfuscator::instruction_t::load(int fid,
-                                     const DecodedInsn& z,
-                                     uint64_t va)
-{
+
+void obfuscator::instruction_t::load(int fid, const DecodedInsn& z, uint64_t va) {
     inst_id = alloc_inst_id();
     func_id = fid;
     zyinstr = z;
@@ -4245,45 +4240,39 @@ void obfuscator::instruction_t::load(int fid,
     memcpy(raw_bytes.data(), (const void*)va, zyinstr.info.length);
     parse_reloc_field();
 }
+
 void obfuscator::instruction_t::reload() {
     fast_decode_insn(raw_bytes.data(), raw_bytes.size(), (uint64_t)raw_bytes.data(), zyinstr);
     parse_reloc_field();
 }
+
 void obfuscator::instruction_t::print() {
     char buf[256];
-    ZydisFormatterFormatInstruction(
-            &zy_formatter, &zyinstr.info, zyinstr.operands,
-            zyinstr.info.operand_count, buf, sizeof(buf), runtime_address, ZYAN_NULL);
+    ZydisFormatterFormatInstruction(&zy_formatter, &zyinstr.info, zyinstr.operands, zyinstr.info.operand_count, buf,
+                                    sizeof(buf), runtime_address, ZYAN_NULL);
     puts(buf);
 }
 
-bool obfuscator::transform_to_cmov(
-    vector<obfuscator::function_t>::iterator& func_iter,
-    vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
+bool obfuscator::transform_to_cmov(vector<obfuscator::function_t>::iterator& func_iter,
+                                   vector<obfuscator::instruction_t>::iterator& instr_iter) {
     auto mn = instr_iter->zyinstr.info.mnemonic;
-    if (mn == ZYDIS_MNEMONIC_RET || mn == ZYDIS_MNEMONIC_CALL ||
-        mn == ZYDIS_MNEMONIC_JMP || instr_iter->isjmpcall) return false;
-    if (!OBF_GATE(10))
+    if (mn == ZYDIS_MNEMONIC_RET || mn == ZYDIS_MNEMONIC_CALL || mn == ZYDIS_MNEMONIC_JMP || instr_iter->isjmpcall)
         return false;
+    if (!OBF_GATE(10)) return false;
     auto dead_list = RegSet();
     bool instr_uses_r11 = false, instr_uses_r10 = false;
     for (uint32_t i = 0; i < instr_iter->zyinstr.info.operand_count; ++i) {
         auto& op = instr_iter->zyinstr.operands[i];
         if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
             auto big = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op.reg.value);
-            if (big == ZYDIS_REGISTER_R11)
-                instr_uses_r11 = true;
-            if (big == ZYDIS_REGISTER_R10)
-                instr_uses_r10 = true;
+            if (big == ZYDIS_REGISTER_R11) instr_uses_r11 = true;
+            if (big == ZYDIS_REGISTER_R10) instr_uses_r10 = true;
         }
     }
     ZydisRegister dest = instr_uses_r11 ? ZYDIS_REGISTER_R10 : ZYDIS_REGISTER_R11;
     auto asm_dest = resolve_reg(dest);
-    if (!asm_dest.isValid())
-        return false;
-    if (!asm_dest.isGpq())
-        return false;
+    if (!asm_dest.isValid()) return false;
+    if (!asm_dest.isGpq()) return false;
     auto& ch = acquire_code_holder();
     asmjit::x86::Assembler a(&ch);
     a.pushfq();
@@ -4291,52 +4280,52 @@ bool obfuscator::transform_to_cmov(
     uint64_t magic = ent8_rand64();
     a.mov(asm_dest, (int64_t)magic);
     switch (ent8_rand32() % 4u) {
-    case 0: a.cmovz (asm_dest, asm_dest); a.cmovnz(asm_dest, asm_dest); break;
-    case 1: a.cmovs (asm_dest, asm_dest); a.cmovns(asm_dest, asm_dest); break;
-    case 2: a.cmovc (asm_dest, asm_dest); a.cmovnc(asm_dest, asm_dest); break;
-    case 3: a.cmovo (asm_dest, asm_dest); a.cmovno(asm_dest, asm_dest); break;
+    case 0:
+        a.cmovz(asm_dest, asm_dest);
+        a.cmovnz(asm_dest, asm_dest);
+        break;
+    case 1:
+        a.cmovs(asm_dest, asm_dest);
+        a.cmovns(asm_dest, asm_dest);
+        break;
+    case 2:
+        a.cmovc(asm_dest, asm_dest);
+        a.cmovnc(asm_dest, asm_dest);
+        break;
+    case 3:
+        a.cmovo(asm_dest, asm_dest);
+        a.cmovno(asm_dest, asm_dest);
+        break;
     }
     a.pop(asm_dest);
     a.popfq();
-    const uint8_t* sb  = ch.textSection()->buffer().data();
-    const size_t   ssz = ch.textSection()->buffer().size();
-    if (ssz == 0)
-        return false;
+    const uint8_t* sb = ch.textSection()->buffer().data();
+    const size_t ssz = ch.textSection()->buffer().size();
+    if (ssz == 0) return false;
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
-    if (jit.empty())
-        return false;
+    if (jit.empty()) return false;
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
     size_t jsz = jit.size();
-    instr_iter = func_iter->instructions.insert(
-        instr_iter,
-        make_move_iterator(jit.begin()),
-        make_move_iterator(jit.end()));
+    instr_iter =
+        func_iter->instructions.insert(instr_iter, make_move_iterator(jit.begin()), make_move_iterator(jit.end()));
     instr_iter += (ptrdiff_t)jsz;
     return true;
 }
-bool obfuscator::insert_fake_induction(
-    vector<obfuscator::function_t>::iterator& func_iter,
-    const InstrInfo& info)
-{
-    if (!info.is_loop_body)
-        return false;
-    if (!OBF_GATE(8))
-        return false;
+
+bool obfuscator::insert_fake_induction(vector<obfuscator::function_t>::iterator& func_iter, const InstrInfo& info) {
+    if (!info.is_loop_body) return false;
+    if (!OBF_GATE(8)) return false;
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.size() < 2)
-        return false;
+    if (dead_list.size() < 2) return false;
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = dead_list.size() > 1 ? dead_list[1] : dead_list[0];
-    if (rd == rs)
-        return false;
+    if (rd == rs) return false;
     auto asmd = resolve_reg(rd);
     auto asms = resolve_reg(rs);
-    if (!asmd.isValid() || !asms.isValid())
-        return false;
-    if (!asmd.isGpq() || !asms.isGpq())
-        return false;
+    if (!asmd.isValid() || !asms.isValid()) return false;
+    if (!asmd.isGpq() || !asms.isGpq()) return false;
     int32_t k1 = (int32_t)(ent8_rand32() % 0x400000u);
     uint32_t fake_bound = (ent8_rand32() % 0x1000000u) + 1000u;
     auto& ch = acquire_code_holder();
@@ -4353,39 +4342,29 @@ bool obfuscator::insert_fake_induction(
     a.pop(asms);
     a.pop(asmd);
     a.popfq();
-    const uint8_t* sb  = ch.textSection()->buffer().data();
-    const size_t   ssz = ch.textSection()->buffer().size();
-    if (ssz == 0)
-        return false;
+    const uint8_t* sb = ch.textSection()->buffer().data();
+    const size_t ssz = ch.textSection()->buffer().size();
+    if (ssz == 0) return false;
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
-    if (jit.empty())
-        return false;
-    func_iter->instructions.insert(
-        func_iter->instructions.end(),
-        make_move_iterator(jit.begin()),
-        make_move_iterator(jit.end()));
+    if (jit.empty()) return false;
+    func_iter->instructions.insert(func_iter->instructions.end(), make_move_iterator(jit.begin()),
+                                   make_move_iterator(jit.end()));
     return true;
 }
-bool obfuscator::inject_fake_control_dependence(
-    vector<obfuscator::function_t>::iterator& func_iter,
-    vector<obfuscator::instruction_t>::iterator& instr_iter,
-    const InstrInfo& info)
-{
+
+bool obfuscator::inject_fake_control_dependence(vector<obfuscator::function_t>::iterator& func_iter,
+                                                vector<obfuscator::instruction_t>::iterator& instr_iter,
+                                                const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty())
-        return false;
+    if (dead_list.empty()) return false;
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = info.live_in.first64(true);
-    if (rs == ZYDIS_REGISTER_NONE)
-        rs = (dead_list.size() > 1) ? dead_list[1] : ZYDIS_REGISTER_NONE;
-    if (rs == ZYDIS_REGISTER_NONE || rs == rd)
-        return false;
+    if (rs == ZYDIS_REGISTER_NONE) rs = (dead_list.size() > 1) ? dead_list[1] : ZYDIS_REGISTER_NONE;
+    if (rs == ZYDIS_REGISTER_NONE || rs == rd) return false;
     auto asmrd = resolve_reg(rd);
     auto asms = resolve_reg(rs);
-    if (!asmrd.isValid() || !asms.isValid())
-        return false;
-    if (!asmrd.isGpq() || !asms.isGpq())
-        return false;
+    if (!asmrd.isValid() || !asms.isValid()) return false;
+    if (!asmrd.isGpq() || !asms.isGpq()) return false;
     int32_t k1 = (int32_t)(ent8_rand32() % 0x10000u);
     auto& ch = acquire_code_holder();
     asmjit::x86::Assembler a(&ch);
@@ -4396,46 +4375,36 @@ bool obfuscator::inject_fake_control_dependence(
     a.test(asmrd, asmrd);
     a.pop(asmrd);
     a.popfq();
-    const uint8_t* sb  = ch.textSection()->buffer().data();
-    const size_t   ssz = ch.textSection()->buffer().size();
-    if (ssz == 0)
-        return false;
+    const uint8_t* sb = ch.textSection()->buffer().data();
+    const size_t ssz = ch.textSection()->buffer().size();
+    if (ssz == 0) return false;
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
-    if (jit.empty())
-        return false;
+    if (jit.empty()) return false;
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
     size_t jsz = jit.size();
-    instr_iter = func_iter->instructions.insert(
-        instr_iter,
-        make_move_iterator(jit.begin()),
-        make_move_iterator(jit.end()));
+    instr_iter =
+        func_iter->instructions.insert(instr_iter, make_move_iterator(jit.begin()), make_move_iterator(jit.end()));
     instr_iter += (ptrdiff_t)jsz;
     return true;
 }
-bool obfuscator::manipulate_register_pressure(
-    vector<obfuscator::function_t>::iterator& func_iter,
-    vector<obfuscator::instruction_t>::iterator& instr_iter,
-    const InstrInfo& info)
-{
+
+bool obfuscator::manipulate_register_pressure(vector<obfuscator::function_t>::iterator& func_iter,
+                                              vector<obfuscator::instruction_t>::iterator& instr_iter,
+                                              const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty())
-        return false;
-    if (dead_list.size() < 2)
-        return false;
+    if (dead_list.empty()) return false;
+    if (dead_list.size() < 2) return false;
     ZydisRegister rd1 = dead_list[0];
     ZydisRegister rd2 = dead_list[1];
     ZydisRegister rs = info.live_in.first64(true);
-    if (rs == ZYDIS_REGISTER_NONE)
-        return false;
+    if (rs == ZYDIS_REGISTER_NONE) return false;
     auto asmrd1 = resolve_reg(rd1);
     auto asmrd2 = resolve_reg(rd2);
     auto asms = resolve_reg(rs);
-    if (!asmrd1.isValid() || !asmrd2.isValid() || !asms.isValid())
-        return false;
-    if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq())
-        return false;
+    if (!asmrd1.isValid() || !asmrd2.isValid() || !asms.isValid()) return false;
+    if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq()) return false;
     int32_t k1 = (int32_t)(ent8_rand32() % 0x10000u);
     auto& ch = acquire_code_holder();
     asmjit::x86::Assembler a(&ch);
@@ -4450,70 +4419,55 @@ bool obfuscator::manipulate_register_pressure(
     a.pop(asmrd2);
     a.pop(asmrd1);
     a.popfq();
-    const uint8_t* sb  = ch.textSection()->buffer().data();
-    const size_t   ssz = ch.textSection()->buffer().size();
-    if (ssz == 0)
-        return false;
+    const uint8_t* sb = ch.textSection()->buffer().data();
+    const size_t ssz = ch.textSection()->buffer().size();
+    if (ssz == 0) return false;
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
-    if (jit.empty())
-        return false;
+    if (jit.empty()) return false;
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
     size_t jsz = jit.size();
-    instr_iter = func_iter->instructions.insert(
-        instr_iter,
-        make_move_iterator(jit.begin()),
-        make_move_iterator(jit.end()));
+    instr_iter =
+        func_iter->instructions.insert(instr_iter, make_move_iterator(jit.begin()), make_move_iterator(jit.end()));
     instr_iter += (ptrdiff_t)jsz;
     return true;
 }
-bool obfuscator::insert_memory_fence(
-    vector<obfuscator::function_t>::iterator& func_iter,
-    vector<obfuscator::instruction_t>::iterator& instr_iter)
-{
-    static const uint8_t fence_table[][3] = {
-        { 0x0F, 0xAE, 0xF0 }, { 0x0F, 0xAE, 0xE8 }, { 0x0F, 0xAE, 0xF8 }
-    };
+
+bool obfuscator::insert_memory_fence(vector<obfuscator::function_t>::iterator& func_iter,
+                                     vector<obfuscator::instruction_t>::iterator& instr_iter) {
+    static const uint8_t fence_table[][3] = {{0x0F, 0xAE, 0xF0}, {0x0F, 0xAE, 0xE8}, {0x0F, 0xAE, 0xF8}};
     size_t count = 2u + (size_t)(ent8_rand32() % 2u);
-    int bid      = instr_iter->block_id;
+    int bid = instr_iter->block_id;
     vector<instruction_t> batch;
     batch.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         const auto& fb = fence_table[ent8_rand32() % 3u];
         instruction_t fence_ins;
         fence_ins.load(func_iter->func_id, fb, 3u);
-        fence_ins.block_id        = bid;
+        fence_ins.block_id = bid;
         fence_ins.runtime_address = 0;
         batch.push_back(move(fence_ins));
     }
-    instr_iter = func_iter->instructions.insert(
-        instr_iter,
-        make_move_iterator(batch.begin()),
-        make_move_iterator(batch.end()));
+    instr_iter =
+        func_iter->instructions.insert(instr_iter, make_move_iterator(batch.begin()), make_move_iterator(batch.end()));
     instr_iter += (ptrdiff_t)count;
     return true;
 }
-bool obfuscator::inject_fake_dependency(
-    vector<obfuscator::function_t>::iterator& func_iter,
-    vector<obfuscator::instruction_t>::iterator& instr_iter,
-    const InstrInfo& info)
-{
+
+bool obfuscator::inject_fake_dependency(vector<obfuscator::function_t>::iterator& func_iter,
+                                        vector<obfuscator::instruction_t>::iterator& instr_iter,
+                                        const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty())
-        return false;
+    if (dead_list.empty()) return false;
     ZydisRegister rd = dead_list[0];
     ZydisRegister rs = info.live_in.first64(true);
-    if (rs == ZYDIS_REGISTER_NONE)
-        rs = (dead_list.size() > 1) ? dead_list[1] : ZYDIS_REGISTER_NONE;
-    if (rs == ZYDIS_REGISTER_NONE || rs == rd)
-        return false;
+    if (rs == ZYDIS_REGISTER_NONE) rs = (dead_list.size() > 1) ? dead_list[1] : ZYDIS_REGISTER_NONE;
+    if (rs == ZYDIS_REGISTER_NONE || rs == rd) return false;
     auto asmrd = resolve_reg(rd);
     auto asms = resolve_reg(rs);
-    if (!asmrd.isValid() || !asms.isValid())
-        return false;
-    if (!asmrd.isGpq() || !asms.isGpq())
-        return false;
+    if (!asmrd.isValid() || !asms.isValid()) return false;
+    if (!asmrd.isGpq() || !asms.isGpq()) return false;
     int32_t k1 = (int32_t)(ent8_rand32() % 0x400000u);
     int32_t k2 = (int32_t)(ent8_rand32() % 0x400000u);
     auto& ch = acquire_code_holder();
@@ -4527,21 +4481,17 @@ bool obfuscator::inject_fake_dependency(
     a.or_(asmrd, (int64_t)k2);
     a.pop(asmrd);
     a.popfq();
-    const uint8_t* sb  = ch.textSection()->buffer().data();
-    const size_t   ssz = ch.textSection()->buffer().size();
-    if (ssz == 0)
-        return false;
+    const uint8_t* sb = ch.textSection()->buffer().data();
+    const size_t ssz = ch.textSection()->buffer().size();
+    if (ssz == 0) return false;
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
-    if (jit.empty())
-        return false;
+    if (jit.empty()) return false;
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
     size_t jsz = jit.size();
-    instr_iter = func_iter->instructions.insert(
-        instr_iter,
-        make_move_iterator(jit.begin()),
-        make_move_iterator(jit.end()));
+    instr_iter =
+        func_iter->instructions.insert(instr_iter, make_move_iterator(jit.begin()), make_move_iterator(jit.end()));
     instr_iter += (ptrdiff_t)jsz;
     return true;
 }

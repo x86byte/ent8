@@ -9,6 +9,118 @@ inline uint32_t mba_rng() {
     return ent8_rand32();
 }
 
+inline uint64_t mba_modinv64(uint64_t a) {
+    uint64_t inv = a;
+    for (int i = 0; i < 6; ++i)
+        inv *= 2ULL - a * inv;
+    return inv;
+}
+
+inline uint32_t mba_modinv32(uint32_t a) {
+    uint32_t inv = a;
+    for (int i = 0; i < 5; ++i)
+        inv *= 2u - a * inv;
+    return inv;
+}
+
+// 2-stage invertible SPN bijection mod 2^w:
+//   f(v)   = ((v * m1 + b1) ^ k) * m2
+//   f^-1(z) = ((z * m2_inv) ^ k - b1) * m1_inv
+// Breaks linear-only MBA simplifiers because XOR sits between two odd multiplications.
+inline void emit_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
+    const uint32_t b1 = (mba_rng() & 0x3FFFFFFFu) | 0x13579u;
+    const uint32_t k  = (mba_rng() & 0x7FFFFFFFu) | 0x2468Au;
+    if (is64) {
+        const uint64_t m1 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+        const uint64_t m2 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+        const uint64_t m1i = mba_modinv64(m1);
+        const uint64_t m2i = mba_modinv64(m2);
+        a.mov(t, static_cast<int64_t>(m1));
+        a.imul(dst, t);
+        a.add(dst, static_cast<int32_t>(b1));
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.mov(t, static_cast<int64_t>(m2));
+        a.imul(dst, t);
+        // Exact inverse
+        a.mov(t, static_cast<int64_t>(m2i));
+        a.imul(dst, t);
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.sub(dst, static_cast<int32_t>(b1));
+        a.mov(t, static_cast<int64_t>(m1i));
+        a.imul(dst, t);
+    } else {
+        const uint32_t m1 = (mba_rng() | 1u);
+        const uint32_t m2 = (mba_rng() | 1u);
+        const uint32_t m1i = mba_modinv32(m1);
+        const uint32_t m2i = mba_modinv32(m2);
+        a.imul(dst, dst, static_cast<int32_t>(m1));
+        a.add(dst, static_cast<int32_t>(b1));
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.imul(dst, dst, static_cast<int32_t>(m2));
+        // Exact inverse
+        a.imul(dst, dst, static_cast<int32_t>(m2i));
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.sub(dst, static_cast<int32_t>(b1));
+        a.imul(dst, dst, static_cast<int32_t>(m1i));
+    }
+}
+
+// 3-stage rotate-SPN bijection mod 2^w:
+//   f(v)    = rol(v * m1 + b1, r) ^ k
+//   f^-1(z) = (ror(z ^ k, r) - b1) * m1_inv
+inline void emit_rot_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
+    const uint32_t b1 = (mba_rng() & 0x3FFFFFFFu) | 0x05A5Au;
+    const uint32_t k  = (mba_rng() & 0x7FFFFFFFu) | 0x3C3C3u;
+    const uint8_t  r  = static_cast<uint8_t>((mba_rng() % (is64 ? 31u : 15u)) + 1u);
+    if (is64) {
+        const uint64_t m1  = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+        const uint64_t m1i = mba_modinv64(m1);
+        a.mov(t, static_cast<int64_t>(m1));
+        a.imul(dst, t);
+        a.add(dst, static_cast<int32_t>(b1));
+        a.rol(dst, r);
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.ror(dst, r);
+        a.sub(dst, static_cast<int32_t>(b1));
+        a.mov(t, static_cast<int64_t>(m1i));
+        a.imul(dst, t);
+    } else {
+        const uint32_t m1  = (mba_rng() | 1u);
+        const uint32_t m1i = mba_modinv32(m1);
+        a.imul(dst, dst, static_cast<int32_t>(m1));
+        a.add(dst, static_cast<int32_t>(b1));
+        a.rol(dst, r);
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.ror(dst, r);
+        a.sub(dst, static_cast<int32_t>(b1));
+        a.imul(dst, dst, static_cast<int32_t>(m1i));
+    }
+}
+
+// Wrap `dst` in an exact invertible linear bijection mod 2^32 (zero-extended if 32-bit) or additive mask if 64-bit.
+inline void emit_affine_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
+    const uint32_t b = (mba_rng() & 0x3FFFFFFFu) | 0x10101u;
+    if (is64) {
+        const uint64_t m = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+        const uint64_t minv = mba_modinv64(m);
+        a.mov(t, static_cast<int64_t>(m));
+        a.imul(dst, t);
+        a.add(dst, static_cast<int32_t>(b));
+        a.sub(dst, static_cast<int32_t>(b));
+        a.mov(t, static_cast<int64_t>(minv));
+        a.imul(dst, t);
+    } else {
+        const uint32_t m = (mba_rng() | 1u);
+        const uint32_t minv = mba_modinv32(m);
+        a.imul(dst, dst, static_cast<int32_t>(m));
+        a.add(dst, static_cast<int32_t>(b));
+        a.sub(dst, static_cast<int32_t>(b));
+        a.imul(dst, dst, static_cast<int32_t>(minv));
+    }
+}
+
 // Conservative RFLAGS liveness check: returns false ONLY if a subsequent
 // instruction in the same straight-line block unconditionally overwrites
 // CF/OF/SF/ZF/PF before any branch, call, or flag-reading instruction.
@@ -104,7 +216,7 @@ bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instr
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng() % 3u;
+    const uint32_t variant = mba_rng() % 6u;
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
@@ -117,7 +229,7 @@ bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instr
         a.and_(t, y);
         a.or_(x, y);
         a.add(x, t);
-    } else {
+    } else if (variant == 2u) {
         const int32_t k = static_cast<int32_t>((mba_rng() & 0x3FFFFFFFu) + 1u);
         a.mov(t, x);
         a.and_(t, y);
@@ -126,6 +238,31 @@ bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instr
         a.add(x, k);
         a.add(x, t);
         a.sub(x, k);
+    } else if (variant == 3u) {
+        // Affine-wrapped linear MBA: ((x | y) + (x & y)) * m * m_inv mod 2^w
+        a.mov(t, x);
+        a.and_(t, y);
+        a.or_(x, y);
+        a.add(x, t);
+        emit_affine_wrap(a, x, t, is64);
+    } else if (variant == 4u) {
+        // Nested complement identity: x + y = (x ^ ~y) - 2*(~x & ~y) - 1
+        a.mov(t, x);
+        a.not_(t);
+        a.not_(y);
+        a.and_(t, y);
+        a.xor_(x, y);
+        a.not_(y);
+        a.shl(t, 1);
+        a.sub(x, t);
+        a.sub(x, 1);
+    } else {
+        // Unique 2-stage SPN-wrapped MBA ADD: SPN((x | y) + (x & y))
+        a.mov(t, x);
+        a.and_(t, y);
+        a.or_(x, y);
+        a.add(x, t);
+        emit_spn_wrap(a, x, t, is64);
     }
     a.pop(t64);
     return replace_ins_with_code(this, func, ins, ch);
@@ -145,7 +282,7 @@ bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instr
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng() % 2u;
+    const uint32_t variant = mba_rng() % 3u;
     if (variant == 0u) {
         a.push(t1_64);
         a.mov(t1, x);
@@ -155,7 +292,7 @@ bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instr
         a.shl(t1, 1);
         a.sub(x, t1);
         a.pop(t1_64);
-    } else {
+    } else if (variant == 1u) {
         x86::Gp t2_64 = pick_scratch_gp64(x, y, t1_64);
         if (!t2_64.isValid()) return false;
         x86::Gp t2 = as_width(t2_64, is64);
@@ -169,6 +306,14 @@ bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instr
         a.and_(x, t2);
         a.sub(x, t1);
         a.pop(t2_64);
+        a.pop(t1_64);
+    } else {
+        // Complement duality: x - y = ~(~x + y), wrapped in 2-stage SPN bijection
+        a.push(t1_64);
+        a.not_(x);
+        a.add(x, y);
+        a.not_(x);
+        emit_spn_wrap(a, x, t1, is64);
         a.pop(t1_64);
     }
     return replace_ins_with_code(this, func, ins, ch);
@@ -188,7 +333,7 @@ bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instr
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = is64 ? (mba_rng() % 3u) : (mba_rng() % 2u);
+    const uint32_t variant = is64 ? (mba_rng() % 5u) : (mba_rng() % 4u);
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
@@ -201,6 +346,22 @@ bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instr
         a.add(x, y);
         a.shl(t, 1);
         a.sub(x, t);
+    } else if (variant == 2u) {
+        // Affine-wrapped MBA XOR: (((x | y) - (x & y)) * m + b - b) * m_inv
+        a.mov(t, x);
+        a.and_(t, y);
+        a.or_(x, y);
+        a.sub(x, t);
+        emit_affine_wrap(a, x, t, is64);
+    } else if (variant == 3u) {
+        // 3-term linear MBA XOR wrapped in SPN: SPN(2*(x | y) - (x + y))
+        a.mov(t, x);
+        a.or_(t, y);
+        a.shl(t, 1);
+        a.add(x, y);
+        a.sub(t, x);
+        a.mov(x, t);
+        emit_spn_wrap(a, x, t, is64);
     } else {
         // Mixed-width 32/64-bit cast-interleaved MBA (resists single-width simplifiers):
         // Apply 64-bit (x | y) - (x & y) with 32-bit zero-extending low-half MBA mix.
@@ -208,7 +369,6 @@ bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instr
         a.and_(t, y);
         a.or_(x, y);
         a.sub(x, t);
-        // Zero-cost 32-bit width-crossing identity on scratch t32 (preserves upper 32 bits of x):
         a.mov(t.r32(), x.r32());
         a.xor_(t.r32(), t.r32());
         a.or_(t.r32(), x.r32());
@@ -231,19 +391,26 @@ bool obfuscator::mba_mutate_and(vector<function_t>::iterator& func, vector<instr
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng() % 2u;
+    const uint32_t variant = mba_rng() % 3u;
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
         a.or_(t, y);
         a.add(x, y);
         a.sub(x, t);
-    } else {
+    } else if (variant == 1u) {
         a.mov(t, y);
         a.not_(x);
         a.not_(t);
         a.or_(x, t);
         a.not_(x);
+    } else {
+        // Borrow-free identity: x & y = (~x | y) - (~x)
+        a.not_(x);
+        a.mov(t, x);
+        a.or_(x, y);
+        a.sub(x, t);
+        emit_affine_wrap(a, x, t, is64);
     }
     a.pop(t64);
     return replace_ins_with_code(this, func, ins, ch);
@@ -263,19 +430,26 @@ bool obfuscator::mba_mutate_or(vector<function_t>::iterator& func, vector<instru
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng() % 2u;
+    const uint32_t variant = mba_rng() % 3u;
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
         a.and_(t, y);
         a.add(x, y);
         a.sub(x, t);
-    } else {
+    } else if (variant == 1u) {
         a.mov(t, y);
         a.not_(x);
         a.not_(t);
         a.and_(x, t);
         a.not_(x);
+    } else {
+        // Carry-free disjoint identity: x | y = (x & ~y) + y
+        a.mov(t, y);
+        a.not_(t);
+        a.and_(x, t);
+        a.add(x, y);
+        emit_affine_wrap(a, x, t, is64);
     }
     a.pop(t64);
     return replace_ins_with_code(this, func, ins, ch);

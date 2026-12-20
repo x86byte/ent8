@@ -955,8 +955,8 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     for (int dc = 0; dc < 3; ++dc)
         used_ops[kCompactDecoys[rng() % (sizeof(kCompactDecoys) / sizeof(kCompactDecoys[0]))]] = true;
 
-    // Polymorphic 8-bit bijective bytecode stream cipher (2 per-site cipher layouts)
-    const uint8_t stream_mode = (uint8_t)(rng() & 1u);
+    // Polymorphic 8-bit bijective bytecode stream cipher (3 per-site cipher layouts)
+    const uint8_t stream_mode = (uint8_t)(rng() % 3u);
     uint8_t key0 = (uint8_t)((rng() & 0xFFu) | 1u);
     uint8_t salt = (uint8_t)((rng() & 0xFFu) | 0x13u);
     uint8_t mul = (uint8_t)((rng() & 0xFFu) | 1u);
@@ -973,9 +973,12 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         if (stream_mode == 0u) {
             uint8_t v = (uint8_t)(((uint8_t)(plain_bc[i] + salt)) ^ key);
             enc_bc[i] = (uint8_t)(v * mul);
-        } else {
+        } else if (stream_mode == 1u) {
             uint8_t v = (uint8_t)((uint8_t)(plain_bc[i] ^ key) * mul);
             enc_bc[i] = (uint8_t)(v + salt);
+        } else {
+            uint8_t v = (uint8_t)((uint8_t)(plain_bc[i] * mul) + key);
+            enc_bc[i] = (uint8_t)(((v << 3) | (v >> 5)) ^ salt);
         }
         key = (uint8_t)(((key << 3) | (key >> 5)) ^ step_xor);
         if (rp_cursor < ratchet_points.size() && ratchet_points[rp_cursor].first == i) {
@@ -1026,10 +1029,15 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
             a.imul(x86::eax, x86::eax, (int32_t)mul_inv);
             a.xor_(x86::al, x86::r13b);
             a.sub(x86::al, salt);
-        } else {
+        } else if (stream_mode == 1u) {
             a.sub(x86::al, salt);
             a.imul(x86::eax, x86::eax, (int32_t)mul_inv);
             a.xor_(x86::al, x86::r13b);
+        } else {
+            a.xor_(x86::al, salt);
+            a.ror(x86::al, 3);
+            a.sub(x86::al, x86::r13b);
+            a.imul(x86::eax, x86::eax, (int32_t)mul_inv);
         }
         a.rol(x86::r13b, 3);
         a.xor_(x86::r13b, step_xor);

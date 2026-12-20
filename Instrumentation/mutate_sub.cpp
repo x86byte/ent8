@@ -57,32 +57,79 @@ bool obfuscator::mangle_sub(vector<function_t>::iterator& func, vector<instructi
     if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op1.size == op0.size) {
         auto base1 = resolve_reg(op1.reg.value);
         if (!base1.isValid() || base1.id() == x86::rsp.id() || base0.id() == base1.id()) return false;
-        // Identity: x - y == ~(~x + y)
-        if (op0.size == 64) {
-            a.not_(base0.r64());
-            a.add(base0.r64(), base1.r64());
-            a.not_(base0.r64());
+        const uint32_t v = ent8_rand32() % 3u;
+        if (v == 0u) {
+            if (op0.size == 64) {
+                a.not_(base0.r64());
+                a.add(base0.r64(), base1.r64());
+                a.not_(base0.r64());
+            } else {
+                a.not_(base0.r32());
+                a.add(base0.r32(), base1.r32());
+                a.not_(base0.r32());
+            }
+        } else if (v == 1u) {
+            if (op0.size == 64) {
+                a.push(base1.r64());
+                a.neg(base1.r64());
+                a.add(base0.r64(), base1.r64());
+                a.pop(base1.r64());
+            } else {
+                a.push(base1.r64());
+                a.neg(base1.r32());
+                a.add(base0.r32(), base1.r32());
+                a.pop(base1.r64());
+            }
         } else {
-            a.not_(base0.r32());
-            a.add(base0.r32(), base1.r32());
-            a.not_(base0.r32());
+            if (op0.size == 64) {
+                a.push(base1.r64());
+                a.not_(base1.r64());
+                a.add(base0.r64(), base1.r64());
+                a.add(base0.r64(), 1);
+                a.pop(base1.r64());
+            } else {
+                a.push(base1.r64());
+                a.not_(base1.r32());
+                a.add(base0.r32(), base1.r32());
+                a.add(base0.r32(), 1);
+                a.pop(base1.r64());
+            }
         }
+
         return splice_replacement(this, func, ins, ch);
     }
 
     if (op1.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
         int64_t imm = op1.imm.is_signed ? op1.imm.value.s : (int64_t)op1.imm.value.u;
-        if (imm <= INT32_MIN / 2 || imm >= INT32_MAX / 2) return false;
-        int32_t neg_imm = -(int32_t)imm;
-        int32_t k = (int32_t)((ent8_rand32() % 0x1FFFFFFFu) + 1u);
-        int32_t rest = neg_imm - k;
+        if (imm <= INT32_MIN / 4 || imm >= INT32_MAX / 4) return false;
+        const uint32_t v = ent8_rand32() % 3u;
+        int32_t k = (int32_t)((ent8_rand32() % 0x0FFFFFFFu) + 1u);
         if (op0.size == 64) {
-            a.add(base0.r64(), k);
-            a.add(base0.r64(), rest);
+            if (v == 0u) {
+                a.add(base0.r64(), k);
+                a.add(base0.r64(), -(int32_t)imm - k);
+            } else if (v == 1u) {
+                a.sub(base0.r64(), k);
+                a.sub(base0.r64(), (int32_t)imm - k);
+            } else {
+                a.not_(base0.r64());
+                a.add(base0.r64(), (int32_t)imm);
+                a.not_(base0.r64());
+            }
         } else {
-            a.add(base0.r32(), k);
-            a.add(base0.r32(), rest);
+            if (v == 0u) {
+                a.add(base0.r32(), k);
+                a.add(base0.r32(), -(int32_t)imm - k);
+            } else if (v == 1u) {
+                a.sub(base0.r32(), k);
+                a.sub(base0.r32(), (int32_t)imm - k);
+            } else {
+                a.not_(base0.r32());
+                a.add(base0.r32(), (int32_t)imm);
+                a.not_(base0.r32());
+            }
         }
+
         return splice_replacement(this, func, ins, ch);
     }
 
@@ -98,13 +145,31 @@ bool obfuscator::mangle_neg(vector<function_t>::iterator& func, vector<instructi
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
+    const uint32_t v = ent8_rand32() % 3u;
     if (op0.size == 64) {
-        a.not_(base0.r64());
-        a.add(base0.r64(), 1);
+        if (v == 0u) {
+            a.not_(base0.r64());
+            a.add(base0.r64(), 1);
+        } else if (v == 1u) {
+            a.sub(base0.r64(), 1);
+            a.not_(base0.r64());
+        } else {
+            a.xor_(base0.r64(), -1);
+            a.sub(base0.r64(), -1);
+        }
     } else {
-        a.not_(base0.r32());
-        a.add(base0.r32(), 1);
+        if (v == 0u) {
+            a.not_(base0.r32());
+            a.add(base0.r32(), 1);
+        } else if (v == 1u) {
+            a.sub(base0.r32(), 1);
+            a.not_(base0.r32());
+        } else {
+            a.xor_(base0.r32(), -1);
+            a.sub(base0.r32(), -1);
+        }
     }
+
     return splice_replacement(this, func, ins, ch);
 }
 
@@ -161,12 +226,32 @@ bool obfuscator::mangle_incdec(vector<function_t>::iterator& func, vector<instru
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
+    const uint32_t v = ent8_rand32() % 3u;
     if (op0.size == 64) {
-        a.add(base0.r64(), k);
-        a.add(base0.r64(), rest);
+        if (v == 0u) {
+            a.add(base0.r64(), k);
+            a.add(base0.r64(), rest);
+        } else if (v == 1u) {
+            a.sub(base0.r64(), k);
+            a.add(base0.r64(), target + k);
+        } else {
+            a.not_(base0.r64());
+            a.sub(base0.r64(), target);
+            a.not_(base0.r64());
+        }
     } else {
-        a.add(base0.r32(), k);
-        a.add(base0.r32(), rest);
+        if (v == 0u) {
+            a.add(base0.r32(), k);
+            a.add(base0.r32(), rest);
+        } else if (v == 1u) {
+            a.sub(base0.r32(), k);
+            a.add(base0.r32(), target + k);
+        } else {
+            a.not_(base0.r32());
+            a.sub(base0.r32(), target);
+            a.not_(base0.r32());
+        }
     }
+
     return splice_replacement(this, func, ins, ch);
 }

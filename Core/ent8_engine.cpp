@@ -948,6 +948,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     const uint32_t stub_rva       = sec_stub->VirtualAddress;
     const uint32_t stub_base      = stub_rva + 5u;
     const uint32_t ndata_seal_rva = ndata_rva + PE_NDATA_SEAL_OFFSET;
+    constexpr uint32_t kPreInitCookiePoison = 0x5A3C96C3u;
     opt->AddressOfEntryPoint      = stub_rva;
 
     auto fnv1a_span = [](const uint8_t* p, size_t n) -> uint32_t {
@@ -1165,6 +1166,32 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         str_cnt = 0;
     }
 
+    /* ---- Locate pre-OEP TLS callback slot if IMAGE_DIRECTORY_ENTRY_TLS has active callbacks ---- */
+    bool     has_tls       = false;
+    uint32_t cb_arr_rva    = 0u;
+    uint32_t cb0_rva       = 0u;
+    uint32_t tls_thunk_rva = 0u;
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE &&
+        opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS &&
+        opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress != 0)
+    {
+        const uint32_t tls_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
+        if ((uint64_t)tls_rva + sizeof(IMAGE_TLS_DIRECTORY64) <= buf_sz64) {
+            uint64_t cb_arr_va = 0;
+            memcpy(&cb_arr_va, buf + tls_rva + offsetof(IMAGE_TLS_DIRECTORY64, AddressOfCallBacks), sizeof(cb_arr_va));
+            if (cb_arr_va >= opt->ImageBase && (cb_arr_va - opt->ImageBase) + sizeof(uint64_t) <= buf_sz64) {
+                const uint32_t arr_rva = (uint32_t)(cb_arr_va - opt->ImageBase);
+                uint64_t cb0_va = 0;
+                memcpy(&cb0_va, buf + arr_rva, sizeof(cb0_va));
+                if (cb0_va > opt->ImageBase && (cb0_va - opt->ImageBase) < buf_sz64) {
+                    has_tls    = true;
+                    cb_arr_rva = arr_rva;
+                    cb0_rva    = (uint32_t)(cb0_va - opt->ImageBase);
+                }
+            }
+        }
+    }
+
     /* ---- Polymorphic key-chained decryptor & integrity verifier (.rsdata) ---- */
     asmjit::CodeHolder   ch; ch.init(rt.environment());
     asmjit::x86::Assembler a(&ch);
@@ -1176,6 +1203,44 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     a.push(x86::rcx); a.push(x86::rdx); a.push(x86::r8);  a.push(x86::r9);
     a.push(x86::rbx); a.push(x86::rbp); a.push(x86::rsi); a.push(x86::rdi);
     a.push(x86::r12); a.push(x86::r13); a.push(x86::r14); a.push(x86::r15);
+
+    if (has_tls) {
+        a.push(0); // mode = 0 (OEP path)
+        asmjit::Label common_body = a.newLabel();
+        a.jmp(common_body);
+
+        const uint32_t tls_off  = ch.textSection() ? (uint32_t)ch.textSection()->buffer().size() : 0u;
+        tls_thunk_rva = stub_rva + tls_off;
+        const uint32_t tls_base = tls_thunk_rva + 5u;
+        a.embed("\xE8\x00\x00\x00\x00", 5);
+        a.pop(x86::r11);
+        a.sub(x86::r11, (int32_t)tls_base);
+
+        asmjit::Label tls_slow = a.newLabel(), tls_bad = a.newLabel(), tls_fast_ok = a.newLabel();
+        a.lea(x86::r10, x86::qword_ptr(x86::r11, (int32_t)ndata_seal_rva));
+        a.cmp(x86::dword_ptr(x86::r10, (int32_t)(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
+        a.jne(tls_slow);
+        a.cmp(x86::dword_ptr(x86::r10, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)), 0);
+        a.jne(tls_bad);
+        a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
+        a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+        a.je(tls_fast_ok);
+        a.bind(tls_bad);
+        a.mov(x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+        a.lock().inc(x86::dword_ptr(x86::r10, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+        a.ud2();
+        a.bind(tls_fast_ok);
+        a.lea(x86::rax, x86::qword_ptr(x86::r11, (int32_t)cb0_rva));
+        a.jmp(x86::rax);
+
+        a.bind(tls_slow);
+        a.push(x86::rcx); a.push(x86::rdx); a.push(x86::r8);  a.push(x86::r9);
+        a.push(x86::rbx); a.push(x86::rbp); a.push(x86::rsi); a.push(x86::rdi);
+        a.push(x86::r12); a.push(x86::r13); a.push(x86::r14); a.push(x86::r15);
+        a.push(1); // mode = 1 (TLS pre-OEP init -> jump to cb0_rva)
+        a.bind(common_body);
+    }
 
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
         asmjit::Label dbg_ok = a.newLabel();
@@ -1338,8 +1403,25 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         a.pop(x86::r11);
     }
 
-    // Compute live PE structural digest (hdr_hash -> r12d) matching compile-time real_hdr_hash
+    // Verify initial strike==0 and valid pre-init or armed seal cookie before computing hdr_hash (r12d)
     a.lea(x86::r15, x86::qword_ptr(x86::r11, (int32_t)ndata_seal_rva));
+    {
+        asmjit::Label pre_ok = a.newLabel(), pre_bad = a.newLabel();
+        a.cmp(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)), 0);
+        a.jne(pre_bad);
+        a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
+        a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.cmp(x86::eax, (int32_t)(ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison));
+        a.je(pre_ok);
+        a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+        a.je(pre_ok);
+        a.bind(pre_bad);
+        a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+        a.lock().inc(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+        a.ud2();
+        a.bind(pre_ok);
+    }
+    // Compute live PE structural digest (hdr_hash -> r12d) matching compile-time real_hdr_hash
     {
         asmjit::Label d1_done = a.newLabel(), d3_done = a.newLabel(), sec_lp = a.newLabel();
         auto mix_r32 = [&](const x86::Gp& r32) {
@@ -1415,6 +1497,38 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         a.ud2();
         a.bind(wc_ok);
 
+        // Pin immutable window layout (rva, len, flags) inside .rsdata against shrink-and-resign bypasses
+        uint32_t win_meta_digest = 0x811C9DC5u;
+        for (uint32_t wi = 0; wi < seal_hdr.win_count; ++wi) {
+            mix32_hdr(win_meta_digest, seal_hdr.windows[wi].rva);
+            mix32_hdr(win_meta_digest, seal_hdr.windows[wi].len);
+            mix32_hdr(win_meta_digest, seal_hdr.windows[wi].flags);
+        }
+        {
+            asmjit::Label wm_lp = a.newLabel(), wm_done = a.newLabel(), wm_ok = a.newLabel();
+            a.mov(x86::eax, (int32_t)0x811C9DC5u);
+            a.xor_(x86::ebx, x86::ebx);
+            a.bind(wm_lp);
+            a.cmp(x86::ebx, x86::r13d);
+            a.jae(wm_done);
+            a.mov(x86::r14, x86::rbx);
+            a.shl(x86::r14, 4);
+            for (int32_t foff : { 0, 4, 12 }) {
+                a.xor_(x86::eax, x86::dword_ptr(x86::r15, x86::r14, 0, (int32_t)offsetof(Ent8SealHeader, windows) + foff));
+                a.imul(x86::eax, x86::eax, (int32_t)0x01000193u);
+                a.rol(x86::eax, 5);
+            }
+            a.inc(x86::ebx);
+            a.jmp(wm_lp);
+            a.bind(wm_done);
+            a.cmp(x86::eax, (int32_t)win_meta_digest);
+            a.je(wm_ok);
+            a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+            a.lock().inc(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+            a.ud2();
+            a.bind(wm_ok);
+        }
+
         a.xor_(x86::ebx, x86::ebx);
         a.bind(w_lp);
         a.cmp(x86::ebx, x86::r13d);
@@ -1456,10 +1570,18 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         a.jmp(w_lp);
         a.bind(w_done);
 
+        asmjit::Label ck_bad = a.newLabel();
+        a.cmp(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)), 0);
+        a.jne(ck_bad);
         a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
         a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.cmp(x86::eax, (int32_t)(ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison));
+        a.je(ck_ok);
         a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
         a.je(ck_ok);
+        a.bind(ck_bad);
+        a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+        a.lock().inc(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
         a.xor_(x86::r12d, (int32_t)0xBAD5EC01u);
         a.bind(ck_ok);
     }
@@ -1499,11 +1621,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     };
 
     asmjit::Label resolver_lbl = a.newLabel();
-    if (str_cnt > 0 || iat_cnt > 0) {
+    {
         a.push(x86::r12);
 
-        // Atomic 0 -> 2 -> 1 init guard prevents repeat-attach double decryption on DLLs
+        // Atomic 0 -> 2 -> 1 init guard prevents repeat-attach double decryption and gates cookie arming
         asmjit::Label init_wait = a.newLabel(), init_skip = a.newLabel(), init_go = a.newLabel();
+        asmjit::Label arm_ok = a.newLabel(), post_ok = a.newLabel();
         a.lea(x86::r14, x86::qword_ptr(x86::r11, (int32_t)(ndata_rva + PE_NDATA_INIT_FLAG_OFF)));
         a.bind(init_wait);
         a.xor_(x86::eax, x86::eax);
@@ -1693,10 +1816,37 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
             a.jb(iloop);
         }
 
-        a.lea(x86::r14, x86::qword_ptr(x86::r11, (int32_t)(ndata_rva + PE_NDATA_INIT_FLAG_OFF)));
-        a.mov(x86::dword_ptr(x86::r14), 1);
+        asmjit::Label arm_bad = a.newLabel();
+        a.lea(x86::r15, x86::qword_ptr(x86::r11, (int32_t)ndata_seal_rva));
+        a.cmp(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)), 0);
+        a.jne(arm_bad);
+        a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
+        a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.cmp(x86::eax, (int32_t)(ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison));
+        a.je(arm_ok);
+        a.bind(arm_bad);
+        a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+        a.lock().inc(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+        a.ud2();
+        a.bind(arm_ok);
+        a.mov(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+        a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), x86::eax);
+        a.mov(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
+
         a.bind(init_skip);
         a.pop(x86::r12);
+        a.lea(x86::r15, x86::qword_ptr(x86::r11, (int32_t)ndata_seal_rva));
+        a.cmp(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
+        a.jne(arm_bad);
+        a.cmp(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)), 0);
+        a.jne(arm_bad);
+        a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
+        a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+        a.je(post_ok);
+        a.jmp(arm_bad);
+        a.bind(post_ok);
     }
 
     // Key-chained self-verification over all stub code emitted before this point
@@ -1745,7 +1895,16 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         a.bind(ok_);
     }
 
-    // Restore caller entry registers and transfer to recovered OEP
+    if (has_tls) {
+        asmjit::Label target_is_ep = a.newLabel();
+        a.pop(x86::rcx);
+        a.test(x86::ecx, x86::ecx);
+        a.jz(target_is_ep);
+        a.xor_(x86::eax, (int32_t)(orig_ep ^ cb0_rva));
+        a.bind(target_is_ep);
+    }
+
+    // Restore caller entry registers and transfer to recovered OEP (or TLS callback)
     a.pop(x86::r15); a.pop(x86::r14); a.pop(x86::r13); a.pop(x86::r12);
     a.pop(x86::rdi); a.pop(x86::rsi); a.pop(x86::rbp); a.pop(x86::rbx);
     a.pop(x86::r9);  a.pop(x86::r8);  a.pop(x86::rdx); a.pop(x86::rcx);
@@ -1807,6 +1966,10 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
         ssz > sec_stub->SizeOfRawData)
         throw runtime_error("Entry stub exceeded .rsdata reserved region");
     memcpy(buf + stub_rva, sb, ssz);
+    if (has_tls && tls_thunk_rva != 0 && (uint64_t)cb_arr_rva + sizeof(uint64_t) <= buf_sz64) {
+        const uint64_t patched_cb0 = opt->ImageBase + (uint64_t)tls_thunk_rva;
+        memcpy(buf + cb_arr_rva, &patched_cb0, sizeof(patched_cb0));
+    }
 
     // Seal key-chained OEP ciphertext with real_win_mix ^ real_tail_fnv
     const uint32_t real_tail_fnv = fnv1a_span(sb, tail_hash_off);
@@ -1819,7 +1982,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys,
     seal_hdr.stub_rva        = stub_rva;
     seal_hdr.stub_len        = (uint32_t)ssz;
     seal_hdr.sealed_stub_fnv = full_stub_fnv ^ seal_hdr.session_salt;
-    seal_hdr.tamper_cookie   = ENT8_TAMPER_COOKIE_OK ^ seal_hdr.session_salt;
+    seal_hdr.tamper_cookie   = (ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison) ^ seal_hdr.session_salt;
     seal_hdr.sealed_head_fnv = head_fnv ^ seal_hdr.session_salt;
     seal_hdr.sealed_hdr_hash = real_hdr_hash ^ seal_hdr.session_salt;
     memcpy(buf + ndata_seal_rva, &seal_hdr, sizeof(seal_hdr));
@@ -3518,7 +3681,23 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code,
                             const bool g_pat = is_kernel ? OBF_GATE(48) : (targeted_fn ? OBF_GATE(8)  : OBF_GATE(16));
                             const bool g_cor = is_kernel ? OBF_GATE(64) : (targeted_fn ? OBF_GATE(12) : OBF_GATE(20));
 
-                            if (func->antidisassembly && OBF_GATE(8) && inject_garbage_junk(func, ins, *ii)) {
+                            const bool need_fn_guard = !is_kernel && !budget_light && (fn_tamper_cnt == 0) && !ii->is_loop_body;
+                            if (need_fn_guard && allow_tamper) {
+                                if ((ent8_rand32() % 2u) == 0u) {
+                                    if (inject_code_integrity_check(func, ins, *ii)) {
+                                        ++cnt_integrity; inserted_before = true;
+                                    } else if (insert_anti_patch_trap(func, ins, *ii)) {
+                                        ++cnt_anti_patch; inserted_before = true;
+                                    }
+                                } else {
+                                    if (insert_anti_patch_trap(func, ins, *ii)) {
+                                        ++cnt_anti_patch; inserted_before = true;
+                                    } else if (inject_code_integrity_check(func, ins, *ii)) {
+                                        ++cnt_integrity; inserted_before = true;
+                                    }
+                                }
+                            }
+                            if (!inserted_before && func->antidisassembly && OBF_GATE(8) && inject_garbage_junk(func, ins, *ii)) {
                                 ++cnt_junk; inserted_before = true;
                             } else if (func->antidisassembly && OBF_GATE(8) && inject_register_confusion(func, ins, *ii)) {
                                 ++cnt_anti_disasm; inserted_before = true;

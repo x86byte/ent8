@@ -466,8 +466,13 @@ bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator
     a.jz(t_next);
     a.mov(x86::r9d, x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows)));
     a.add(x86::r9, x86::r8);
-    a.cmp(x86::byte_ptr(x86::r9), (int8_t)0xE9);
+    asmjit::Label jmp_ok = a.newLabel();
+    a.movzx(x86::eax, x86::byte_ptr(x86::r9));
+    a.cmp(x86::eax, 0xE9);
+    a.je(jmp_ok);
+    a.cmp(x86::eax, 0xEB);
     a.jne(fail_lbl);
+    a.bind(jmp_ok);
     a.bind(t_next);
     a.test(x86::ecx, x86::ecx);
     a.jnz(t_loop);

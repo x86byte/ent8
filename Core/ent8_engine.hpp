@@ -84,6 +84,8 @@ static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer
         st.mode = 0;
         st.flags_off = 0;
         a.pushfq();
+        a.push(x86::qword_ptr(x86::rsp));
+        a.popfq();
         return st;
     }
 
@@ -92,6 +94,8 @@ static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer
         for (size_t i = 0; i < n; ++i)
             a.push(st.order[i]);
         a.pushfq();
+        a.push(x86::qword_ptr(x86::rsp));
+        a.popfq();
         st.flags_off = 0;
     } else if (st.mode == 1u) {
         st.frame_bytes = (int32_t)((n + 1u) * 8u);
@@ -111,11 +115,15 @@ static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer
         a.pushfq();
         a.pop(st.order[0]);
         a.mov(x86::qword_ptr(x86::rsp, st.flags_off), st.order[0]);
+        a.push(st.order[0]);
+        a.popfq();
     } else {
         st.mid = 1u + (size_t)(ent8_rand32() % (uint32_t)(n - 1u));
         for (size_t i = 0; i < st.mid; ++i)
             a.push(st.order[i]);
         a.pushfq();
+        a.push(x86::qword_ptr(x86::rsp));
+        a.popfq();
         for (size_t i = st.mid; i < n; ++i)
             a.push(st.order[i]);
         st.flags_off = (int32_t)((n - st.mid) * 8u);

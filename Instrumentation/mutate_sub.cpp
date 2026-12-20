@@ -115,18 +115,35 @@ bool obfuscator::mangle_not(vector<function_t>::iterator& func, vector<instructi
     auto base0 = resolve_reg(op0.reg.value);
     if (!base0.isValid() || base0.id() == x86::rsp.id()) return false;
 
-    int32_t k = (int32_t)ent8_rand32();
+    int32_t k1 = (int32_t)ent8_rand32();
+    int32_t k2 = (int32_t)ent8_rand32();
+    const bool keep_flags = next_is_jcc(func->instructions, ins);
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    a.pushfq();
-    if (op0.size == 64) {
-        a.xor_(base0.r64(), k);
-        a.xor_(base0.r64(), ~k);
+    PolyFrameState pf;
+    if (keep_flags) pf = emit_poly_frame_save(a, {});
+    if ((ent8_rand32() & 1u) == 0u) {
+        if (op0.size == 64) {
+            a.xor_(base0.r64(), k1);
+            a.xor_(base0.r64(), ~k1);
+        } else {
+            a.xor_(base0.r32(), k1);
+            a.xor_(base0.r32(), ~k1);
+        }
     } else {
-        a.xor_(base0.r32(), k);
-        a.xor_(base0.r32(), ~k);
+        int32_t k3 = k1 ^ k2 ^ -1;
+        if (op0.size == 64) {
+            a.xor_(base0.r64(), k1);
+            a.xor_(base0.r64(), k2);
+            a.xor_(base0.r64(), k3);
+        } else {
+            a.xor_(base0.r32(), k1);
+            a.xor_(base0.r32(), k2);
+            a.xor_(base0.r32(), k3);
+        }
     }
-    a.popfq();
+
+    if (keep_flags) emit_poly_frame_restore(a, pf);
     return splice_replacement(this, func, ins, ch);
 }
 

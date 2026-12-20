@@ -966,6 +966,9 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         mul_inv = (uint8_t)(mul_inv * (uint8_t)(2u - mul * mul_inv));
     uint8_t step_xor = (uint8_t)(((rng() & 0xFEu) | 1u) ^ 0x5Au);
     uint8_t rot_r = (uint8_t)(1u + (rng() % 7u));
+    uint8_t ratchet_rot = (uint8_t)(1u + (rng() % 7u));
+    uint8_t ratchet_xor = (uint8_t)((rng() & 0xFEu) | 1u);
+    uint32_t nop_junk_mul = (uint32_t)(rng() | 0x01000001u);
 
     uint8_t key = key0;
     size_t rp_cursor = 0;
@@ -974,11 +977,11 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         if (stream_mode == 0u) {
             uint8_t v = (uint8_t)(((uint8_t)(plain_bc[i] + salt)) ^ key);
             enc_bc[i] = (uint8_t)(v * mul);
-            key = (uint8_t)(((key << 3) | (key >> 5)) ^ step_xor);
+            key = (uint8_t)(((key << rot_r) | (key >> (8u - rot_r))) ^ step_xor);
         } else if (stream_mode == 1u) {
             uint8_t v = (uint8_t)((uint8_t)(plain_bc[i] ^ key) * mul);
             enc_bc[i] = (uint8_t)(v + salt);
-            key = (uint8_t)(((key << 3) | (key >> 5)) ^ step_xor);
+            key = (uint8_t)(((key << rot_r) | (key >> (8u - rot_r))) ^ step_xor);
         } else {
             uint8_t v = (uint8_t)((uint8_t)(plain_bc[i] * mul) + key);
             uint8_t c = (uint8_t)(((v << rot_r) | (v >> (8u - rot_r))) ^ salt);
@@ -987,7 +990,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         }
         if (rp_cursor < ratchet_points.size() && ratchet_points[rp_cursor].first == i) {
             uint8_t s = (uint8_t)(key + ratchet_points[rp_cursor].second);
-            key = (uint8_t)(((s << 1) | (s >> 7)) ^ 0x3Du);
+            key = (uint8_t)(((s << ratchet_rot) | (s >> (8u - ratchet_rot))) ^ ratchet_xor);
             ++rp_cursor;
         }
     }
@@ -1004,14 +1007,27 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     }
 
     // Stack frame: [rsp+0..127] = vreg[0..15], [rsp+128..135] = vflags
-    a.pushfq();
-    a.sub(x86::rsp, 128);
     const x86::Gp host_regs[16] = {x86::rax, x86::rcx, x86::rdx, x86::rbx, x86::rsp, x86::rbp, x86::rsi, x86::rdi,
                                    x86::r8,  x86::r9,  x86::r10, x86::r11, x86::r12, x86::r13, x86::r14, x86::r15};
-    for (int i = 0; i < 16; ++i) {
-        if (i == 4) continue;
-        a.mov(x86::qword_ptr(x86::rsp, i * 8), host_regs[i]);
+    array<int, 15> save_order = {0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    array<int, 15> rest_order = save_order;
+    shuffle(save_order.begin(), save_order.end(), rng);
+    shuffle(rest_order.begin(), rest_order.end(), rng);
+    const uint8_t frame_mode = (uint8_t)(rng() % 2u);
+    if (frame_mode == 0u) {
+        a.pushfq();
+        a.sub(x86::rsp, 128);
+        for (int i : save_order)
+            a.mov(x86::qword_ptr(x86::rsp, i * 8), host_regs[i]);
+    } else {
+        a.lea(x86::rsp, x86::ptr(x86::rsp, -136));
+        for (int i : save_order)
+            a.mov(x86::qword_ptr(x86::rsp, i * 8), host_regs[i]);
+        a.pushfq();
+        a.pop(x86::rax);
+        a.mov(x86::qword_ptr(x86::rsp, 128), x86::rax);
     }
+
     // Store caller RSP (rsp + 136) into vreg[4]
     a.lea(x86::rax, x86::ptr(x86::rsp, 136));
     a.mov(x86::qword_ptr(x86::rsp, 4 * 8), x86::rax);
@@ -1023,7 +1039,17 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     a.embed(enc_bc.data(), (uint32_t)enc_bc.size());
     const size_t bc_end_off = ch.textSection()->buffer().size();
     a.bind(after_bc_init);
-    a.pop(x86::r12);
+    const uint8_t bc_init_mode = (uint8_t)(rng() % 3u);
+    if (bc_init_mode == 0u) {
+        a.pop(x86::r12);
+    } else if (bc_init_mode == 1u) {
+        a.mov(x86::r12, x86::qword_ptr(x86::rsp));
+        a.lea(x86::rsp, x86::ptr(x86::rsp, 8));
+    } else {
+        a.xchg(x86::qword_ptr(x86::rsp), x86::r12);
+        a.lea(x86::rsp, x86::ptr(x86::rsp, 8));
+    }
+
     a.mov(x86::r13d, (uint32_t)key0);
 
     auto next_byte = [&]() {
@@ -1033,13 +1059,13 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
             a.imul(x86::eax, x86::eax, (int32_t)mul_inv);
             a.xor_(x86::al, x86::r13b);
             a.sub(x86::al, salt);
-            a.rol(x86::r13b, 3);
+            a.rol(x86::r13b, rot_r);
             a.xor_(x86::r13b, step_xor);
         } else if (stream_mode == 1u) {
             a.sub(x86::al, salt);
             a.imul(x86::eax, x86::eax, (int32_t)mul_inv);
             a.xor_(x86::al, x86::r13b);
-            a.rol(x86::r13b, 3);
+            a.rol(x86::r13b, rot_r);
             a.xor_(x86::r13b, step_xor);
         } else {
             a.push(x86::rcx);
@@ -2039,7 +2065,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.bind(h_lbl[VM_NOP_JUNK]);
         next_byte();
         a.movzx(x86::ecx, x86::al);
-        a.imul(x86::edx, x86::ecx, 0x27D4EB2Du);
+        a.imul(x86::edx, x86::ecx, (int32_t)nop_junk_mul);
         a.xor_(x86::edx, x86::ecx);
         a.jmp(loop_lbl);
     }
@@ -2048,8 +2074,8 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.bind(h_lbl[VM_KEY_RATCHET]);
         next_byte();
         a.add(x86::r13b, x86::al);
-        a.rol(x86::r13b, 1);
-        a.xor_(x86::r13b, 0x3D);
+        a.rol(x86::r13b, ratchet_rot);
+        a.xor_(x86::r13b, (int32_t)ratchet_xor);
         a.jmp(loop_lbl);
     }
 
@@ -2067,12 +2093,19 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
 
     // --- Exit VM ---
     a.bind(done_lbl);
-    for (int i = 0; i < 16; ++i) {
-        if (i == 4) continue;
-        a.mov(host_regs[i], x86::qword_ptr(x86::rsp, i * 8));
+    if (frame_mode == 0u) {
+        for (int i : rest_order)
+            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, i * 8));
+        a.add(x86::rsp, 128);
+        a.popfq();
+    } else {
+        a.mov(x86::rax, x86::qword_ptr(x86::rsp, 128));
+        a.push(x86::rax);
+        a.popfq();
+        for (int i : rest_order)
+            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, i * 8));
+        a.lea(x86::rsp, x86::ptr(x86::rsp, 136));
     }
-    a.add(x86::rsp, 128);
-    a.popfq();
 
     const uint8_t* bytes = ch.textSection()->buffer().data();
     size_t sz = ch.textSection()->buffer().size();

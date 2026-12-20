@@ -536,13 +536,13 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     }
 
     /* ---- Multi-layer coupled key schedule + polymorphic entry cipher (3 modes) -- */
-    const uint32_t k1 = _rotl(opt->SizeOfStackCommit, 7) ^ (((uint32_t)rand() << 16) | (uint32_t)rand());
-    const uint32_t k2 = (opt->SizeOfCode + opt->CheckSum) ^ (((uint32_t)rand() << 16) | (uint32_t)rand());
-    const uint32_t k3 = _rotl(opt->SizeOfHeaders, 3) ^ (((uint32_t)rand() << 16) | (uint32_t)rand());
-    uint32_t sa = ((fh->TimeDateStamp + (uint32_t)rand()) & 0x1Eu) + 1u;
+    const uint32_t k1 = _rotl(opt->SizeOfStackCommit, 7) ^ ent8_rand32();
+    const uint32_t k2 = (opt->SizeOfCode + opt->CheckSum) ^ ent8_rand32();
+    const uint32_t k3 = _rotl(opt->SizeOfHeaders, 3) ^ ent8_rand32();
+    uint32_t sa = ((fh->TimeDateStamp + ent8_rand32()) & 0x1Eu) + 1u;
     if (sa >= 32u) sa = 7u;
-    const uint8_t ep_mode = (uint8_t)(rand() % 3u);
-    uint32_t ep_mul = ((((uint32_t)rand() << 16) ^ (uint32_t)rand()) | 1u) | 0x01000001u;
+    const uint8_t ep_mode = (uint8_t)(ent8_rand32() % 3u);
+    uint32_t ep_mul = (ent8_rand32() | 1u) | 0x01000001u;
     uint32_t ep_inv = 1u;
     for (int ni = 0; ni < 5; ++ni)
         ep_inv *= (2u - ep_mul * ep_inv);
@@ -563,12 +563,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     if (!sec_keys || !sec_stub || (uint64_t)sec_keys->VirtualAddress + PE_NDATA_TABLES_OFFSET > buf_sz64 ||
         sec_keys->SizeOfRawData < PE_NDATA_TABLES_OFFSET)
         throw runtime_error("inject_entry_trampoline: .ndata buffer out of bounds");
-    uint32_t hidden_off = 16u + (((uint32_t)rand() % 52u) * 4u);
+    uint32_t hidden_off = 16u + ((ent8_rand32() % 52u) * 4u);
     const uint32_t ndata_rva = sec_keys->VirtualAddress;
     const uint32_t hidden_off_rva = ndata_rva + hidden_off;
 
     for (uint32_t d_off = 0; d_off < 256u; d_off += 4u) {
-        uint32_t dj = (((uint32_t)rand() << 16) ^ (uint32_t)rand()) ^ (d_off * 0x9E3779B9u);
+        uint32_t dj = ent8_rand32() ^ (d_off * 0x9E3779B9u);
         memcpy(buf + ndata_rva + d_off, &dj, sizeof(dj));
     }
     memcpy(buf + hidden_off_rva, &enc, sizeof(enc));
@@ -683,9 +683,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     last_hidden_imports = (uint32_t)hidden_iats.size();
 
     // ---- 2. Multi-cipher polymorphic .rdata string encryption (ASCII, UTF-16LE, Rust &str) ----
-    uint8_t str_rot = (uint8_t)(5 + (rand() % 11));
-    uint32_t str_mul = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 1u) | 0x01000001u;
-    uint8_t aff_mul = (uint8_t)((rand() & 0xFEu) | 1u);
+    uint8_t str_rot = (uint8_t)(5 + (ent8_rand32() % 11));
+    uint32_t str_mul = (ent8_rand32() | 1u) | 0x01000001u;
+    uint8_t aff_mul = (uint8_t)((ent8_rand32() & 0xFEu) | 1u);
     if (aff_mul == 1u) aff_mul = 0xB5u;
     uint8_t aff_inv = 1u;
     for (int ni = 0; ni < 4; ++ni)
@@ -924,8 +924,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 chosen_spans.push_back({cand.rva, cand.rva + cand.blen});
 
                 uint8_t cmode = (uint8_t)(enc_strings.size() % 4u);
-                uint32_t skey0 = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u);
-                uint32_t skey1 = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x02040811u);
+                uint32_t skey0 = (ent8_rand32() | 0x01010101u);
+                uint32_t skey1 = (ent8_rand32() | 0x02040811u);
 
                 if (cmode == 0u) {
                     // Mode 0: Dual-key ARX + odd-multiply stream cipher
@@ -1123,11 +1123,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     }
 
     // ---- 3. Polymorphic .ndata descriptor table encryption (3 selectable modes) ----
-    uint8_t tbl_mode = (uint8_t)(rand() % 3u);
-    uint32_t tbl_key = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 0x01010101u);
+    uint8_t tbl_mode = (uint8_t)(ent8_rand32() % 3u);
+    uint32_t tbl_key = (ent8_rand32() | 0x01010101u);
     const uint32_t tbl_key_obf = tbl_key ^ real_win_mix;
-    uint8_t tbl_rot = (uint8_t)(7 + (rand() % 11));
-    uint32_t tbl_mul = (((uint32_t)rand() ^ ((uint32_t)rand() << 16)) | 1u) | 0x01000001u;
+    uint8_t tbl_rot = (uint8_t)(7 + (ent8_rand32() % 11));
+    uint32_t tbl_mul = (ent8_rand32() | 1u) | 0x01000001u;
     uint32_t tbl_inv = 1u;
     for (int ni = 0; ni < 5; ++ni)
         tbl_inv *= (2u - tbl_mul * tbl_inv);

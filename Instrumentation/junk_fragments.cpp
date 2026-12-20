@@ -42,10 +42,10 @@ static bool emit_lea_rip_patch(x86::Assembler& a, asmjit::CodeHolder& ch, const 
     return true;
 }
 
-static void emit_mix32_eax(x86::Assembler& a, const x86::Gp& reg32) {
+static void emit_mix32_eax(x86::Assembler& a, const x86::Gp& reg32, uint32_t prime, uint8_t rot) {
     a.xor_(x86::eax, reg32);
-    a.imul(x86::eax, x86::eax, (int32_t)0x01000193u);
-    a.rol(x86::eax, 5);
+    a.imul(x86::eax, x86::eax, (int32_t)prime);
+    a.rol(x86::eax, rot);
 }
 
 static void emit_tamper_fail(x86::Assembler& a, asmjit::Label fail_lbl, const x86::Gp& r_seal, bool is_kernel) {
@@ -163,26 +163,31 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
     emit_seal_cookie_check(a, x86::r10, fail_lbl);
 
     if ((ent8_rand32() % 2u) == 0u) {
-        // Variant A: Full .rsdata entry stub FNV-1a verification + PE MZ check
+        // Variant A: Full .rsdata entry stub keyed hash verification + PE MZ check
         asmjit::Label s_loop = a.newLabel();
         a.cmp(x86::word_ptr(x86::r8), 0x5A4D);
         a.jne(fail_lbl);
         a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
         a.add(x86::r9, x86::r8);
-        a.mov(x86::eax, (int32_t)0x811C9DC5u);
+        a.mov(x86::eax, (int32_t)seal_hash_basis_);
         a.xor_(x86::edx, x86::edx);
         a.bind(s_loop);
         a.movzx(x86::r11d, x86::byte_ptr(x86::r9, x86::rdx));
         a.xor_(x86::eax, x86::r11d);
-        a.imul(x86::eax, x86::eax, (int32_t)0x01000193u);
+        a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+        a.rol(x86::eax, seal_hash_rot_);
         a.inc(x86::edx);
         a.cmp(x86::edx, x86::ecx);
         a.jb(s_loop);
-        a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.mov(x86::edx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.xor_(x86::edx, (int32_t)kSealDomStub);
+        a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
+        a.rol(x86::edx, seal_hash_rot_);
+        a.xor_(x86::eax, x86::edx);
         a.cmp(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, sealed_stub_fnv)));
         a.jne(fail_lbl);
     } else {
-        // Variant B: .rsdata 128B prologue hash + multi-window (.text trampolines & periodic .textx) check
+        // Variant B: .rsdata 128B prologue keyed hash + multi-window (.text trampolines & periodic .textx) check
         asmjit::Label h_cap = a.newLabel(), h_loop = a.newLabel();
         a.cmp(x86::ecx, 128);
         a.jbe(h_cap);
@@ -190,16 +195,21 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
         a.bind(h_cap);
         a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
         a.add(x86::r9, x86::r8);
-        a.mov(x86::eax, (int32_t)0x811C9DC5u);
+        a.mov(x86::eax, (int32_t)seal_hash_basis_);
         a.xor_(x86::edx, x86::edx);
         a.bind(h_loop);
         a.movzx(x86::r11d, x86::byte_ptr(x86::r9, x86::rdx));
         a.xor_(x86::eax, x86::r11d);
-        a.imul(x86::eax, x86::eax, (int32_t)0x01000193u);
+        a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+        a.rol(x86::eax, seal_hash_rot_);
         a.inc(x86::edx);
         a.cmp(x86::edx, x86::ecx);
         a.jb(h_loop);
-        a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.mov(x86::edx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.xor_(x86::edx, (int32_t)kSealDomHead);
+        a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
+        a.rol(x86::edx, seal_hash_rot_);
+        a.xor_(x86::eax, x86::edx);
         a.cmp(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, sealed_head_fnv)));
         a.jne(fail_lbl);
 
@@ -231,16 +241,21 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
         a.mov(x86::r9d, x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows)));
         a.add(x86::r9, x86::r8);
         a.lea(x86::r11, x86::qword_ptr(x86::r9, x86::rdx));
-        a.mov(x86::eax, (int32_t)0x811C9DC5u);
+        a.mov(x86::eax, (int32_t)seal_hash_basis_);
         a.bind(w_hash);
         a.movzx(x86::edx, x86::byte_ptr(x86::r9));
         a.xor_(x86::eax, x86::edx);
-        a.imul(x86::eax, x86::eax, (int32_t)0x01000193u);
+        a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+        a.rol(x86::eax, seal_hash_rot_);
         a.inc(x86::r9);
         a.cmp(x86::r9, x86::r11);
         a.jb(w_hash);
         a.bind(w_byte);
-        a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.lea(x86::edx, x86::dword_ptr(x86::rcx, (int32_t)kSealDomWin));
+        a.xor_(x86::edx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
+        a.rol(x86::edx, seal_hash_rot_);
+        a.xor_(x86::eax, x86::edx);
         a.mov(x86::r11, x86::rcx);
         a.shl(x86::r11, 4);
         a.cmp(x86::eax, x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows) + 8));
@@ -500,16 +515,16 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     a.cmp(x86::dword_ptr(x86::r9), 0x00004550);
     a.jne(fail_lbl);
 
-    a.mov(x86::eax, (int32_t)0x811C9DC5u);
+    a.mov(x86::eax, (int32_t)seal_hash_basis_);
     a.movzx(x86::ecx, x86::word_ptr(x86::r9, 0x06)); // NumberOfSections
     a.test(x86::ecx, x86::ecx);
     a.jz(fail_lbl);
     a.cmp(x86::ecx, 96);
     a.ja(fail_lbl);
-    emit_mix32_eax(a, x86::ecx);
+    emit_mix32_eax(a, x86::ecx, seal_hash_prime_, seal_hash_rot_);
 
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x28)); // AddressOfEntryPoint
-    emit_mix32_eax(a, x86::edx);
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
 
     asmjit::Label d1_ok = a.newLabel(), d3_ok = a.newLabel();
     a.xor_(x86::edx, x86::edx);
@@ -519,8 +534,8 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x90));  // IMPORT VA
     a.mov(x86::r11d, x86::dword_ptr(x86::r9, 0x94)); // IMPORT Size
     a.bind(d1_ok);
-    emit_mix32_eax(a, x86::edx);
-    emit_mix32_eax(a, x86::r11d);
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+    emit_mix32_eax(a, x86::r11d, seal_hash_prime_, seal_hash_rot_);
 
     a.xor_(x86::edx, x86::edx);
     a.xor_(x86::r11d, x86::r11d);
@@ -529,26 +544,30 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 0xA0));  // EXCEPTION VA
     a.mov(x86::r11d, x86::dword_ptr(x86::r9, 0xA4)); // EXCEPTION Size
     a.bind(d3_ok);
-    emit_mix32_eax(a, x86::edx);
-    emit_mix32_eax(a, x86::r11d);
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+    emit_mix32_eax(a, x86::r11d, seal_hash_prime_, seal_hash_rot_);
 
     a.movzx(x86::r11d, x86::word_ptr(x86::r9, 0x14)); // SizeOfOptionalHeader
     a.lea(x86::r9, x86::qword_ptr(x86::r9, x86::r11, 0, 0x18));
     asmjit::Label sec_loop = a.newLabel();
     a.bind(sec_loop);
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 0));
-    emit_mix32_eax(a, x86::edx);
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 4));
-    emit_mix32_eax(a, x86::edx);
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 12));
-    emit_mix32_eax(a, x86::edx);
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 36));
-    emit_mix32_eax(a, x86::edx);
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
     a.add(x86::r9, 40);
     a.dec(x86::ecx);
     a.jnz(sec_loop);
 
-    a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.mov(x86::edx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.xor_(x86::edx, (int32_t)kSealDomHdr);
+    a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
+    a.rol(x86::edx, seal_hash_rot_);
+    a.xor_(x86::eax, x86::edx);
     a.cmp(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, sealed_hdr_hash)));
     a.jne(fail_lbl);
 

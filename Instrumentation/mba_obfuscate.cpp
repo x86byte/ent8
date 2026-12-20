@@ -65,6 +65,40 @@ inline void emit_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& 
     }
 }
 
+// 3-stage rotate-SPN bijection mod 2^w:
+//   f(v)    = rol(v * m1 + b1, r) ^ k
+//   f^-1(z) = (ror(z ^ k, r) - b1) * m1_inv
+inline void emit_rot_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
+    const uint32_t b1 = (mba_rng() & 0x3FFFFFFFu) | 0x05A5Au;
+    const uint32_t k  = (mba_rng() & 0x7FFFFFFFu) | 0x3C3C3u;
+    const uint8_t  r  = static_cast<uint8_t>((mba_rng() % (is64 ? 31u : 15u)) + 1u);
+    if (is64) {
+        const uint64_t m1  = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+        const uint64_t m1i = mba_modinv64(m1);
+        a.mov(t, static_cast<int64_t>(m1));
+        a.imul(dst, t);
+        a.add(dst, static_cast<int32_t>(b1));
+        a.rol(dst, r);
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.ror(dst, r);
+        a.sub(dst, static_cast<int32_t>(b1));
+        a.mov(t, static_cast<int64_t>(m1i));
+        a.imul(dst, t);
+    } else {
+        const uint32_t m1  = (mba_rng() | 1u);
+        const uint32_t m1i = mba_modinv32(m1);
+        a.imul(dst, dst, static_cast<int32_t>(m1));
+        a.add(dst, static_cast<int32_t>(b1));
+        a.rol(dst, r);
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.xor_(dst, static_cast<int32_t>(k));
+        a.ror(dst, r);
+        a.sub(dst, static_cast<int32_t>(b1));
+        a.imul(dst, dst, static_cast<int32_t>(m1i));
+    }
+}
+
 // Wrap `dst` in an exact invertible linear bijection mod 2^32 (zero-extended if 32-bit) or additive mask if 64-bit.
 inline void emit_affine_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
     const uint32_t b = (mba_rng() & 0x3FFFFFFFu) | 0x10101u;
@@ -299,7 +333,7 @@ bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instr
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = is64 ? (mba_rng() % 4u) : (mba_rng() % 3u);
+    const uint32_t variant = is64 ? (mba_rng() % 5u) : (mba_rng() % 4u);
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
@@ -319,6 +353,15 @@ bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instr
         a.or_(x, y);
         a.sub(x, t);
         emit_affine_wrap(a, x, t, is64);
+    } else if (variant == 3u) {
+        // 3-term linear MBA XOR wrapped in SPN: SPN(2*(x | y) - (x + y))
+        a.mov(t, x);
+        a.or_(t, y);
+        a.shl(t, 1);
+        a.add(x, y);
+        a.sub(t, x);
+        a.mov(x, t);
+        emit_spn_wrap(a, x, t, is64);
     } else {
         // Mixed-width 32/64-bit cast-interleaved MBA (resists single-width simplifiers):
         // Apply 64-bit (x | y) - (x & y) with 32-bit zero-extending low-half MBA mix.

@@ -63,7 +63,15 @@ Encodes immediate operands of `mov reg, imm` using randomized invertible bijecti
 
 ### String Encryption at Rest (`Core/ent8_engine.cpp`)
 
-Scans `.rdata` for `LEA [rip + disp32]`-referenced ASCII strings, encrypts them in-place on disk with per-string keys using a 32-bit ARX and odd-multiply stream cipher (`rol32(key ^ (i * 0x9E3779B1), 7) * 0x85EBCA6B`), and stores the string metadata table in `.ndata` encrypted with a per-build rolling key (`rol32(tbl_key ^ (idx * 0x9E3779B1), 11) * 0xC2B2AE35`). The layered entry stub decodes the metadata and decrypts `.rdata` strings in-place at load time before transferring control to the original entry point.
+Scans `.rdata` for `LEA [rip + disp32]`-referenced ASCII strings, encrypts them in-place on disk with per-string keys using one of four cipher modes (dual-key ARX stream, 3-round XTEA Feistel keystream, non-XOR affine modular-inverse, or stateful ciphertext-feedback ARX ratchet), and stores the string metadata table in `.ndata` encrypted with a per-build rolling key. The layered entry stub decodes the metadata and decrypts `.rdata` strings in-place at load time before transferring control to the original entry point (or pre-OEP TLS callback).
+
+Verified static ASCII scan results on protected outputs:
+- `hello.ent8.exe`: `"obfuscated ?"` = `0` hits.
+- `taskmgr_cpp.ent8.exe`: `"cpp_taskmgr ok"` = `0`, `"digest="` = `0`.
+- `taskmgr_rs.ent8.exe`: `"rust_taskmgr ok"` = `0`, `"digest="` = `0`; `"verified unwind test"` = `1` (known gap: un-NUL-terminated merged literal emitted by Rust).
+- `realworld_cpp.ent8.exe`: `"realworld_cpp ok=1"` = `0`, `"combined="` = `0`.
+- `realworld_rs.ent8.exe`: `"realworld_rs ok=1"` = `0`, `"combined="` = `0`.
+- `bench_dll_cpp.ent8.dll` / `bench_dll_rs.ent8.dll`: export directory symbol names (`dll_compute_digest`, `dll_transform_buffer`) remain plaintext as required for `GetProcAddress`.
 
 ### Import Obfuscation and PEB API Resolution (`Core/ent8_engine.cpp`)
 
@@ -73,6 +81,14 @@ Hides sensitive `KERNEL32.dll` imports in `.idata` by zeroing their `IMAGE_IMPOR
 
 Translates native x64 instruction sequences into randomized per-site 256-slot bytecode encrypted with an 8-bit ARX and odd-multiply stream cipher, executed by a register-based VM with MBA-obfuscated handlers and accurate `vflags` preservation. Targeted critical functions (`main`, `wmain`, `WinMain`, `wWinMain`, `DllMain`, and `ent8_vm_*`-prefixed functions) are virtualized across all eligible sequences without random gating.
 - `Instrumentation/mutate_stack.cpp`: expands `push reg` to `lea rsp, [rsp - 8]; mov [rsp], reg` and `pop reg` to `mov reg, [rsp]; lea rsp, [rsp + 8]` without clobbering `RFLAGS`.
+
+## Anti-Tamper and Runtime Integrity
+
+- **Key-chained `.ndata` seal header (`Ent8SealHeader`)**: Stores `session_salt`, `.rsdata` stub bounds/FNV-1a hashes, `sealed_hdr_hash` (PE header and section layout), and up to 4 sealed reloc-free code windows (`.textx` + `.text` trampolines) whose combined digest (`win_mix`) is XORed into the entry-point ciphertext and descriptor table key.
+- **Unarmed on-disk cookie & atomic init guard**: `tamper_cookie` starts poisoned on disk (`ENT8_TAMPER_COOKIE_OK ^ 0x5A3C96C3u ^ session_salt`, i.e., `0x1F04D988` unmasked) with `PE_NDATA_INIT_FLAG_OFF == 0` and `PE_NDATA_STRIKE_OFF == 0`. Only after `.rsdata` verifies anti-debug checks, `hdr_hash`, window metadata (`win_meta_digest`), and window hashes does the atomic `0 -> 2 -> 1` guard decrypt tables, arm `tamper_cookie`, and set `init_flag = 1`.
+- **Pre-OEP TLS callback gate (`Core/ent8_engine.cpp`)**: For user-mode PE images with active `IMAGE_DIRECTORY_ENTRY_TLS` callbacks (e.g., Rust EXEs/DLLs), `AddressOfCallBacks[0]` is routed through a position-independent `.rsdata` thunk sharing the same verification and arming path before invoking the original callback.
+- **Inline runtime guards (`Instrumentation/junk_fragments.cpp`)**: `emit_seal_cookie_check` requires `init_flag == 1 && strike == 0 && (tamper_cookie ^ session_salt) == ENT8_TAMPER_COOKIE_OK` across `inject_code_integrity_check`, `insert_stack_canary`, `insert_control_flow_guard`, `insert_anti_patch_trap`, and `insert_data_corruption_trap`. Protected user-mode functions are guaranteed at least one non-loop inline guard (`need_fn_guard`). Violations zero `tamper_cookie`, increment `strike`, and terminate via `__fastfail` (`int 0x29`), `ud2`, or null dereference.
+- **Verified resistance**: 66/66 live tamper tests blocked across C++, Rust, `cmd.exe`, and DLL targets (stub/window byte flips, PE section/import-dir header edits, window-count downgrade, shrink-and-resign metadata spoofing, salt flips, OEP/TLS bypass, `init_flag` spoofing, and hidden OEP slot corruption), plus live `DEBUG_ONLY_THIS_PROCESS` and `Dr0` hardware-breakpoint traps.
 
 ## Anti-Disassembly and Anti-Analysis
 

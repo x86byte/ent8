@@ -14,6 +14,7 @@ It operates directly on compiled x64 PE binaries without source code modificatio
 - Mixed Boolean-Arithmetic (MBA) rewrites, invertible constant encoding, LEA mangling, and flag-preserving stack expansion.
 - Runtime input-dependent number-theoretic opaque predicates.
 - Recursive-descent anti-disassembly, layered entry-point encryption, static string encryption, and PEB-based import hiding for usermode binaries.
+- Key-chained multi-window anti-tamper and runtime integrity verification (unarmed on-disk seal cookie, atomic `0->2->1` init guard, pre-OEP TLS callback gate for Rust/TLS binaries, immutable window metadata digest, guaranteed per-function user-mode guards, and `PEB`/`ProcessDebugPort`/`Dr0..Dr3` anti-debug checks).
 - Full PDB symbol support with automatic PDB-less `.pdata` fallback, multi-core streaming compaction for large kernel and system binaries (`ntoskrnl.exe`, `cmd.exe`, `.sys` drivers), `.pdata` / `UNWIND_INFO` preservation, and DLL `.reloc` preservation.
 
 For full technical details, see [doc/features.md](doc/features.md).

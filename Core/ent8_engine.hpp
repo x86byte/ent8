@@ -50,6 +50,107 @@ static inline x86::Gp resolve_reg(ZydisRegister zy) {
     return base;
 }
 
+struct PolyFrameState {
+    uint8_t mode = 0;
+    int32_t flags_off = 0;
+    int32_t frame_bytes = 0;
+    size_t mid = 0;
+    vector<x86::Gp> order;
+    vector<int32_t> slot_offs;
+};
+
+static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer_list<x86::Gp> regs) {
+    PolyFrameState st;
+    st.order.reserve(regs.size());
+    for (const auto& r : regs) {
+        if (!r.isValid() || !r.isGpq() || r.id() == x86::rsp.id()) continue;
+        bool dup = false;
+        for (const auto& prev : st.order) {
+            if (prev.id() == r.id()) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) st.order.push_back(r);
+    }
+
+    const size_t n = st.order.size();
+    for (size_t i = n; i > 1; --i) {
+        const size_t j = (size_t)(ent8_rand32() % (uint32_t)i);
+        swap(st.order[i - 1], st.order[j]);
+    }
+
+    if (n == 0) {
+        st.mode = 0;
+        st.flags_off = 0;
+        a.pushfq();
+        return st;
+    }
+
+    st.mode = (uint8_t)(ent8_rand32() % ((n >= 2) ? 3u : 2u));
+    if (st.mode == 0u) {
+        for (size_t i = 0; i < n; ++i)
+            a.push(st.order[i]);
+        a.pushfq();
+        st.flags_off = 0;
+    } else if (st.mode == 1u) {
+        st.frame_bytes = (int32_t)((n + 1u) * 8u);
+        vector<int32_t> slots(n + 1u);
+        for (size_t i = 0; i <= n; ++i)
+            slots[i] = (int32_t)(i * 8u);
+        for (size_t i = n + 1u; i > 1; --i) {
+            const size_t j = (size_t)(ent8_rand32() % (uint32_t)i);
+            swap(slots[i - 1], slots[j]);
+        }
+
+        st.slot_offs.assign(slots.begin(), slots.begin() + (ptrdiff_t)n);
+        st.flags_off = slots[n];
+        a.lea(x86::rsp, x86::ptr(x86::rsp, -st.frame_bytes));
+        for (size_t i = 0; i < n; ++i)
+            a.mov(x86::qword_ptr(x86::rsp, st.slot_offs[i]), st.order[i]);
+        a.pushfq();
+        a.pop(st.order[0]);
+        a.mov(x86::qword_ptr(x86::rsp, st.flags_off), st.order[0]);
+    } else {
+        st.mid = 1u + (size_t)(ent8_rand32() % (uint32_t)(n - 1u));
+        for (size_t i = 0; i < st.mid; ++i)
+            a.push(st.order[i]);
+        a.pushfq();
+        for (size_t i = st.mid; i < n; ++i)
+            a.push(st.order[i]);
+        st.flags_off = (int32_t)((n - st.mid) * 8u);
+    }
+
+    return st;
+}
+
+static inline void emit_poly_frame_restore(x86::Assembler& a, const PolyFrameState& st) {
+    const size_t n = st.order.size();
+    if (n == 0) {
+        a.popfq();
+        return;
+    }
+
+    if (st.mode == 0u) {
+        a.popfq();
+        for (size_t i = n; i > 0; --i)
+            a.pop(st.order[i - 1]);
+    } else if (st.mode == 1u) {
+        a.mov(st.order[0], x86::qword_ptr(x86::rsp, st.flags_off));
+        a.push(st.order[0]);
+        a.popfq();
+        for (size_t i = n; i > 0; --i)
+            a.mov(st.order[i - 1], x86::qword_ptr(x86::rsp, st.slot_offs[i - 1]));
+        a.lea(x86::rsp, x86::ptr(x86::rsp, st.frame_bytes));
+    } else {
+        for (size_t i = n; i > st.mid; --i)
+            a.pop(st.order[i - 1]);
+        a.popfq();
+        for (size_t i = st.mid; i > 0; --i)
+            a.pop(st.order[i - 1]);
+    }
+}
+
 class obfuscator {
   public:
     struct DecodedInsn {

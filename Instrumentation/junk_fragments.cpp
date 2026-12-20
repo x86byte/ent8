@@ -74,27 +74,13 @@ static void emit_seal_cookie_check(x86::Assembler& a, const x86::Gp& r_seal, asm
     a.jne(fail_lbl);
 }
 
-static void emit_tamper_prologue(x86::Assembler& a) {
-    a.pushfq();
-    a.push(x86::rax);
-    a.push(x86::rcx);
-    a.push(x86::rdx);
-    a.push(x86::r8);
-    a.push(x86::r9);
-    a.push(x86::r10);
-    a.push(x86::r11);
+static PolyFrameState emit_tamper_prologue(x86::Assembler& a) {
+    return emit_poly_frame_save(a, {x86::rax, x86::rcx, x86::rdx, x86::r8, x86::r9, x86::r10, x86::r11});
 }
 
-static void emit_tamper_epilogue(x86::Assembler& a, asmjit::Label ok_lbl) {
+static void emit_tamper_epilogue(x86::Assembler& a, asmjit::Label ok_lbl, const PolyFrameState& pf) {
     a.bind(ok_lbl);
-    a.pop(x86::r11);
-    a.pop(x86::r10);
-    a.pop(x86::r9);
-    a.pop(x86::r8);
-    a.pop(x86::rdx);
-    a.pop(x86::rcx);
-    a.pop(x86::rax);
-    a.popfq();
+    emit_poly_frame_restore(a, pf);
 }
 
 static bool finalize_tamper_jit(obfuscator* self, asmjit::CodeHolder& ch,
@@ -103,7 +89,7 @@ static bool finalize_tamper_jit(obfuscator* self, asmjit::CodeHolder& ch,
                                 const vector<pair<uint32_t, uint64_t>>& rip_patches) {
     if (!ch.textSection()) return false;
     const size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0 || sz > 768u) return false;
+    if (sz == 0 || sz > 896u) return false;
     auto jit = self->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty()) return false;
 
@@ -163,7 +149,7 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
     asmjit::Label ok_lbl = a.newLabel();
     asmjit::Label fail_lbl = a.newLabel();
 
-    emit_tamper_prologue(a);
+    PolyFrameState pf = emit_tamper_prologue(a);
     emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
     emit_lea_rip_patch(a, ch, x86::r8, rip_patches, fb);
 
@@ -267,7 +253,7 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
 
     a.jmp(ok_lbl);
     emit_tamper_fail(a, fail_lbl, x86::r10, is_kernel);
-    emit_tamper_epilogue(a, ok_lbl);
+    emit_tamper_epilogue(a, ok_lbl, pf);
 
     return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
@@ -279,10 +265,7 @@ bool obfuscator::insert_timing_check(vector<obfuscator::function_t>::iterator& f
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
-    a.pushfq();
-    a.push(x86::rax);
-    a.push(x86::rcx);
-    a.push(x86::rdx);
+    PolyFrameState pf = emit_poly_frame_save(a, {x86::rax, x86::rcx, x86::rdx});
     a.rdtsc();
     a.shl(x86::rdx, 32);
     a.or_(x86::rax, x86::rdx);
@@ -295,10 +278,7 @@ bool obfuscator::insert_timing_check(vector<obfuscator::function_t>::iterator& f
     a.jb(ok_lbl);
     a.ud2();
     a.bind(ok_lbl);
-    a.pop(x86::rdx);
-    a.pop(x86::rcx);
-    a.pop(x86::rax);
-    a.popfq();
+    emit_poly_frame_restore(a, pf);
 
     vector<pair<uint32_t, uint64_t>> no_rip;
     return finalize_tamper_jit(this, ch, func_iter, instr_iter, no_rip);
@@ -320,7 +300,7 @@ bool obfuscator::insert_stack_canary(vector<obfuscator::function_t>::iterator& f
     asmjit::Label ok_lbl = a.newLabel();
     asmjit::Label fail_lbl = a.newLabel();
 
-    emit_tamper_prologue(a);
+    PolyFrameState pf = emit_tamper_prologue(a);
     emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
     emit_lea_rip_patch(a, ch, x86::r8, rip_patches, fb);
 
@@ -351,7 +331,7 @@ bool obfuscator::insert_stack_canary(vector<obfuscator::function_t>::iterator& f
 
     a.jmp(ok_lbl);
     emit_tamper_fail(a, fail_lbl, x86::r10, is_kernel);
-    emit_tamper_epilogue(a, ok_lbl);
+    emit_tamper_epilogue(a, ok_lbl, pf);
 
     return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
@@ -372,7 +352,7 @@ bool obfuscator::insert_control_flow_guard(vector<obfuscator::function_t>::itera
     asmjit::Label ok_lbl = a.newLabel();
     asmjit::Label fail_lbl = a.newLabel();
 
-    emit_tamper_prologue(a);
+    PolyFrameState pf = emit_tamper_prologue(a);
     emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
     emit_lea_rip_patch(a, ch, x86::r8, rip_patches, fb);
 
@@ -402,7 +382,7 @@ bool obfuscator::insert_control_flow_guard(vector<obfuscator::function_t>::itera
 
     a.jmp(ok_lbl);
     emit_tamper_fail(a, fail_lbl, x86::r10, is_kernel);
-    emit_tamper_epilogue(a, ok_lbl);
+    emit_tamper_epilogue(a, ok_lbl, pf);
 
     return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
@@ -423,12 +403,12 @@ bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator
     asmjit::Label ok_lbl = a.newLabel();
     asmjit::Label fail_lbl = a.newLabel();
 
-    emit_tamper_prologue(a);
+    PolyFrameState pf = emit_tamper_prologue(a);
     emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
     emit_lea_rip_patch(a, ch, x86::r8, rip_patches, fb);
 
     // 1. Check saved RFLAGS.TF (bit 8 = 0x100) for single-stepping
-    a.mov(x86::rax, x86::qword_ptr(x86::rsp, 56));
+    a.mov(x86::rax, x86::qword_ptr(x86::rsp, pf.flags_off));
     a.test(x86::eax, 0x100);
     a.jnz(fail_lbl);
 
@@ -479,7 +459,7 @@ bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator
 
     a.jmp(ok_lbl);
     emit_tamper_fail(a, fail_lbl, x86::r10, is_kernel);
-    emit_tamper_epilogue(a, ok_lbl);
+    emit_tamper_epilogue(a, ok_lbl, pf);
 
     return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
@@ -500,7 +480,7 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     asmjit::Label ok_lbl = a.newLabel();
     asmjit::Label fail_lbl = a.newLabel();
 
-    emit_tamper_prologue(a);
+    PolyFrameState pf = emit_tamper_prologue(a);
     emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
     emit_lea_rip_patch(a, ch, x86::r8, rip_patches, fb);
 
@@ -574,7 +554,7 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
 
     a.jmp(ok_lbl);
     emit_tamper_fail(a, fail_lbl, x86::r10, is_kernel);
-    emit_tamper_epilogue(a, ok_lbl);
+    emit_tamper_epilogue(a, ok_lbl, pf);
 
     return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
@@ -601,9 +581,7 @@ bool obfuscator::insert_dead_code_anti_analysis(vector<obfuscator::function_t>::
     uint8_t rot = (uint8_t)(ent8_rand32() % 62u + 1u);
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    a.pushfq();
-    a.push(asmrd1);
-    a.push(asmrd2);
+    PolyFrameState pf = emit_poly_frame_save(a, {asmrd1, asmrd2});
     a.mov(asmrd1, asms);
     a.mov(asmrd2, asms);
     a.add(asmrd1, (int64_t)k1);
@@ -612,9 +590,7 @@ bool obfuscator::insert_dead_code_anti_analysis(vector<obfuscator::function_t>::
     a.add(asmrd2, (int64_t)k2);
     a.rol(asmrd2, rot);
     a.xor_(asmrd2, (int64_t)k1);
-    a.pop(asmrd2);
-    a.pop(asmrd1);
-    a.popfq();
+    emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0) return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
@@ -649,20 +625,16 @@ bool obfuscator::insert_branch_predictor_poison(vector<obfuscator::function_t>::
     int32_t k2 = (int32_t)(ent8_rand32() % 0xFFFFu + 1u);
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    a.pushfq();
-    a.push(asmrd1);
-    a.push(asmrd2);
+    PolyFrameState pf = emit_poly_frame_save(a, {asmrd1, asmrd2});
     a.mov(asmrd1, asms);
     a.mov(asmrd2, asms);
     a.add(asmrd1, (int64_t)k1);
     a.sub(asmrd2, (int64_t)k2);
     a.xor_(asmrd1, asmrd2);
     a.xor_(asmrd2, (int64_t)k1);
-    a.pop(asmrd2);
-    a.pop(asmrd1);
-    a.popfq();
+    emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0 || sz > 200) return false;
+    if (sz == 0 || sz > 260) return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty()) return false;
     int bid = instr_iter->block_id;

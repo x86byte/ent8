@@ -58,10 +58,7 @@ bool obfuscator::insert_polynomial_opaque(vector<obfuscator::function_t>::iterat
     asmjit::Label ok_lbl = a.newLabel();
     const uint32_t variant = ent8_rand32() % 6u;
 
-    a.pushfq();
-    a.push(asmrd);
-    a.push(asms);
-    a.push(asmrl);
+    PolyFrameState pf = emit_poly_frame_save(a, {asmrd, asms, asmrl});
     if (variant == 0u) {
         a.mov(asmrd, x86::rsp);
         a.lea(asms, x86::ptr(asmrd, 1));
@@ -127,10 +124,7 @@ bool obfuscator::insert_polynomial_opaque(vector<obfuscator::function_t>::iterat
         a.ud2();
     }
     a.bind(ok_lbl);
-    a.pop(asmrl);
-    a.pop(asms);
-    a.pop(asmrd);
-    a.popfq();
+    emit_poly_frame_restore(a, pf);
 
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0) return false;
@@ -162,10 +156,7 @@ bool obfuscator::insert_xor_chain_opaque(vector<obfuscator::function_t>::iterato
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
-    a.pushfq();
-    a.push(asmrd);
-    a.push(asms);
-    a.push(asmrt);
+    PolyFrameState pf = emit_poly_frame_save(a, {asmrd, asms, asmrt});
     // Runtime RSP-seeded canceling XOR/ADD chain with real conditional branch
     a.mov(asmrd, x86::rsp);
     a.mov(asms, asmrd);
@@ -178,10 +169,7 @@ bool obfuscator::insert_xor_chain_opaque(vector<obfuscator::function_t>::iterato
     a.je(ok_lbl);
     a.ud2();
     a.bind(ok_lbl);
-    a.pop(asmrt);
-    a.pop(asms);
-    a.pop(asmrd);
-    a.popfq();
+    emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0) return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
@@ -207,10 +195,7 @@ bool obfuscator::insert_division_opaque(vector<obfuscator::function_t>::iterator
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
-    a.pushfq();
-    a.push(x86::rax);
-    a.push(x86::rdx);
-    a.push(x86::rcx);
+    PolyFrameState pf = emit_poly_frame_save(a, {x86::rax, x86::rdx, x86::rcx});
     a.mov(x86::eax, x86::esp);
     a.and_(x86::eax, 0xFFFF);
     a.add(x86::eax, 1);
@@ -222,10 +207,7 @@ bool obfuscator::insert_division_opaque(vector<obfuscator::function_t>::iterator
     a.jz(ok_lbl);
     a.ud2();
     a.bind(ok_lbl);
-    a.pop(x86::rcx);
-    a.pop(x86::rdx);
-    a.pop(x86::rax);
-    a.popfq();
+    emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0) return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
@@ -254,9 +236,7 @@ bool obfuscator::insert_rotate_opaque(vector<obfuscator::function_t>::iterator& 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
-    a.pushfq();
-    a.push(asmrd);
-    a.push(asms);
+    PolyFrameState pf = emit_poly_frame_save(a, {asmrd, asms});
     // Runtime RSP-seeded mirrored rotate + XOR bijection
     a.mov(asmrd, x86::rsp);
     a.mov(asms, asmrd);
@@ -268,9 +248,7 @@ bool obfuscator::insert_rotate_opaque(vector<obfuscator::function_t>::iterator& 
     a.je(ok_lbl);
     a.ud2();
     a.bind(ok_lbl);
-    a.pop(asms);
-    a.pop(asmrd);
-    a.popfq();
+    emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0) return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
@@ -318,9 +296,7 @@ bool obfuscator::insert_opaque_predicate(vector<obfuscator::function_t>::iterato
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
-    a.pushfq();
-    a.push(asmrd);
-    a.push(asms);
+    PolyFrameState pf = emit_poly_frame_save(a, {asmrd, asms});
     // Runtime RSP-seeded 32-bit modular-inverse affine round-trip predicate
     a.mov(asmrd.r32(), x86::esp);
     a.mov(asms.r32(), asmrd.r32());
@@ -332,9 +308,7 @@ bool obfuscator::insert_opaque_predicate(vector<obfuscator::function_t>::iterato
     a.je(ok_lbl);
     a.ud2();
     a.bind(ok_lbl);
-    a.pop(asms);
-    a.pop(asmrd);
-    a.popfq();
+    emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0) return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);

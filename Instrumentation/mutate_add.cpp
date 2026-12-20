@@ -38,28 +38,75 @@ bool obfuscator::mangle_add(vector<obfuscator::function_t>::iterator& function,
     if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op0.size == op1.size && (op0.size == 32 || op0.size == 64)) {
         auto second = resolve_reg(op1.reg.value);
         if (!second.isValid() || second.id() == x86::rsp.id() || first.id() == second.id()) return false;
-        if (op0.size == 64) {
-            a.push(second.r64());
-            a.neg(second.r64());
-            a.sub(first.r64(), second.r64());
-            a.pop(second.r64());
+        const uint32_t v = ent8_rand32() % 3u;
+        if (v == 0u) {
+            if (op0.size == 64) {
+                a.push(second.r64());
+                a.neg(second.r64());
+                a.sub(first.r64(), second.r64());
+                a.pop(second.r64());
+            } else {
+                a.push(second.r64());
+                a.neg(second.r32());
+                a.sub(first.r32(), second.r32());
+                a.pop(second.r64());
+            }
+        } else if (v == 1u) {
+            if (op0.size == 64) {
+                a.not_(first.r64());
+                a.sub(first.r64(), second.r64());
+                a.not_(first.r64());
+            } else {
+                a.not_(first.r32());
+                a.sub(first.r32(), second.r32());
+                a.not_(first.r32());
+            }
         } else {
-            a.push(second.r64());
-            a.neg(second.r32());
-            a.sub(first.r32(), second.r32());
-            a.pop(second.r64());
+            if (op0.size == 64)
+                a.lea(first.r64(), x86::ptr(first.r64(), second.r64()));
+            else
+                a.lea(first.r32(), x86::ptr(first.r64(), second.r64()));
         }
     } else if (op1.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && (op0.size == 32 || op0.size == 64)) {
         int64_t imm = op1.imm.is_signed ? op1.imm.value.s : (int64_t)op1.imm.value.u;
-        if (imm < INT32_MIN / 2 || imm > INT32_MAX / 2) return false;
-        int32_t k = (int32_t)((ent8_rand32() % 0x1FFFFFFFu) + 0x135u);
+        if (imm < INT32_MIN / 4 || imm > INT32_MAX / 4) return false;
+        const uint32_t v = ent8_rand32() % 4u;
+        int32_t k = (int32_t)((ent8_rand32() % 0x0FFFFFFFu) + 0x135u);
         int32_t rest = (int32_t)imm - k;
         if (op0.size == 64) {
-            a.add(first.r64(), k);
-            a.sub(first.r64(), -rest);
+            if (v == 0u) {
+                a.add(first.r64(), k);
+                a.sub(first.r64(), -rest);
+            } else if (v == 1u) {
+                a.sub(first.r64(), -k);
+                a.add(first.r64(), rest);
+            } else if (v == 2u) {
+                a.not_(first.r64());
+                a.sub(first.r64(), (int32_t)imm);
+                a.not_(first.r64());
+            } else {
+                int32_t k2 = (int32_t)((ent8_rand32() % 0x0FFFFFFFu) + 0x135u);
+                a.add(first.r64(), k);
+                a.sub(first.r64(), -k2);
+                a.add(first.r64(), (int32_t)imm - k - k2);
+            }
         } else {
-            a.add(first.r32(), k);
-            a.sub(first.r32(), -rest);
+            if (v == 0u) {
+                a.add(first.r32(), k);
+                a.sub(first.r32(), -rest);
+            } else if (v == 1u) {
+                a.sub(first.r32(), -k);
+                a.add(first.r32(), rest);
+            } else if (v == 2u) {
+                a.not_(first.r32());
+                a.sub(first.r32(), (int32_t)imm);
+                a.not_(first.r32());
+            } else {
+                int32_t k2 = (int32_t)((ent8_rand32() % 0x0FFFFFFFu) + 0x135u);
+                a.add(first.r32(), k);
+                a.sub(first.r32(), -k2);
+                a.add(first.r32(), (int32_t)imm - k - k2);
+            }
         }
     } else {
         return false;

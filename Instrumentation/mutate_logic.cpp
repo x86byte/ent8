@@ -61,13 +61,35 @@ bool obfuscator::mangle_xor(vector<function_t>::iterator& func, vector<instructi
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
+    const uint32_t v = ent8_rand32() % 3u;
     if (op0.size == 64) {
-        a.xor_(base0.r64(), k);
-        a.xor_(base0.r64(), k ^ imm);
+        if (v == 0u) {
+            a.xor_(base0.r64(), k);
+            a.xor_(base0.r64(), k ^ imm);
+        } else if (v == 1u) {
+            int32_t k2 = (int32_t)ent8_rand32();
+            a.xor_(base0.r64(), k);
+            a.xor_(base0.r64(), k2);
+            a.xor_(base0.r64(), k ^ k2 ^ imm);
+        } else {
+            a.not_(base0.r64());
+            a.xor_(base0.r64(), ~imm);
+        }
     } else {
-        a.xor_(base0.r32(), k);
-        a.xor_(base0.r32(), k ^ imm);
+        if (v == 0u) {
+            a.xor_(base0.r32(), k);
+            a.xor_(base0.r32(), k ^ imm);
+        } else if (v == 1u) {
+            int32_t k2 = (int32_t)ent8_rand32();
+            a.xor_(base0.r32(), k);
+            a.xor_(base0.r32(), k2);
+            a.xor_(base0.r32(), k ^ k2 ^ imm);
+        } else {
+            a.not_(base0.r32());
+            a.xor_(base0.r32(), ~imm);
+        }
     }
+
     return splice_logic_replacement(this, func, ins, ch);
 }
 
@@ -82,14 +104,28 @@ bool obfuscator::mangle_and(vector<function_t>::iterator& func, vector<instructi
     if (!r0.isValid() || r0.id() == x86::rsp.id()) return false;
 
     uint32_t imm = (uint32_t)op1.imm.value.u;
-    uint32_t extra = ent8_rand32() & ~imm;
-    uint32_t mask1 = imm | extra;
-    if (mask1 == imm) return false;
-
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    a.and_(r0, (int32_t)mask1);
-    a.and_(r0, (int32_t)imm);
+    const uint32_t v = ent8_rand32() % 3u;
+    if (v == 1u) {
+        a.not_(r0);
+        a.or_(r0, (int32_t)~imm);
+        a.not_(r0);
+    } else {
+        uint32_t extra = ent8_rand32() & ~imm;
+        uint32_t mask1 = imm | extra;
+        if (mask1 == imm) return false;
+        if (v == 0u) {
+            a.and_(r0, (int32_t)mask1);
+            a.and_(r0, (int32_t)imm);
+        } else {
+            uint32_t mask2 = imm | (ent8_rand32() & ~imm);
+            a.and_(r0, (int32_t)mask1);
+            a.and_(r0, (int32_t)mask2);
+            a.and_(r0, (int32_t)imm);
+        }
+    }
+
     return splice_logic_replacement(this, func, ins, ch);
 }
 
@@ -106,19 +142,36 @@ bool obfuscator::mangle_or(vector<function_t>::iterator& func, vector<instructio
     uint32_t imm = (uint32_t)op1.imm.value.u;
     if (imm == 0) return false;
 
-    uint32_t rand_mask = ent8_rand32();
-    uint32_t m1 = imm & rand_mask;
-    uint32_t m2 = imm & ~rand_mask;
-    if (m1 == 0 || m2 == 0) {
-        uint32_t low_bit = imm & (0u - imm);
-        m1 = low_bit;
-        m2 = imm ^ low_bit;
-        if (m1 == 0 || m2 == 0) return false;
-    }
-
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    a.or_(r0, (int32_t)m1);
-    a.or_(r0, (int32_t)m2);
+    const uint32_t v = ent8_rand32() % 3u;
+    if (v == 1u) {
+        a.not_(r0);
+        a.and_(r0, (int32_t)~imm);
+        a.not_(r0);
+    } else {
+        uint32_t rand_mask = ent8_rand32();
+        uint32_t m1 = imm & rand_mask;
+        uint32_t m2 = imm & ~rand_mask;
+        if (m1 == 0 || m2 == 0) {
+            uint32_t low_bit = imm & (0u - imm);
+            m1 = low_bit;
+            m2 = imm ^ low_bit;
+            if (m1 == 0 || m2 == 0) return false;
+        }
+
+        if (v == 0u) {
+            a.or_(r0, (int32_t)m1);
+            a.or_(r0, (int32_t)m2);
+        } else {
+            uint32_t r2 = ent8_rand32();
+            uint32_t m2a = m2 & r2;
+            uint32_t m2b = m2 & ~r2;
+            a.or_(r0, (int32_t)m1);
+            a.or_(r0, (int32_t)m2a);
+            a.or_(r0, (int32_t)m2b);
+        }
+    }
+
     return splice_logic_replacement(this, func, ins, ch);
 }

@@ -21,21 +21,18 @@ bool obfuscator::inject_dead_code(vector<obfuscator::function_t>::iterator& func
     uint8_t rot = (uint8_t)(ent8_rand32() % 62u + 1u);
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    a.pushfq();
-    a.push(asmrd1);
+    PolyFrameState pf = (rd1 != rd2) ? emit_poly_frame_save(a, {asmrd1, asmrd2}) : emit_poly_frame_save(a, {asmrd1});
     a.mov(asmrd1, asmrl);
     a.add(asmrd1, (int64_t)k1);
     a.ror(asmrd1, rot);
     a.xor_(asmrd1, (int64_t)k2);
     a.add(asmrd1, asmrl);
     if (rd1 != rd2) {
-        a.push(asmrd2);
         a.mov(asmrd2, asmrd1);
         a.xor_(asmrd2, asmrl);
-        a.pop(asmrd2);
     }
-    a.pop(asmrd1);
-    a.popfq();
+
+    emit_poly_frame_restore(a, pf);
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
     if (ssz == 0) return false;

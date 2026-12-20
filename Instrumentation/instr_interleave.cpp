@@ -17,13 +17,11 @@ bool obfuscator::interleave_instructions(vector<obfuscator::function_t>::iterato
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     // Preserve RFLAGS: MOV never modifies flags and often sits between CMP/TEST and Jcc.
-    a.pushfq();
-    a.push(asmdst);
-    a.pop(asmdst);
+    PolyFrameState pf = emit_poly_frame_save(a, {asmdst});
     a.mov(asmdst, asmdst);
     a.add(asmdst, (int32_t)0);
     a.sub(asmdst, (int32_t)0);
-    a.popfq();
+    emit_poly_frame_restore(a, pf);
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
     if (ssz == 0) return false;

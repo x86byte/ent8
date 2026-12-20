@@ -69,17 +69,21 @@ static pair<uint8_t, uint8_t> pick_jcc_pair() {
 //    by exposing a statically-reachable rogue prefix that swallows real code.
 static vector<uint8_t> gadget_jcc_overlap() {
     static const vector<uint8_t> rogues[] = {
-        {0xE8},       // call rel32 (swallows 4 bytes)
-        {0xE9},       // jmp  rel32 (terminates block)
-        {0x68},       // push imm32 (corrupts decompiler SP analysis)
-        {0x48, 0xB8}, // mov rax, imm64 (swallows 8 bytes)
-        {0x0F, 0x84}, // near jz rel32 (spawns bogus CFG edge)
-        {0xFF, 0x25}, // indirect jmp [rip+disp32] (fake IAT thunk)
-        {0x81, 0xEC}, // sub esp, imm32 (corrupts frame tracking)
-        {0xC2, 0x10}, // ret 0x10 (fake function epilogue)
+        {0xE8},             // call rel32 (swallows 4 bytes)
+        {0xE9},             // jmp  rel32 (terminates block)
+        {0x68},             // push imm32 (corrupts decompiler SP analysis)
+        {0x48, 0xB8},       // mov rax, imm64 (swallows 8 bytes)
+        {0x0F, 0x84},       // near jz rel32 (spawns bogus CFG edge)
+        {0x0F, 0x85},       // near jnz rel32 (spawns bogus CFG edge)
+        {0xFF, 0x25},       // indirect jmp [rip+disp32] (fake IAT thunk)
+        {0xFF, 0x15},       // indirect call [rip+disp32] (fake API call)
+        {0x81, 0xEC},       // sub esp, imm32 (corrupts frame tracking)
+        {0x48, 0x83, 0xEC}, // sub rsp, imm8 (corrupts stack tracking)
+        {0x48, 0x89},       // mov [mem], reg (swallows ModRM/disp)
+        {0xC2, 0x10},       // ret 0x10 (fake function epilogue)
     };
     auto [c1, c2] = pick_jcc_pair();
-    const auto& r = rogues[ent8_rand32() % 8u];
+    const auto& r = rogues[ent8_rand32() % (sizeof(rogues) / sizeof(rogues[0]))];
     uint8_t L = (uint8_t)r.size();
     vector<uint8_t> out = {c1, (uint8_t)(2 + L), c2, L};
     out.insert(out.end(), r.begin(), r.end());

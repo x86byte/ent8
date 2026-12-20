@@ -3068,7 +3068,7 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
         uint32_t cursor = (total_size_used + 15u) & ~15u;
         uint32_t sec_limit = sec_code->SizeOfRawData;
         vector<uint32_t> decoy_rvas;
-        constexpr int kNumDecoys = 24;
+        constexpr int kNumDecoys = 48;
         int emitted_decoys = 0;
         for (int di = 0; di < kNumDecoys; ++di) {
             auto& ch = acquire_code_holder();
@@ -3105,7 +3105,7 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
             a.dec(x86::r10d);
             a.jnz(loop_lbl);
             a.bind(done_lbl);
-            if (!decoy_rvas.empty() && (di % 3 == 2)) {
+            if (!decoy_rvas.empty() && (di % 2 == 1)) {
                 // Emit a real relative CALL to an earlier decoy function
                 uint32_t cur_rva = sec_code->VirtualAddress + cursor;
                 uint32_t call_off = (uint32_t)ch.textSection()->buffer().size();

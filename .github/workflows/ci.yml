@@ -251,13 +251,16 @@ jobs:
             }
             $nd = $m['.ndata'].RawPtr + 256
             return [pscustomobject]@{
-              lfanew = $lf; secs = $m; sealOff = $nd
+              lfanew = $lf; secs = $m; sealOff = $nd; ndRaw = $m['.ndata'].RawPtr
+              oep = [BitConverter]::ToUInt32($b, $lf + 24 + 16)
               salt = [BitConverter]::ToUInt32($b, $nd + 0)
               stubLen = [BitConverter]::ToUInt32($b, $nd + 8)
               cookie = [BitConverter]::ToUInt32($b, $nd + 16)
               winCnt = [BitConverter]::ToUInt32($b, $nd + 20)
               w0Rva = [BitConverter]::ToUInt32($b, $nd + 32)
               w1Rva = [BitConverter]::ToUInt32($b, $nd + 48)
+              initFlag = [BitConverter]::ToUInt32($b, $m['.ndata'].RawPtr + 352)
+              strike = [BitConverter]::ToUInt32($b, $m['.ndata'].RawPtr + 356)
             }
           }
           function RvaToRaw($si, [uint32]$rva) {
@@ -277,39 +280,79 @@ jobs:
             }
             return [uint32]$h
           }
-          foreach ($n in @('hello.ent8.exe','taskmgr_cpp.ent8.exe','cmd.ent8.exe','driver_native.ent8.sys','ntoskrnl.ent8.exe')) {
+          foreach ($n in @('hello.ent8.exe','taskmgr_cpp.ent8.exe','taskmgr_rs.ent8.exe','bench_dll_cpp.ent8.dll','bench_dll_rs.ent8.dll','cmd.ent8.exe','driver_native.ent8.sys','ntoskrnl.ent8.exe')) {
             if (-not (Test-Path "ci_work\$n")) { continue }
             $si = Get-SealInfo ([System.IO.File]::ReadAllBytes("ci_work\$n"))
-            if ($si.stubLen -eq 0 -or ($si.cookie -bxor $si.salt) -ne 0x45384F4B -or $si.winCnt -eq 0) {
+            if ($si.stubLen -eq 0 -or ($si.cookie -bxor $si.salt) -ne 0x1F04D988 -or $si.winCnt -eq 0 -or $si.initFlag -ne 0 -or $si.strike -ne 0) {
               throw "Invalid seal header on $n"
             }
           }
-          foreach ($tgt in @(@('hello.ent8.exe',''), @('taskmgr_cpp.ent8.exe',''), @('cmd.ent8.exe','/c echo CMD_OK'))) {
+          function Invoke-TamperProc([string]$exe, [string]$argLine) {
+            $tmpO = "$PWD\ci_work\t_out.txt"; $tmpE = "$PWD\ci_work\t_err.txt"
+            Remove-Item $tmpO,$tmpE -ErrorAction SilentlyContinue
+            $p = if ([string]::IsNullOrEmpty($argLine)) {
+              Start-Process -FilePath $exe -PassThru -NoNewWindow -RedirectStandardOutput $tmpO -RedirectStandardError $tmpE
+            } else {
+              Start-Process -FilePath $exe -ArgumentList $argLine -PassThru -NoNewWindow -RedirectStandardOutput $tmpO -RedirectStandardError $tmpE
+            }
+            if (-not $p.WaitForExit(5000)) { $p.Kill(); throw "Tamper test hung on $exe $argLine" }
+            if ($p.ExitCode -eq 0) { throw "Tamper check failed (exit=0) on $exe $argLine" }
+          }
+          $exeTargets = @(
+            @('hello.ent8.exe','hello.exe',''),
+            @('taskmgr_cpp.ent8.exe','taskmgr_cpp.exe',''),
+            @('cmd.ent8.exe','cmd.exe','/c echo CMD_OK')
+          )
+          if (Test-Path "ci_work\taskmgr_rs.ent8.exe") { $exeTargets += ,@('taskmgr_rs.ent8.exe','taskmgr_rs.exe','') }
+          foreach ($tgt in $exeTargets) {
             $orig = [System.IO.File]::ReadAllBytes("ci_work\$($tgt[0])")
+            $baseBytes = [System.IO.File]::ReadAllBytes("ci_work\$($tgt[1])")
+            $origOep = [BitConverter]::ToUInt32($baseBytes, [BitConverter]::ToInt32($baseBytes, 0x3C) + 24 + 16)
             $si = Get-SealInfo $orig
             $w0Raw = RvaToRaw $si $si.w0Rva
             $w1Raw = if ($si.winCnt -gt 1) { RvaToRaw $si $si.w1Rva } else { [uint32]0 }
             $vectors = @(
-              { param($d) $d[$si.secs['.rsdata'].RawPtr] = 0x90 },
+              { param($d) $d[$si.secs['.rsdata'].RawPtr + 16] = $d[$si.secs['.rsdata'].RawPtr + 16] -bxor 0x55 },
               { param($d) $d[$si.secs['.textx'].RawPtr + 32] = 0xCC },
               { param($d) if ($w1Raw -gt 0) { $d[$w1Raw] = 0xCC } else { $d[$si.sealOff + 16] = 0 } },
               { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $d, $si.sealOff + 16, 4) },
               { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]16), 0, $d, $si.sealOff + 36, 4); [Array]::Copy([BitConverter]::GetBytes([uint32]((Fnv1a $d $w0Raw 16) -bxor $si.salt)), 0, $d, $si.sealOff + 40, 4) },
-              { param($d) $d[$si.secs['.text'].HdrOff + 39] = $d[$si.secs['.text'].HdrOff + 39] -bor 0x80 }
+              { param($d) $d[$si.secs['.text'].HdrOff + 39] = $d[$si.secs['.text'].HdrOff + 39] -bor 0x80 },
+              { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]$origOep), 0, $d, $si.lfanew + 24 + 16, 4) },
+              { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]1), 0, $d, $si.ndRaw + 352, 4) }
             )
             foreach ($vec in $vectors) {
               $mut = [byte[]]$orig.Clone()
               & $vec $mut
               $tmp = "$PWD\ci_work\tamper_ci_tmp.exe"
               [System.IO.File]::WriteAllBytes($tmp, $mut)
-              $psi = [System.Diagnostics.ProcessStartInfo]::new($tmp, $tgt[1])
-              $psi.UseShellExecute = $false; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.CreateNoWindow = $true
-              $p = [System.Diagnostics.Process]::Start($psi)
-              if (-not $p.WaitForExit(5000)) { $p.Kill(); throw "Tamper test hung on $($tgt[0])" }
-              if ($p.ExitCode -eq 0) { throw "Tamper check failed on $($tgt[0])" }
+              Invoke-TamperProc $tmp $tgt[2]
             }
           }
-          Remove-Item ci_work\tamper_ci_tmp.exe -ErrorAction SilentlyContinue
+          $dllTargets = @(@('bench_dll_cpp.ent8.dll','bench_dll_cpp.dll'))
+          if (Test-Path "ci_work\bench_dll_rs.ent8.dll") { $dllTargets += ,@('bench_dll_rs.ent8.dll','bench_dll_rs.dll') }
+          foreach ($dt in $dllTargets) {
+            $orig = [System.IO.File]::ReadAllBytes("ci_work\$($dt[0])")
+            $baseBytes = [System.IO.File]::ReadAllBytes("ci_work\$($dt[1])")
+            $origOep = [BitConverter]::ToUInt32($baseBytes, [BitConverter]::ToInt32($baseBytes, 0x3C) + 24 + 16)
+            $si = Get-SealInfo $orig
+            $w0Raw = RvaToRaw $si $si.w0Rva
+            $dllVecs = @(
+              { param($d) $d[$si.secs['.rsdata'].RawPtr + 16] = $d[$si.secs['.rsdata'].RawPtr + 16] -bxor 0x55 },
+              { param($d) $d[$w0Raw + 32] = $d[$w0Raw + 32] -bxor 0xAA },
+              { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]16), 0, $d, $si.sealOff + 36, 4); [Array]::Copy([BitConverter]::GetBytes([uint32]((Fnv1a $d $w0Raw 16) -bxor $si.salt)), 0, $d, $si.sealOff + 40, 4) },
+              { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]$origOep), 0, $d, $si.lfanew + 24 + 16, 4) },
+              { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]$origOep), 0, $d, $si.lfanew + 24 + 16, 4); [Array]::Copy([BitConverter]::GetBytes([uint64]0), 0, $d, $si.lfanew + 24 + 112 + 72, 8) }
+            )
+            foreach ($vec in $dllVecs) {
+              $mut = [byte[]]$orig.Clone()
+              & $vec $mut
+              $tmp = "$PWD\ci_work\tamper_ci_tmp.dll"
+              [System.IO.File]::WriteAllBytes($tmp, $mut)
+              Invoke-TamperProc "$PWD\ci_work\bench_dll_host.exe" $tmp
+            }
+          }
+          Remove-Item ci_work\tamper_ci_tmp.exe, ci_work\tamper_ci_tmp.dll, ci_work\t_out.txt, ci_work\t_err.txt -ErrorAction SilentlyContinue
           Write-Output "Anti-tamper and seal verification passed across all vectors"
 
       - name: Upload Release artifact

@@ -1,4 +1,5 @@
 #include "../Core/ent8_engine.hpp"
+
 using namespace std;
 
 bool obfuscator::mangle_push(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {

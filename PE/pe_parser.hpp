@@ -4,7 +4,9 @@
 #include <utility>
 #include <cstdint>
 #include <Windows.h>
+
 using namespace std;
+
 enum class PeType { EXE, DLL, SYS, UNKNOWN };
 enum class PeArch { X64, X86, UNKNOWN };
 

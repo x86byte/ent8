@@ -1,5 +1,6 @@
 #include "../Core/ent8_engine.hpp"
 #include "../Materialization/semantic_bridge.hpp"
+
 using namespace std;
 
 static void resolve_internal_branches(vector<obfuscator::instruction_t>& jit, int func_id) {

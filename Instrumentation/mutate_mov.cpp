@@ -1,4 +1,5 @@
 #include "../Core/ent8_engine.hpp"
+
 using namespace std;
 
 bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function,

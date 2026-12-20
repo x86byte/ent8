@@ -16,6 +16,7 @@
 #include <PDB_PublicSymbolStream.h>
 #include <PDB_CoalescedMSFStream.h>
 #include <PDB_DBITypes.h>
+
 using namespace std;
 
 static string find_pdb_path(PeFile* pe) {

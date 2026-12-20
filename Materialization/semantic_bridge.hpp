@@ -6,6 +6,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <Zydis/Zydis.h>
+
 using namespace std;
 
 struct RegSet {

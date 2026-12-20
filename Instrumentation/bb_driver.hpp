@@ -3,6 +3,7 @@
 #include "../Materialization/semantic_bridge.hpp"
 #include <vector>
 #include <unordered_map>
+
 using namespace std;
 
 struct ObfBlock {

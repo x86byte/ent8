@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+
 using namespace std;
 
 uint32_t PeFile::align_up(uint32_t val, uint32_t alignment) {

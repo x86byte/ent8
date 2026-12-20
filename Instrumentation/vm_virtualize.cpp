@@ -4,6 +4,7 @@
 #include <array>
 #include <numeric>
 #include <random>
+
 using namespace std;
 
 // Hardened x64 Register-Based Bytecode Virtual Machine (ent8 VM v4):

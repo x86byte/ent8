@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <functional>
 #include <cassert>
+
 using namespace std;
 
 int RegSet::reg_to_idx(ZydisRegister r) {

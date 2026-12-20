@@ -1,4 +1,5 @@
 #include "../Core/ent8_engine.hpp"
+
 using namespace std;
 
 bool obfuscator::obfuscate_ff(vector<obfuscator::function_t>::iterator& function,

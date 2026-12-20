@@ -10,7 +10,9 @@
 #endif
 #include <windows.h>
 #include <cstdint>
+
 using namespace std;
+
 #ifndef UNW_FLAG_NHANDLER
 static constexpr BYTE UNW_FLAG_NHANDLER = 0x0;
 static constexpr BYTE UNW_FLAG_EHANDLER = 0x1;

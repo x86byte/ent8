@@ -10,8 +10,10 @@
 #include <chrono>
 #include <stdexcept>
 #include "../Utils/ent8_Macros.hpp"
+
 using namespace std;
 namespace fs = filesystem;
+
 FILE* g_logfile = nullptr;
 
 static void log_open(const char* target_path) {

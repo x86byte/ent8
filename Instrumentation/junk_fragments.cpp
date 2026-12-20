@@ -1,6 +1,7 @@
 #include "../Core/ent8_engine.hpp"
 #include "../Materialization/semantic_bridge.hpp"
 #include <cstddef>
+
 using namespace std;
 
 static vector<ZydisRegister> get_function_dead_registers(vector<obfuscator::function_t>::iterator& func_iter,

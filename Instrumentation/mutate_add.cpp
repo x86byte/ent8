@@ -1,4 +1,5 @@
 #include "../Core/ent8_engine.hpp"
+
 using namespace std;
 
 static bool flags_may_be_read_after(const vector<obfuscator::instruction_t>& instrs,

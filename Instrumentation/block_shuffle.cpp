@@ -2,6 +2,7 @@
 #include "../Materialization/semantic_bridge.hpp"
 #include <random>
 #include <algorithm>
+
 using namespace std;
 
 static bool never_falls_through(const obfuscator::instruction_t& ins) {

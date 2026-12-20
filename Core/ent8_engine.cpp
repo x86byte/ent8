@@ -11,7 +11,9 @@
 #include <intrin.h>
 #include <Windows.h>
 #include <eh.h>
+
 using namespace std;
+
 ZydisFormatter zy_formatter;
 atomic<int> obfuscator::instruction_id{0};
 int obfuscator::function_iterator = 0;

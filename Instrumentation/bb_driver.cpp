@@ -1,6 +1,7 @@
 #include "../Core/ent8_engine.hpp"
 #include "bb_driver.hpp"
 #include <algorithm>
+
 using namespace std;
 
 FuncBlockView obfuscator::build_block_view(int func_id) {

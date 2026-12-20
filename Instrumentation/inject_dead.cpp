@@ -1,5 +1,6 @@
 #include "../Core/ent8_engine.hpp"
 #include "../Materialization/semantic_bridge.hpp"
+
 using namespace std;
 
 bool obfuscator::inject_dead_code(vector<obfuscator::function_t>::iterator& func,

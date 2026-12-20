@@ -1,4 +1,5 @@
 #include "../Core/ent8_engine.hpp"
+
 using namespace std;
 
 static bool next_is_jcc(const vector<obfuscator::instruction_t>& instrs,

@@ -1091,7 +1091,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 const auto& fn = functions[fi];
                 if (fn.has_jumptables || fn.reloc_base_va == 0 || fn.size < 24u) continue;
                 const uint32_t wrva = txt_s->VirtualAddress + fn.offset;
-                if (wrva < buf_sz64 && buf[wrva] == 0xE9) w_cands.push_back(fi);
+                if (wrva < buf_sz64 && (buf[wrva] == 0xE9 || buf[wrva] == 0xEB)) w_cands.push_back(fi);
             }
             sort(w_cands.begin(), w_cands.end(),
                  [&](size_t a, size_t b) { return functions[a].size > functions[b].size; });
@@ -3001,12 +3001,60 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
         }
         uint32_t src_rva = (uint32_t)src_rva64;
         uint32_t dst_rva = (uint32_t)dst_rva64;
-        int32_t disp = (int32_t)(dst_rva - src_rva - 5);
         uint32_t poison_end = (uint32_t)min<uint64_t>(buf_size, src_rva64 + fn.size);
-        for (uint32_t i = src_rva + 5; i < poison_end; ++i)
-            base[i] = (uint8_t)(rand() % 256);
-        base[src_rva] = 0xE9;
-        *(int32_t*)(base + src_rva + 1) = disp;
+
+        static const uint8_t kDecoyFrags[][4] = {
+            {4, 0x48, 0x83, 0xEC}, // sub rsp, imm8 (partial + imm)
+            {3, 0x48, 0x89, 0xC8}, // mov rax, rcx
+            {3, 0x48, 0x85, 0xC0}, // test rax, rax
+            {2, 0x31, 0xC0, 0x00}, // xor eax, eax
+            {3, 0x48, 0x89, 0xD8}, // mov rax, rbx
+            {1, 0x53, 0x00, 0x00}, // push rbx
+            {1, 0x5B, 0x00, 0x00}, // pop rbx
+            {1, 0x90, 0x00, 0x00}, // nop
+            {3, 0x44, 0x89, 0xC0}, // mov eax, r8d
+            {1, 0xC3, 0x00, 0x00}, // ret
+            {1, 0xCC, 0x00, 0x00}, // int3
+        };
+        auto fill_code_decoys = [&](uint32_t from, uint32_t to) {
+            uint32_t pos = from;
+            while (pos < to) {
+                const uint32_t rem = to - pos;
+                const auto& f = kDecoyFrags[ent8_rand32() % (sizeof(kDecoyFrags) / sizeof(kDecoyFrags[0]))];
+                if (f[0] == 4u && rem >= 4u) {
+                    base[pos + 0] = f[1];
+                    base[pos + 1] = f[2];
+                    base[pos + 2] = f[3];
+                    base[pos + 3] = (uint8_t)(0x20u + (ent8_rand32() & 0x38u));
+                    pos += 4u;
+                } else if (f[0] <= 3u && f[0] <= rem) {
+                    for (uint32_t k = 0; k < f[0]; ++k)
+                        base[pos + k] = f[k + 1];
+                    pos += f[0];
+                } else {
+                    base[pos++] = (ent8_rand32() & 1u) ? 0x90u : 0xCCu;
+                }
+            }
+        };
+
+        const bool use_skip_wrap = (fn.size >= 16u && (uint64_t)src_rva + 16ULL <= buf_size && (ent8_rand32() & 1u));
+        if (use_skip_wrap) {
+            const uint32_t skip = 2u + (ent8_rand32() % 5u);
+            const uint32_t jmp_off = 2u + skip;
+            const int32_t disp = (int32_t)((int64_t)dst_rva - (int64_t)(src_rva + jmp_off + 5u));
+            base[src_rva] = 0xEB;
+            base[src_rva + 1u] = (uint8_t)skip;
+            fill_code_decoys(src_rva + 2u, src_rva + jmp_off);
+            base[src_rva + jmp_off] = 0xE9;
+            *(int32_t*)(base + src_rva + jmp_off + 1u) = disp;
+            fill_code_decoys(src_rva + jmp_off + 5u, poison_end);
+        } else {
+            const int32_t disp = (int32_t)((int64_t)dst_rva - (int64_t)(src_rva + 5u));
+            fill_code_decoys(src_rva + 5u, poison_end);
+            base[src_rva] = 0xE9;
+            *(int32_t*)(base + src_rva + 1u) = disp;
+        }
+
         ++n_written;
     }
     dbg_log("[dbg] emit_trampolines: %d trampolines written, %d skipped\n", n_written, n_skipped);

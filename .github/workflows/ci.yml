@@ -299,14 +299,14 @@ jobs:
             if ($p.ExitCode -eq 0) { throw "Tamper check failed (exit=0) on $exe $argLine" }
           }
           $exeTargets = @(
-            @('hello.ent8.exe','hello.exe',''),
-            @('taskmgr_cpp.ent8.exe','taskmgr_cpp.exe',''),
-            @('cmd.ent8.exe','cmd.exe','/c echo CMD_OK')
+            @{ Prot='hello.ent8.exe'; Base='hello.exe'; Args='' },
+            @{ Prot='taskmgr_cpp.ent8.exe'; Base='taskmgr_cpp.exe'; Args='' },
+            @{ Prot='cmd.ent8.exe'; Base='cmd.exe'; Args='/c echo CMD_OK' }
           )
-          if (Test-Path "ci_work\taskmgr_rs.ent8.exe") { $exeTargets += ,@('taskmgr_rs.ent8.exe','taskmgr_rs.exe','') }
+          if (Test-Path "ci_work\taskmgr_rs.ent8.exe") { $exeTargets += @{ Prot='taskmgr_rs.ent8.exe'; Base='taskmgr_rs.exe'; Args='' } }
           foreach ($tgt in $exeTargets) {
-            $orig = [System.IO.File]::ReadAllBytes("ci_work\$($tgt[0])")
-            $baseBytes = [System.IO.File]::ReadAllBytes("ci_work\$($tgt[1])")
+            $orig = [System.IO.File]::ReadAllBytes("ci_work\$($tgt.Prot)")
+            $baseBytes = [System.IO.File]::ReadAllBytes("ci_work\$($tgt.Base)")
             $origOep = [BitConverter]::ToUInt32($baseBytes, [BitConverter]::ToInt32($baseBytes, 0x3C) + 24 + 16)
             $si = Get-SealInfo $orig
             $w0Raw = RvaToRaw $si $si.w0Rva
@@ -326,14 +326,14 @@ jobs:
               & $vec $mut
               $tmp = "$PWD\ci_work\tamper_ci_tmp.exe"
               [System.IO.File]::WriteAllBytes($tmp, $mut)
-              Invoke-TamperProc $tmp $tgt[2]
+              Invoke-TamperProc $tmp $tgt.Args
             }
           }
-          $dllTargets = @(@('bench_dll_cpp.ent8.dll','bench_dll_cpp.dll'))
-          if (Test-Path "ci_work\bench_dll_rs.ent8.dll") { $dllTargets += ,@('bench_dll_rs.ent8.dll','bench_dll_rs.dll') }
+          $dllTargets = @( @{ Prot='bench_dll_cpp.ent8.dll'; Base='bench_dll_cpp.dll' } )
+          if (Test-Path "ci_work\bench_dll_rs.ent8.dll") { $dllTargets += @{ Prot='bench_dll_rs.ent8.dll'; Base='bench_dll_rs.dll' } }
           foreach ($dt in $dllTargets) {
-            $orig = [System.IO.File]::ReadAllBytes("ci_work\$($dt[0])")
-            $baseBytes = [System.IO.File]::ReadAllBytes("ci_work\$($dt[1])")
+            $orig = [System.IO.File]::ReadAllBytes("ci_work\$($dt.Prot)")
+            $baseBytes = [System.IO.File]::ReadAllBytes("ci_work\$($dt.Base)")
             $origOep = [BitConverter]::ToUInt32($baseBytes, [BitConverter]::ToInt32($baseBytes, 0x3C) + 24 + 16)
             $si = Get-SealInfo $orig
             $w0Raw = RvaToRaw $si $si.w0Rva

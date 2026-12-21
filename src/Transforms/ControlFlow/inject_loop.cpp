@@ -16,26 +16,41 @@ bool obfuscator::obfuscate_loop_instr(vector<obfuscator::function_t>::iterator& 
     if (!asmrd1.isValid() || !asmrl.isValid()) return false;
     if (!asmrd1.isGpq() || !asmrl.isGpq()) return false;
     int depth = max(1, info.loop_depth);
-    bool use_fake_induction = (info.rva / 4) % 2 == 0;
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    a.pushfq();
-    a.push(asmrd1);
-    if (use_fake_induction) {
+    PolyFrameState pf = emit_poly_frame_save(a, {asmrd1});
+    const uint32_t mode = ent8_rand32() % 4u;
+    if (mode == 0u) {
         int32_t stride = (int32_t)((ent8_rand32() % 16u + 1u) * (uint32_t)depth);
-        uint8_t mix = (uint8_t)(7 * depth % 62 + 1);
+        uint8_t mix = (uint8_t)((7 * depth) % 62 + 1);
         a.mov(asmrd1, asmrl);
         a.add(asmrd1, (int64_t)stride);
         a.ror(asmrd1, mix);
-    } else {
+    } else if (mode == 1u) {
         int32_t k1 = (int32_t)(ent8_rand32() % 0x3FFF00u + (uint32_t)(depth * 0x13));
         a.mov(asmrd1, asmrl);
         a.xor_(asmrd1, (int64_t)k1);
         a.add(asmrd1, asmrl);
         a.add(asmrd1, asmrd1);
+    } else if (mode == 2u) {
+        int32_t m = (int32_t)((ent8_rand32() & 0x3FFFFEu) | (uint32_t)(depth * 2 + 1));
+        int32_t c = (int32_t)(ent8_rand32() % 0x3FFFFFu + 1u);
+        uint8_t sh = (uint8_t)(1u + (ent8_rand32() % 15u));
+        a.mov(asmrd1, asmrl);
+        a.imul(asmrd1, asmrd1, m);
+        a.add(asmrd1, (int64_t)c);
+        a.shr(asmrd1, sh);
+        a.xor_(asmrd1, asmrl);
+    } else {
+        int32_t k1 = (int32_t)(ent8_rand32() % 0x3FFFFFu + 5u);
+        uint8_t r1 = (uint8_t)(1u + (ent8_rand32() % 61u));
+        a.mov(asmrd1, asmrl);
+        a.neg(asmrd1);
+        a.add(asmrd1, (int64_t)k1);
+        a.rol(asmrd1, r1);
+        a.bswap(asmrd1);
     }
-    a.pop(asmrd1);
-    a.popfq();
+    emit_poly_frame_restore(a, pf);
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
     if (ssz == 0) return false;

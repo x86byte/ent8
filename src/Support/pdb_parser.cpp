@@ -33,6 +33,7 @@
 #include <PDB_PublicSymbolStream.h>
 #include <PDB_CoalescedMSFStream.h>
 #include <PDB_DBITypes.h>
+#include <Zydis/Zydis.h>
 
 using namespace std;
 
@@ -92,6 +93,134 @@ static vector<PdbReader::FuncInfo> enumerate_from_pdata(PeFile* pe) {
     return functions;
 }
 
+static size_t discover_pdbless_leaf_functions(PeFile* pe, vector<PdbReader::FuncInfo>& functions) {
+    auto* opt = &pe->nt()->OptionalHeader;
+    if (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE || functions.empty())
+        return 0u;
+    auto* txt = pe->section(".text");
+    if (!txt)
+        return 0u;
+    const uint32_t txt_start = txt->VirtualAddress;
+    const uint64_t txt_span = min(txt->Misc.VirtualSize, txt->SizeOfRawData);
+    const size_t img_size = pe->buffer()->size();
+    if (txt_start >= img_size || txt_span == 0u)
+        return 0u;
+    const uint32_t txt_end = (uint32_t)min<uint64_t>(img_size, (uint64_t)txt_start + txt_span);
+    const uint8_t* raw = pe->buffer()->data();
+
+    auto in_existing = [&](uint32_t off) -> bool {
+        auto it = upper_bound(functions.begin(), functions.end(), off,
+                              [](uint32_t v, const PdbReader::FuncInfo& f) { return v < f.offset; });
+        if (it == functions.begin())
+            return false;
+        --it;
+        return off >= it->offset && off < (it->offset + it->code_size);
+    };
+
+    ZydisDecoder dec{};
+    if (!ZYAN_SUCCESS(ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)))
+        return 0u;
+    ZydisDecodedInstruction ins{};
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+
+    vector<uint32_t> cand_offs;
+    const uint32_t txt_len = txt_end - txt_start;
+    for (const auto& fn : functions) {
+        if (fn.offset >= txt_len || fn.code_size == 0u)
+            continue;
+        uint32_t cur = fn.offset;
+        const uint32_t end = min<uint32_t>(txt_len, fn.offset + fn.code_size);
+        while (cur < end) {
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, raw + txt_start + cur, end - cur, &ins, ops)))
+                break;
+            if (ins.mnemonic == ZYDIS_MNEMONIC_CALL && ins.operand_count >= 1 &&
+                ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative) {
+                const int64_t tgt_off = (int64_t)cur + ins.length + ops[0].imm.value.s;
+                if (tgt_off >= 0 && tgt_off < (int64_t)txt_len) {
+                    const uint32_t to = (uint32_t)tgt_off;
+                    if (!in_existing(to)) {
+                        const uint8_t prev = (to > 0u) ? raw[txt_start + to - 1u] : 0xCCu;
+                        if (((txt_start + to) & 0xFu) == 0u || prev == 0xCCu || prev == 0x90u || prev == 0xC3u)
+                            cand_offs.push_back(to);
+                    }
+                }
+            }
+            cur += ins.length;
+        }
+    }
+    if (cand_offs.empty())
+        return 0u;
+    sort(cand_offs.begin(), cand_offs.end());
+    cand_offs.erase(unique(cand_offs.begin(), cand_offs.end()), cand_offs.end());
+
+    vector<PdbReader::FuncInfo> discovered;
+    for (size_t ci = 0; ci < cand_offs.size(); ++ci) {
+        const uint32_t start = cand_offs[ci];
+        if (in_existing(start))
+            continue;
+        uint32_t limit = min<uint32_t>(txt_len, start + 1024u);
+        auto nit = upper_bound(functions.begin(), functions.end(), start,
+                               [](uint32_t v, const PdbReader::FuncInfo& f) { return v < f.offset; });
+        if (nit != functions.end() && nit->offset < limit)
+            limit = nit->offset;
+        if (ci + 1u < cand_offs.size() && cand_offs[ci + 1u] < limit)
+            limit = cand_offs[ci + 1u];
+        if (limit <= start + 3u)
+            continue;
+
+        uint32_t cur = start;
+        uint32_t max_br = start;
+        bool ok = false;
+        while (cur < limit) {
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, raw + txt_start + cur, limit - cur, &ins, ops)))
+                break;
+            // Enforce Windows x64 ABI leaf invariant: no calls, no stack frame pushes/pops, no indirect jumps
+            if (ins.mnemonic == ZYDIS_MNEMONIC_CALL || ins.mnemonic == ZYDIS_MNEMONIC_PUSH ||
+                ins.mnemonic == ZYDIS_MNEMONIC_POP || ins.mnemonic == ZYDIS_MNEMONIC_INT3)
+                break;
+            if (ins.mnemonic == ZYDIS_MNEMONIC_JMP && ins.operand_count >= 1 &&
+                ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                break;
+            if ((ins.mnemonic == ZYDIS_MNEMONIC_JMP || ins.meta.category == ZYDIS_CATEGORY_COND_BR) &&
+                ins.operand_count >= 1 && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative) {
+                const int64_t bt = (int64_t)cur + ins.length + ops[0].imm.value.s;
+                if (bt < (int64_t)start || bt >= (int64_t)limit)
+                    break;
+                if ((uint32_t)bt > max_br)
+                    max_br = (uint32_t)bt;
+            }
+            cur += ins.length;
+            if (ins.mnemonic == ZYDIS_MNEMONIC_RET || ins.mnemonic == ZYDIS_MNEMONIC_UD2 ||
+                ins.mnemonic == ZYDIS_MNEMONIC_JMP) {
+                if (cur >= max_br) {
+                    ok = true;
+                    break;
+                }
+            }
+        }
+        const uint32_t sz = cur - start;
+        if (ok && sz >= 4u && sz <= 1024u) {
+            PdbReader::FuncInfo fn{};
+            fn.offset = start;
+            fn.code_size = sz;
+            char name_buf[48];
+            snprintf(name_buf, sizeof(name_buf), "leaf_%08X", txt_start + start);
+            fn.name = name_buf;
+            discovered.push_back(move(fn));
+        }
+    }
+    if (discovered.empty())
+        return 0u;
+    const size_t added = discovered.size();
+    functions.insert(functions.end(), make_move_iterator(discovered.begin()), make_move_iterator(discovered.end()));
+    sort(functions.begin(), functions.end(), [](const PdbReader::FuncInfo& a, const PdbReader::FuncInfo& b) {
+        if (a.offset != b.offset)
+            return a.offset < b.offset;
+        return a.code_size > b.code_size;
+    });
+    return added;
+}
+
 PdbReader::PdbReader(PeFile* pe) : pe_(pe) {}
 
 vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
@@ -99,6 +228,7 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
     string pdb_path = find_pdb_path(pe_);
     if (pdb_path.empty()) {
         if (!pdata_fns.empty()) {
+            discover_pdbless_leaf_functions(pe_, pdata_fns);
             return pdata_fns;
         }
         throw runtime_error("Couldn't find PDB file and no .pdata functions available.");

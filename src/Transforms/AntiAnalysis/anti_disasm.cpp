@@ -26,7 +26,8 @@ using namespace std;
 // opcode prefixes at the tail of complementary-Jcc desync gadgets.
 static int inject_raw_gadget(int fid, vector<obfuscator::instruction_t>& instrs,
                              vector<obfuscator::instruction_t>::iterator& it, const vector<uint8_t>& blob) {
-    if (blob.empty() || blob.size() > 64) return 0;
+    if (blob.empty() || blob.size() > 64)
+        return 0;
     obfuscator::instruction_t ni{};
     ni.load(fid, {0x90}); // allocates inst_id and initializes Zydis fields safely
     ni.block_id = it->block_id;
@@ -44,7 +45,8 @@ static int inject_raw_gadget(int fid, vector<obfuscator::instruction_t>& instrs,
 
 static int inject_blob(int fid, vector<obfuscator::instruction_t>& instrs,
                        vector<obfuscator::instruction_t>::iterator& it, const vector<uint8_t>& blob) {
-    if (blob.empty()) return 0;
+    if (blob.empty())
+        return 0;
     vector<obfuscator::instruction_t> recs;
     uint32_t off = 0;
     obfuscator::DecodedInsn zy{};
@@ -58,7 +60,8 @@ static int inject_blob(int fid, vector<obfuscator::instruction_t>& instrs,
         recs.push_back(move(ni));
         off += zy.info.length;
     }
-    if (recs.empty()) return 0;
+    if (recs.empty())
+        return 0;
     int cnt = (int)recs.size();
     it = instrs.insert(it, make_move_iterator(recs.begin()), make_move_iterator(recs.end()));
     it += cnt;
@@ -238,25 +241,32 @@ static vector<uint8_t> pick_nop() {
 }
 
 static bool safe_to_inject(const vector<obfuscator::instruction_t>::iterator& it) {
-    if (it->isjmpcall) return false;
+    if (it->isjmpcall)
+        return false;
     auto mn = it->zyinstr->info.mnemonic;
-    if (mn == ZYDIS_MNEMONIC_RET) return false;
-    if (mn == ZYDIS_MNEMONIC_PUSH) return false;
-    if (mn == ZYDIS_MNEMONIC_POP) return false;
-    if (mn == ZYDIS_MNEMONIC_LEAVE) return false;
+    if (mn == ZYDIS_MNEMONIC_RET)
+        return false;
+    if (mn == ZYDIS_MNEMONIC_PUSH)
+        return false;
+    if (mn == ZYDIS_MNEMONIC_POP)
+        return false;
+    if (mn == ZYDIS_MNEMONIC_LEAVE)
+        return false;
     return true;
 }
 
 bool obfuscator::mangle_ff(vector<obfuscator::function_t>::iterator& func,
                            vector<obfuscator::instruction_t>::iterator& instruction) {
-    if (!safe_to_inject(instruction)) return false;
+    if (!safe_to_inject(instruction))
+        return false;
     inject_raw_gadget(func->func_id, func->instructions, instruction, pick_aggressive_gadget());
     return true;
 }
 
 bool obfuscator::splice_junk(vector<obfuscator::function_t>::iterator& func,
                              vector<obfuscator::instruction_t>::iterator& instruction) {
-    if (!safe_to_inject(instruction)) return false;
+    if (!safe_to_inject(instruction))
+        return false;
     if ((ent8_rand32() % 3u) != 0u)
         inject_raw_gadget(func->func_id, func->instructions, instruction, pick_aggressive_gadget());
     else
@@ -266,8 +276,10 @@ bool obfuscator::splice_junk(vector<obfuscator::function_t>::iterator& func,
 
 bool obfuscator::widen_cf_noise(vector<obfuscator::function_t>::iterator& func,
                                 vector<obfuscator::instruction_t>::iterator& instruction) {
-    if (!safe_to_inject(instruction)) return false;
+    if (!safe_to_inject(instruction))
+        return false;
     inject_raw_gadget(func->func_id, func->instructions, instruction, pick_aggressive_gadget());
-    if ((ent8_rand32() % 3u) == 0u) inject_blob(func->func_id, func->instructions, instruction, pick_nop());
+    if ((ent8_rand32() % 3u) == 0u)
+        inject_blob(func->func_id, func->instructions, instruction, pick_nop());
     return true;
 }

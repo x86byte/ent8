@@ -37,11 +37,13 @@ bool obfuscator::randomize_register_usage(vector<obfuscator::function_t>::iterat
 
     for (size_t idx = 0; idx < func_iter->instructions.size(); ++idx) {
         auto& ins = func_iter->instructions[idx];
-        if (ins.runtime_address == 0 || ins.is_first_instruction || ins.has_relative || ins.isjmpcall) continue;
+        if (ins.runtime_address == 0 || ins.is_first_instruction || ins.has_relative || ins.isjmpcall)
+            continue;
         if (func_iter->prolog_size > 0 && fn_va_start > 0 &&
             (ins.runtime_address - fn_va_start) < func_iter->prolog_size)
             continue;
-        if (!OBF_GATE(6)) continue;
+        if (!OBF_GATE(6))
+            continue;
 
         auto mn = ins.zyinstr->info.mnemonic;
         if (mn != ZYDIS_MNEMONIC_ADD && mn != ZYDIS_MNEMONIC_SUB && mn != ZYDIS_MNEMONIC_XOR &&
@@ -49,16 +51,21 @@ bool obfuscator::randomize_register_usage(vector<obfuscator::function_t>::iterat
             mn != ZYDIS_MNEMONIC_TEST)
             continue;
 
-        if (ins.zyinstr->info.operand_count_visible != 2) continue;
+        if (ins.zyinstr->info.operand_count_visible != 2)
+            continue;
         const auto& op0 = ins.zyinstr->operands[0];
         const auto& op1 = ins.zyinstr->operands[1];
-        if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_REGISTER) continue;
-        if (op0.size != op1.size || (op0.size != 32 && op0.size != 64)) continue;
+        if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_REGISTER)
+            continue;
+        if (op0.size != op1.size || (op0.size != 32 && op0.size != 64))
+            continue;
 
         auto dst = resolve_reg(op0.reg.value);
         auto src = resolve_reg(op1.reg.value);
-        if (!dst.isValid() || !src.isValid()) continue;
-        if (dst.id() == x86::rsp.id() || src.id() == x86::rsp.id() || dst.id() == src.id()) continue;
+        if (!dst.isValid() || !src.isValid())
+            continue;
+        if (dst.id() == x86::rsp.id() || src.id() == x86::rsp.id() || dst.id() == src.id())
+            continue;
 
         x86::Gp alt64;
         x86::Gp alt64_2;
@@ -74,7 +81,8 @@ bool obfuscator::randomize_register_usage(vector<obfuscator::function_t>::iterat
                 }
             }
         }
-        if (!alt64.isValid()) continue;
+        if (!alt64.isValid())
+            continue;
 
         bool is64 = (op0.size == 64);
         x86::Gp d_reg = is64 ? static_cast<x86::Gp>(dst.r64()) : static_cast<x86::Gp>(dst.r32());
@@ -136,9 +144,11 @@ bool obfuscator::randomize_register_usage(vector<obfuscator::function_t>::iterat
         }
 
         size_t sz = ch.textSection()->buffer().size();
-        if (sz == 0) continue;
+        if (sz == 0)
+            continue;
         auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-        if (jit.empty()) continue;
+        if (jit.empty())
+            continue;
 
         int orig_id = ins.inst_id;
         int orig_bid = ins.block_id;

@@ -54,7 +54,8 @@ static inline uint64_t ent8_rand64() {
         uint64_t seed =
             __rdtsc() ^ ((uint64_t)(uintptr_t)&s * 0xD6E8FEB86659FD93ULL) ^ ((uint64_t)seq * 0x9E3779B97F4A7C15ULL);
         s = ent8_splitmix64(seed);
-        if (s == 0) s = 0x9E3779B97F4A7C15ULL;
+        if (s == 0)
+            s = 0x9E3779B97F4A7C15ULL;
     }
     s ^= s >> 12;
     s ^= s << 25;

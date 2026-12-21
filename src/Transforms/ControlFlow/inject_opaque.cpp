@@ -28,7 +28,8 @@ static void resolve_internal_branches(vector<obfuscator::instruction_t>& jit, in
         cur_off += jit[i].zyinstr->info.length;
     }
     for (size_t i = 0; i < jit.size(); ++i) {
-        if (!jit[i].isjmpcall || !jit[i].has_relative) continue;
+        if (!jit[i].isjmpcall || !jit[i].has_relative)
+            continue;
         int64_t rel = 0;
         if (jit[i].relative.size == 8)
             rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
@@ -56,12 +57,15 @@ bool obfuscator::insert_polynomial_opaque(vector<obfuscator::function_t>::iterat
                                           vector<obfuscator::instruction_t>::iterator& instruction,
                                           const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.size() < 3) return false;
+    if (dead_list.size() < 3)
+        return false;
     auto asmrd = resolve_reg(dead_list[0]);
     auto asms = resolve_reg(dead_list[1]);
     auto asmrl = resolve_reg(dead_list[2]);
-    if (!asmrd.isValid() || !asms.isValid() || !asmrl.isValid()) return false;
-    if (!asmrd.isGpq() || !asms.isGpq() || !asmrl.isGpq()) return false;
+    if (!asmrd.isValid() || !asms.isValid() || !asmrl.isValid())
+        return false;
+    if (!asmrd.isGpq() || !asms.isGpq() || !asmrl.isGpq())
+        return false;
 
     // 6 runtime RSP-seeded number-theoretic and bitwise invariants (non-foldable):
     //   v0: (x*(x+1)) & 1 == 0                      (consecutive product parity)
@@ -144,9 +148,11 @@ bool obfuscator::insert_polynomial_opaque(vector<obfuscator::function_t>::iterat
     emit_poly_frame_restore(a, pf);
 
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0) return false;
+    if (sz == 0)
+        return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
@@ -162,12 +168,15 @@ bool obfuscator::insert_xor_chain_opaque(vector<obfuscator::function_t>::iterato
                                          vector<obfuscator::instruction_t>::iterator& instruction,
                                          const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.size() < 3) return false;
+    if (dead_list.size() < 3)
+        return false;
     auto asmrd = resolve_reg(dead_list[0]);
     auto asms = resolve_reg(dead_list[1]);
     auto asmrt = resolve_reg(dead_list[2]);
-    if (!asmrd.isValid() || !asms.isValid() || !asmrt.isValid()) return false;
-    if (!asmrd.isGpq() || !asms.isGpq() || !asmrt.isGpq()) return false;
+    if (!asmrd.isValid() || !asms.isValid() || !asmrt.isValid())
+        return false;
+    if (!asmrd.isGpq() || !asms.isGpq() || !asmrt.isGpq())
+        return false;
     uint32_t k1 = ent8_rand32();
     uint32_t k2 = ent8_rand32();
     auto& ch = acquire_code_holder();
@@ -188,9 +197,11 @@ bool obfuscator::insert_xor_chain_opaque(vector<obfuscator::function_t>::iterato
     a.bind(ok_lbl);
     emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0) return false;
+    if (sz == 0)
+        return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
@@ -226,9 +237,11 @@ bool obfuscator::insert_division_opaque(vector<obfuscator::function_t>::iterator
     a.bind(ok_lbl);
     emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0) return false;
+    if (sz == 0)
+        return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
@@ -243,11 +256,14 @@ bool obfuscator::insert_division_opaque(vector<obfuscator::function_t>::iterator
 bool obfuscator::insert_rotate_opaque(vector<obfuscator::function_t>::iterator& func,
                                       vector<obfuscator::instruction_t>::iterator& instruction, const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.size() < 2) return false;
+    if (dead_list.size() < 2)
+        return false;
     auto asmrd = resolve_reg(dead_list[0]);
     auto asms = resolve_reg(dead_list[1]);
-    if (!asmrd.isValid() || !asms.isValid()) return false;
-    if (!asmrd.isGpq() || !asms.isGpq()) return false;
+    if (!asmrd.isValid() || !asms.isValid())
+        return false;
+    if (!asmrd.isGpq() || !asms.isGpq())
+        return false;
     uint8_t rot1 = (uint8_t)(1u + (ent8_rand32() % 31u));
     uint32_t k = ent8_rand32() | 1u;
     auto& ch = acquire_code_holder();
@@ -267,9 +283,11 @@ bool obfuscator::insert_rotate_opaque(vector<obfuscator::function_t>::iterator& 
     a.bind(ok_lbl);
     emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0) return false;
+    if (sz == 0)
+        return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
@@ -301,13 +319,17 @@ bool obfuscator::insert_opaque_predicate(vector<obfuscator::function_t>::iterato
                                          vector<obfuscator::instruction_t>::iterator& instruction,
                                          const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.size() < 2) return false;
+    if (dead_list.size() < 2)
+        return false;
     auto asmrd = resolve_reg(dead_list[0]);
     auto asms = resolve_reg(dead_list[1]);
-    if (!asmrd.isValid() || !asms.isValid()) return false;
-    if (!asmrd.isGpq() || !asms.isGpq()) return false;
+    if (!asmrd.isValid() || !asms.isValid())
+        return false;
+    if (!asmrd.isGpq() || !asms.isGpq())
+        return false;
     uint32_t m = ent8_rand32() | 1u;
-    if (m == 1u) m = 0x9E3779B1u;
+    if (m == 1u)
+        m = 0x9E3779B1u;
     uint32_t m_inv = modinv32_op(m);
     uint32_t c = ent8_rand32();
     auto& ch = acquire_code_holder();
@@ -327,9 +349,11 @@ bool obfuscator::insert_opaque_predicate(vector<obfuscator::function_t>::iterato
     a.bind(ok_lbl);
     emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0) return false;
+    if (sz == 0)
+        return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;

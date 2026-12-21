@@ -32,8 +32,10 @@ static vector<ZydisRegister> get_function_dead_registers(vector<obfuscator::func
                 used_regs.add(op.reg.value);
             }
             if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
-                if (op.mem.base != ZYDIS_REGISTER_NONE) used_regs.add(op.mem.base);
-                if (op.mem.index != ZYDIS_REGISTER_NONE) used_regs.add(op.mem.index);
+                if (op.mem.base != ZYDIS_REGISTER_NONE)
+                    used_regs.add(op.mem.base);
+                if (op.mem.index != ZYDIS_REGISTER_NONE)
+                    used_regs.add(op.mem.index);
             }
         }
     }
@@ -67,8 +69,10 @@ bool obfuscator::polymorphic_instruction(vector<obfuscator::function_t>::iterato
     for (int n = 0; n < count; n++) {
         ZydisRegister rd = regs[ent8_rand32() % 7u];
         auto asmrd = resolve_reg(rd);
-        if (!asmrd.isValid()) continue;
-        if (!asmrd.isGpq()) continue;
+        if (!asmrd.isValid())
+            continue;
+        if (!asmrd.isGpq())
+            continue;
         uint64_t magic = ent8_rand64();
         uint64_t mask = ent8_rand64();
         uint8_t rot = (uint8_t)(1u + (ent8_rand32() % 61u));
@@ -100,9 +104,11 @@ bool obfuscator::polymorphic_instruction(vector<obfuscator::function_t>::iterato
         }
         emit_poly_frame_restore(a, pf);
         size_t sz = ch.textSection()->buffer().size();
-        if (sz == 0 || sz > 160) continue;
+        if (sz == 0 || sz > 160)
+            continue;
         auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-        if (jit.empty()) continue;
+        if (jit.empty())
+            continue;
         int bid = instr_iter->block_id;
         for (auto& ji : jit)
             ji.block_id = bid;
@@ -116,16 +122,20 @@ bool obfuscator::polymorphic_instruction(vector<obfuscator::function_t>::iterato
 
 bool obfuscator::inject_garbage_junk(vector<obfuscator::function_t>::iterator& func_iter,
                                      vector<obfuscator::instruction_t>::iterator& instr_iter, const InstrInfo& info) {
-    if (instr_iter->isjmpcall) return false;
-    if (instr_iter->zyinstr->info.mnemonic == ZYDIS_MNEMONIC_RET) return false;
+    if (instr_iter->isjmpcall)
+        return false;
+    if (instr_iter->zyinstr->info.mnemonic == ZYDIS_MNEMONIC_RET)
+        return false;
     static const ZydisRegister safe_regs[] = {ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_R10,
                                               ZYDIS_REGISTER_R11};
     int count = 1 + (int)(ent8_rand32() % 2u);
     for (int n = 0; n < count; n++) {
         ZydisRegister rd = safe_regs[ent8_rand32() % 4u];
         auto asmrd = resolve_reg(rd);
-        if (!asmrd.isValid()) continue;
-        if (!asmrd.isGpq()) continue;
+        if (!asmrd.isValid())
+            continue;
+        if (!asmrd.isGpq())
+            continue;
         uint64_t val1 = ent8_rand64();
         int32_t k = (int32_t)((ent8_rand32() & 0x3FFFFEu) + 1u);
         uint8_t rot = (uint8_t)(1u + (ent8_rand32() % 61u));
@@ -154,9 +164,11 @@ bool obfuscator::inject_garbage_junk(vector<obfuscator::function_t>::iterator& f
         }
         emit_poly_frame_restore(a, pf);
         size_t sz = ch.textSection()->buffer().size();
-        if (sz == 0 || sz > 120) continue;
+        if (sz == 0 || sz > 120)
+            continue;
         auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-        if (jit.empty()) continue;
+        if (jit.empty())
+            continue;
         int bid = instr_iter->block_id;
         for (auto& ji : jit)
             ji.block_id = bid;
@@ -170,19 +182,25 @@ bool obfuscator::inject_garbage_junk(vector<obfuscator::function_t>::iterator& f
 
 bool obfuscator::inject_fake_call_graph(vector<obfuscator::function_t>::iterator& func_iter) {
     auto& instrs = func_iter->instructions;
-    if (instrs.size() < 4) return false;
+    if (instrs.size() < 4)
+        return false;
     auto last_m = instrs.back().zyinstr->info.mnemonic;
     if (last_m != ZYDIS_MNEMONIC_RET && last_m != ZYDIS_MNEMONIC_JMP && last_m != ZYDIS_MNEMONIC_UD2 &&
         last_m != ZYDIS_MNEMONIC_INT3)
         return false;
-    if ((ent8_rand32() % 3u) != 0u) return false;
+    if ((ent8_rand32() % 3u) != 0u)
+        return false;
     auto dead_list = get_function_dead_registers(func_iter);
-    if (dead_list.empty()) return false;
+    if (dead_list.empty())
+        return false;
     ZydisRegister rd = dead_list[ent8_rand32() % (uint32_t)dead_list.size()];
     auto asmrd = resolve_reg(rd);
-    if (!asmrd.isValid()) asmrd = resolve_reg(ZYDIS_REGISTER_RAX);
-    if (!asmrd.isValid()) return false;
-    if (!asmrd.isGpq()) return false;
+    if (!asmrd.isValid())
+        asmrd = resolve_reg(ZYDIS_REGISTER_RAX);
+    if (!asmrd.isValid())
+        return false;
+    if (!asmrd.isGpq())
+        return false;
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     auto label_skip = a.newLabel();
@@ -198,9 +216,11 @@ bool obfuscator::inject_fake_call_graph(vector<obfuscator::function_t>::iterator
     emit_poly_frame_restore(a, pf);
     a.ud2();
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0) return false;
+    if (sz == 0)
+        return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     int tail_bid = instrs.back().block_id;
     for (auto& inst : jit) {
         inst.block_id = tail_bid;
@@ -230,11 +250,14 @@ bool obfuscator::inject_register_confusion(vector<obfuscator::function_t>::itera
     uint32_t pick0 = ent8_rand32() % 5u;
     ZydisRegister rd = safe_regs[pick0];
     ZydisRegister rs = safe_regs[ent8_rand32() % 5u];
-    if (rd == rs) rs = safe_regs[(pick0 + 1u) % 5u];
+    if (rd == rs)
+        rs = safe_regs[(pick0 + 1u) % 5u];
     auto asmrd = resolve_reg(rd);
     auto asms = resolve_reg(rs);
-    if (!asmrd.isValid() || !asms.isValid()) return false;
-    if (!asmrd.isGpq() || !asms.isGpq()) return false;
+    if (!asmrd.isValid() || !asms.isValid())
+        return false;
+    if (!asmrd.isGpq() || !asms.isGpq())
+        return false;
     uint64_t imm = ent8_rand64();
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
@@ -246,9 +269,11 @@ bool obfuscator::inject_register_confusion(vector<obfuscator::function_t>::itera
     a.mov(asms, asmrd);
     emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0 || sz > 120) return false;
+    if (sz == 0 || sz > 120)
+        return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
@@ -267,11 +292,14 @@ bool obfuscator::inject_fake_control_flow(vector<obfuscator::function_t>::iterat
     uint32_t pick0 = ent8_rand32() % 5u;
     ZydisRegister rd = safe_regs[pick0];
     ZydisRegister rs = safe_regs[ent8_rand32() % 5u];
-    if (rd == rs) rs = safe_regs[(pick0 + 1u) % 5u];
+    if (rd == rs)
+        rs = safe_regs[(pick0 + 1u) % 5u];
     auto asmrd = resolve_reg(rd);
     auto asms = resolve_reg(rs);
-    if (!asmrd.isValid() || !asms.isValid()) return false;
-    if (!asmrd.isGpq() || !asms.isGpq()) return false;
+    if (!asmrd.isValid() || !asms.isValid())
+        return false;
+    if (!asmrd.isGpq() || !asms.isGpq())
+        return false;
     uint64_t imm1 = ent8_rand64();
     uint64_t imm2 = ent8_rand64();
     auto& ch = acquire_code_holder();
@@ -284,9 +312,11 @@ bool obfuscator::inject_fake_control_flow(vector<obfuscator::function_t>::iterat
     a.cmove(asms, asmrd);
     emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0 || sz > 120) return false;
+    if (sz == 0 || sz > 120)
+        return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;

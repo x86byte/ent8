@@ -46,10 +46,14 @@ bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function,
         if (x86_reg.isValid() && x86_reg.id() != x86::rsp.id()) {
             int bit_of_value = instruction->zyinstr->info.raw.imm->size;
             auto usingregister = x86_reg;
-            if (bit_of_value == 8 && !usingregister.isGpb()) return false;
-            if (bit_of_value == 16 && !usingregister.isGpw()) return false;
-            if (bit_of_value == 32 && !usingregister.isGpd()) return false;
-            if (bit_of_value == 64 && !usingregister.isGpq()) return false;
+            if (bit_of_value == 8 && !usingregister.isGpb())
+                return false;
+            if (bit_of_value == 16 && !usingregister.isGpw())
+                return false;
+            if (bit_of_value == 32 && !usingregister.isGpd())
+                return false;
+            if (bit_of_value == 64 && !usingregister.isGpq())
+                return false;
 
             const size_t imm_off = instruction->zyinstr->info.raw.imm->offset;
             uint8_t* imm_ptr = &instruction->raw_bytes.data()[imm_off];
@@ -57,14 +61,16 @@ bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function,
             auto& ch = acquire_code_holder();
             asmjit::x86::Assembler a(&ch);
             PolyFrameState pf;
-            if (keep_flags) pf = emit_poly_frame_save(a, {});
+            if (keep_flags)
+                pf = emit_poly_frame_save(a, {});
 
             switch (bit_of_value) {
             case 8: {
                 uint8_t orig = *imm_ptr;
                 uint8_t c = (uint8_t)(ent8_rand32() % 255u + 1u);
                 uint8_t m = (uint8_t)(ent8_rand32() % 255u + 1u);
-                if (!m) m = 0x5Du;
+                if (!m)
+                    m = 0x5Du;
                 if ((ent8_rand32() & 1u) == 0u) {
                     *reinterpret_cast<uint8_t*>(imm_ptr) = static_cast<uint8_t>((uint8_t)(orig + c) ^ m);
                     a.xor_(usingregister, m);
@@ -85,7 +91,8 @@ bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function,
                 uint16_t orig = *reinterpret_cast<uint16_t*>(imm_ptr);
                 uint16_t c = (uint16_t)(ent8_rand32() & 0xFFFFu);
                 uint16_t m = (uint16_t)(ent8_rand32() & 0xFFFFu);
-                if (!m) m = 0x4B1Du;
+                if (!m)
+                    m = 0x4B1Du;
                 if ((ent8_rand32() & 1u) == 0u) {
                     *reinterpret_cast<uint16_t*>(imm_ptr) = static_cast<uint16_t>((uint16_t)(orig + c) ^ m);
                     a.xor_(usingregister, m);
@@ -108,14 +115,17 @@ bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function,
                 if (variant == 0u) {
                     uint32_t c = ent8_rand32();
                     uint32_t m = ent8_rand32();
-                    if (!m) m = 0x9E3779B9u;
-                    if (!c) c = 0x85EBCA6Bu;
+                    if (!m)
+                        m = 0x9E3779B9u;
+                    if (!c)
+                        c = 0x85EBCA6Bu;
                     *reinterpret_cast<uint32_t*>(imm_ptr) = (uint32_t)((orig + c) ^ m);
                     a.xor_(usingregister, m);
                     a.sub(usingregister, c);
                 } else if (variant == 1u) {
                     uint32_t a_mul = ent8_rand32() | 1u;
-                    if (a_mul == 1u) a_mul = 0x9E3779B1u;
+                    if (a_mul == 1u)
+                        a_mul = 0x9E3779B1u;
                     uint32_t a_inv = 1u;
                     for (int k = 0; k < 5; ++k)
                         a_inv *= 2u - a_mul * a_inv;
@@ -140,8 +150,10 @@ bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function,
             case 64: {
                 int32_t c32 = (int32_t)(ent8_rand32() | 1u);
                 int32_t m32 = (int32_t)ent8_rand32();
-                if (!m32) m32 = 0x9E3779B9;
-                if (!c32) c32 = 0x85EBCA6B;
+                if (!m32)
+                    m32 = 0x9E3779B9;
+                if (!c32)
+                    c32 = 0x85EBCA6B;
                 int64_t c = c32, m = m32; // sign-extended like `sub/xor r64, imm32`
                 uint64_t orig = *reinterpret_cast<uint64_t*>(imm_ptr);
                 uint32_t variant = ent8_rand32() % 3u;
@@ -168,15 +180,18 @@ bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function,
             }
             }
 
-            if (keep_flags) emit_poly_frame_restore(a, pf);
+            if (keep_flags)
+                emit_poly_frame_restore(a, pf);
 
             /* Emit the decode stub into pooled asmjit buffer, then decode
                it into instruction records via Zydis for splicing. */
             const uint8_t* sb = ch.textSection()->buffer().data();
             const size_t ssz = ch.textSection()->buffer().size();
-            if (ssz == 0) return false;
+            if (ssz == 0)
+                return false;
             auto encode_stub = this->disassemble_blob(sb, (uint32_t)ssz);
-            if (encode_stub.empty()) return false;
+            if (encode_stub.empty())
+                return false;
             int bid = instruction->block_id;
             for (auto& ji : encode_stub)
                 ji.block_id = bid;

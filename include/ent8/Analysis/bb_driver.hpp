@@ -52,28 +52,34 @@ struct FuncBlockView {
     const ObfBlock* find_by_slot(int s) const {
         if (s >= 0 && s < (int)slot_to_bb.size()) {
             int bid = slot_to_bb[s];
-            if (bid >= 0) return find(bid);
+            if (bid >= 0)
+                return find(bid);
         }
         return nullptr;
     }
 
     ZydisRegister dead_entry_reg(bool skip_rsp = true) const {
-        if (blocks.empty()) return ZYDIS_REGISTER_NONE;
+        if (blocks.empty())
+            return ZYDIS_REGISTER_NONE;
         for (const auto& b : blocks)
-            if (b.preds.empty()) return b.dead_at_entry.first64(skip_rsp);
+            if (b.preds.empty())
+                return b.dead_at_entry.first64(skip_rsp);
         return blocks[0].dead_at_entry.first64(skip_rsp);
     }
 
     ZydisRegister most_dead_reg(bool skip_rsp = true) const {
-        if (blocks.empty()) return ZYDIS_REGISTER_NONE;
+        if (blocks.empty())
+            return ZYDIS_REGISTER_NONE;
         uint32_t counts[16] = {};
         for (const auto& b : blocks)
             for (int i = 0; i < 16; ++i)
-                if ((b.dead_at_entry.bits >> i) & 1) ++counts[i];
+                if ((b.dead_at_entry.bits >> i) & 1)
+                    ++counts[i];
         int best = -1;
         uint32_t best_count = 0;
         for (int i = 0; i < 16; ++i) {
-            if (skip_rsp && i == 4) continue;
+            if (skip_rsp && i == 4)
+                continue;
             if (counts[i] > best_count) {
                 best_count = counts[i];
                 best = i;

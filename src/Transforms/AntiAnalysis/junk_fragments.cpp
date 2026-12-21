@@ -39,20 +39,23 @@ static vector<ZydisRegister> get_function_dead_registers(vector<obfuscator::func
                                                   ZYDIS_REGISTER_R8,  ZYDIS_REGISTER_R9,  ZYDIS_REGISTER_R10,
                                                   ZYDIS_REGISTER_R11};
     for (auto reg : volatile_regs) {
-        if (!used_regs.contains(reg)) result.push_back(reg);
+        if (!used_regs.contains(reg))
+            result.push_back(reg);
     }
     static const ZydisRegister callee_saved[] = {ZYDIS_REGISTER_RBX, ZYDIS_REGISTER_RDI, ZYDIS_REGISTER_RSI,
                                                  ZYDIS_REGISTER_RBP, ZYDIS_REGISTER_R12, ZYDIS_REGISTER_R13,
                                                  ZYDIS_REGISTER_R14, ZYDIS_REGISTER_R15};
     for (auto reg : callee_saved) {
-        if (!used_regs.contains(reg)) result.push_back(reg);
+        if (!used_regs.contains(reg))
+            result.push_back(reg);
     }
     return result;
 }
 
 static bool emit_lea_rip_patch(x86::Assembler& a, asmjit::CodeHolder& ch, const x86::Gp& dst,
                                vector<pair<uint32_t, uint64_t>>& rip_patches, uint64_t target_va) {
-    if (!ch.textSection()) return false;
+    if (!ch.textSection())
+        return false;
     const uint32_t off = (uint32_t)ch.textSection()->buffer().size();
     a.lea(dst, x86::qword_ptr(x86::rip, 0));
     rip_patches.emplace_back(off, target_va);
@@ -104,11 +107,14 @@ static bool finalize_tamper_jit(obfuscator* self, asmjit::CodeHolder& ch,
                                 vector<obfuscator::function_t>::iterator& func_iter,
                                 vector<obfuscator::instruction_t>::iterator& instr_iter,
                                 const vector<pair<uint32_t, uint64_t>>& rip_patches) {
-    if (!ch.textSection()) return false;
+    if (!ch.textSection())
+        return false;
     const size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0 || sz > 896u) return false;
+    if (sz == 0 || sz > 896u)
+        return false;
     auto jit = self->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
 
     vector<uint32_t> offs(jit.size(), 0u);
     uint32_t cur_off = 0u;
@@ -127,7 +133,8 @@ static bool finalize_tamper_jit(obfuscator* self, asmjit::CodeHolder& ch,
                 break;
             }
         }
-        if (!jit[i].isjmpcall || !jit[i].has_relative) continue;
+        if (!jit[i].isjmpcall || !jit[i].has_relative)
+            continue;
         const int64_t rel = (jit[i].relative.size == 8) ? *(const int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset])
                                                         : *(const int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
         const int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr->info.length + rel;
@@ -153,8 +160,10 @@ static bool finalize_tamper_jit(obfuscator* self, asmjit::CodeHolder& ch,
 bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::iterator& func_iter,
                                              vector<obfuscator::instruction_t>::iterator& instr_iter,
                                              const InstrInfo& info) {
-    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer()) return false;
-    if (pe->entry_rva() == 0) return false;
+    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
+        return false;
+    if (pe->entry_rva() == 0)
+        return false;
 
     const bool is_kernel = (pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
     const uint64_t fb = (uint64_t)pe->buffer()->data();
@@ -292,7 +301,8 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
 
 bool obfuscator::insert_timing_check(vector<obfuscator::function_t>::iterator& func_iter,
                                      vector<obfuscator::instruction_t>::iterator& instr_iter, const InstrInfo& info) {
-    if ((ent8_rand32() % 30u) != 0u) return false;
+    if ((ent8_rand32() % 30u) != 0u)
+        return false;
     (void)info;
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
@@ -318,8 +328,10 @@ bool obfuscator::insert_timing_check(vector<obfuscator::function_t>::iterator& f
 
 bool obfuscator::insert_stack_canary(vector<obfuscator::function_t>::iterator& func_iter,
                                      vector<obfuscator::instruction_t>::iterator& instr_iter, const InstrInfo& info) {
-    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer()) return false;
-    if (pe->entry_rva() == 0) return false;
+    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
+        return false;
+    if (pe->entry_rva() == 0)
+        return false;
 
     const bool is_kernel = (pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
     const uint64_t fb = (uint64_t)pe->buffer()->data();
@@ -371,8 +383,10 @@ bool obfuscator::insert_stack_canary(vector<obfuscator::function_t>::iterator& f
 bool obfuscator::insert_control_flow_guard(vector<obfuscator::function_t>::iterator& func_iter,
                                            vector<obfuscator::instruction_t>::iterator& instr_iter,
                                            const InstrInfo& info) {
-    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer()) return false;
-    if (pe->entry_rva() == 0) return false;
+    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
+        return false;
+    if (pe->entry_rva() == 0)
+        return false;
 
     const bool is_kernel = (pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
     const uint64_t fb = (uint64_t)pe->buffer()->data();
@@ -422,8 +436,10 @@ bool obfuscator::insert_control_flow_guard(vector<obfuscator::function_t>::itera
 bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator& func_iter,
                                         vector<obfuscator::instruction_t>::iterator& instr_iter,
                                         const InstrInfo& info) {
-    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer()) return false;
-    if (pe->entry_rva() == 0) return false;
+    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
+        return false;
+    if (pe->entry_rva() == 0)
+        return false;
 
     const bool is_kernel = (pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
     const uint64_t fb = (uint64_t)pe->buffer()->data();
@@ -504,8 +520,10 @@ bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator
 bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::iterator& func_iter,
                                              vector<obfuscator::instruction_t>::iterator& instr_iter,
                                              const InstrInfo& info) {
-    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer()) return false;
-    if (pe->entry_rva() == 0) return false;
+    if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
+        return false;
+    if (pe->entry_rva() == 0)
+        return false;
 
     const bool is_kernel = (pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
     const uint64_t fb = (uint64_t)pe->buffer()->data();
@@ -603,20 +621,27 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
 bool obfuscator::insert_dead_code_anti_analysis(vector<obfuscator::function_t>::iterator& func_iter,
                                                 vector<obfuscator::instruction_t>::iterator& instr_iter,
                                                 const InstrInfo& info) {
-    if ((ent8_rand32() % 15u) != 0u) return false;
+    if ((ent8_rand32() % 15u) != 0u)
+        return false;
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty()) return false;
-    if (dead_list.size() < 2) return false;
+    if (dead_list.empty())
+        return false;
+    if (dead_list.size() < 2)
+        return false;
     ZydisRegister rd1 = dead_list[0];
     ZydisRegister rd2 = dead_list[1];
     ZydisRegister rs = info.live_in.first64(true);
-    if (rs == ZYDIS_REGISTER_NONE) rs = dead_list.size() > 2 ? dead_list[2] : dead_list[0];
-    if (rs == ZYDIS_REGISTER_NONE) return false;
+    if (rs == ZYDIS_REGISTER_NONE)
+        rs = dead_list.size() > 2 ? dead_list[2] : dead_list[0];
+    if (rs == ZYDIS_REGISTER_NONE)
+        return false;
     auto asmrd1 = resolve_reg(rd1);
     auto asmrd2 = resolve_reg(rd2);
     auto asms = resolve_reg(rs);
-    if (!asmrd1.isValid() || !asmrd2.isValid() || !asms.isValid()) return false;
-    if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq()) return false;
+    if (!asmrd1.isValid() || !asmrd2.isValid() || !asms.isValid())
+        return false;
+    if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq())
+        return false;
     int32_t k1 = (int32_t)(ent8_rand32() % 0x3FFFFFu + 1u);
     int32_t k2 = (int32_t)(ent8_rand32() % 0x3FFFFFu + 1u);
     uint8_t rot = (uint8_t)(ent8_rand32() % 62u + 1u);
@@ -633,9 +658,11 @@ bool obfuscator::insert_dead_code_anti_analysis(vector<obfuscator::function_t>::
     a.xor_(asmrd2, (int64_t)k1);
     emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0) return false;
+    if (sz == 0)
+        return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
@@ -653,15 +680,18 @@ bool obfuscator::insert_branch_predictor_poison(vector<obfuscator::function_t>::
     if (dead_list.empty()) {
         dead_list = get_function_dead_registers(func_iter);
     }
-    if (dead_list.size() < 2) return false;
+    if (dead_list.size() < 2)
+        return false;
     ZydisRegister rd1 = dead_list[0];
     ZydisRegister rd2 = dead_list.size() > 1 ? dead_list[1] : dead_list[0];
     ZydisRegister rs = dead_list.size() > 2 ? dead_list[2] : dead_list[0];
     auto asmrd1 = resolve_reg(rd1);
     auto asmrd2 = resolve_reg(rd2);
     auto asms = resolve_reg(rs);
-    if (!asmrd1.isValid() || !asmrd2.isValid() || !asms.isValid()) return false;
-    if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq()) return false;
+    if (!asmrd1.isValid() || !asmrd2.isValid() || !asms.isValid())
+        return false;
+    if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asms.isGpq())
+        return false;
     int32_t k1 = (int32_t)(ent8_rand32() % 0xFFFFu + 1u);
     int32_t k2 = (int32_t)(ent8_rand32() % 0xFFFFu + 1u);
     auto& ch = acquire_code_holder();
@@ -675,9 +705,11 @@ bool obfuscator::insert_branch_predictor_poison(vector<obfuscator::function_t>::
     a.xor_(asmrd2, (int64_t)k1);
     emit_poly_frame_restore(a, pf);
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0 || sz > 260) return false;
+    if (sz == 0 || sz > 260)
+        return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     int bid = instr_iter->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;

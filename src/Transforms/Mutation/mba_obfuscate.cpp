@@ -22,199 +22,205 @@ using namespace std;
 
 namespace {
 
-inline uint32_t mba_rng() {
-    return ent8_rand32();
-}
-
-inline uint64_t mba_modinv64(uint64_t a) {
-    uint64_t inv = a;
-    for (int i = 0; i < 6; ++i)
-        inv *= 2ULL - a * inv;
-    return inv;
-}
-
-inline uint32_t mba_modinv32(uint32_t a) {
-    uint32_t inv = a;
-    for (int i = 0; i < 5; ++i)
-        inv *= 2u - a * inv;
-    return inv;
-}
-
-// 2-stage invertible SPN bijection mod 2^w:
-//   f(v)   = ((v * m1 + b1) ^ k) * m2
-//   f^-1(z) = ((z * m2_inv) ^ k - b1) * m1_inv
-// Breaks linear-only MBA simplifiers because XOR sits between two odd multiplications.
-inline void emit_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
-    const uint32_t b1 = (mba_rng() & 0x3FFFFFFFu) | 0x13579u;
-    const uint32_t k = (mba_rng() & 0x7FFFFFFFu) | 0x2468Au;
-    if (is64) {
-        const uint64_t m1 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
-        const uint64_t m2 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
-        const uint64_t m1i = mba_modinv64(m1);
-        const uint64_t m2i = mba_modinv64(m2);
-        a.mov(t, static_cast<int64_t>(m1));
-        a.imul(dst, t);
-        a.add(dst, static_cast<int32_t>(b1));
-        a.xor_(dst, static_cast<int32_t>(k));
-        a.mov(t, static_cast<int64_t>(m2));
-        a.imul(dst, t);
-        // Exact inverse
-        a.mov(t, static_cast<int64_t>(m2i));
-        a.imul(dst, t);
-        a.xor_(dst, static_cast<int32_t>(k));
-        a.sub(dst, static_cast<int32_t>(b1));
-        a.mov(t, static_cast<int64_t>(m1i));
-        a.imul(dst, t);
-    } else {
-        const uint32_t m1 = (mba_rng() | 1u);
-        const uint32_t m2 = (mba_rng() | 1u);
-        const uint32_t m1i = mba_modinv32(m1);
-        const uint32_t m2i = mba_modinv32(m2);
-        a.imul(dst, dst, static_cast<int32_t>(m1));
-        a.add(dst, static_cast<int32_t>(b1));
-        a.xor_(dst, static_cast<int32_t>(k));
-        a.imul(dst, dst, static_cast<int32_t>(m2));
-        // Exact inverse
-        a.imul(dst, dst, static_cast<int32_t>(m2i));
-        a.xor_(dst, static_cast<int32_t>(k));
-        a.sub(dst, static_cast<int32_t>(b1));
-        a.imul(dst, dst, static_cast<int32_t>(m1i));
+    inline uint32_t mba_rng() {
+        return ent8_rand32();
     }
-}
 
-// 3-stage rotate-SPN bijection mod 2^w:
-//   f(v)    = rol(v * m1 + b1, r) ^ k
-//   f^-1(z) = (ror(z ^ k, r) - b1) * m1_inv
-inline void emit_rot_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
-    const uint32_t b1 = (mba_rng() & 0x3FFFFFFFu) | 0x05A5Au;
-    const uint32_t k = (mba_rng() & 0x7FFFFFFFu) | 0x3C3C3u;
-    const uint8_t r = static_cast<uint8_t>((mba_rng() % (is64 ? 31u : 15u)) + 1u);
-    if (is64) {
-        const uint64_t m1 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
-        const uint64_t m1i = mba_modinv64(m1);
-        a.mov(t, static_cast<int64_t>(m1));
-        a.imul(dst, t);
-        a.add(dst, static_cast<int32_t>(b1));
-        a.rol(dst, r);
-        a.xor_(dst, static_cast<int32_t>(k));
-        a.xor_(dst, static_cast<int32_t>(k));
-        a.ror(dst, r);
-        a.sub(dst, static_cast<int32_t>(b1));
-        a.mov(t, static_cast<int64_t>(m1i));
-        a.imul(dst, t);
-    } else {
-        const uint32_t m1 = (mba_rng() | 1u);
-        const uint32_t m1i = mba_modinv32(m1);
-        a.imul(dst, dst, static_cast<int32_t>(m1));
-        a.add(dst, static_cast<int32_t>(b1));
-        a.rol(dst, r);
-        a.xor_(dst, static_cast<int32_t>(k));
-        a.xor_(dst, static_cast<int32_t>(k));
-        a.ror(dst, r);
-        a.sub(dst, static_cast<int32_t>(b1));
-        a.imul(dst, dst, static_cast<int32_t>(m1i));
+    inline uint64_t mba_modinv64(uint64_t a) {
+        uint64_t inv = a;
+        for (int i = 0; i < 6; ++i)
+            inv *= 2ULL - a * inv;
+        return inv;
     }
-}
 
-// Wrap `dst` in an exact invertible linear bijection mod 2^32 (zero-extended if 32-bit) or additive mask if 64-bit.
-inline void emit_affine_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
-    const uint32_t b = (mba_rng() & 0x3FFFFFFFu) | 0x10101u;
-    if (is64) {
-        const uint64_t m = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
-        const uint64_t minv = mba_modinv64(m);
-        a.mov(t, static_cast<int64_t>(m));
-        a.imul(dst, t);
-        a.add(dst, static_cast<int32_t>(b));
-        a.sub(dst, static_cast<int32_t>(b));
-        a.mov(t, static_cast<int64_t>(minv));
-        a.imul(dst, t);
-    } else {
-        const uint32_t m = (mba_rng() | 1u);
-        const uint32_t minv = mba_modinv32(m);
-        a.imul(dst, dst, static_cast<int32_t>(m));
-        a.add(dst, static_cast<int32_t>(b));
-        a.sub(dst, static_cast<int32_t>(b));
-        a.imul(dst, dst, static_cast<int32_t>(minv));
+    inline uint32_t mba_modinv32(uint32_t a) {
+        uint32_t inv = a;
+        for (int i = 0; i < 5; ++i)
+            inv *= 2u - a * inv;
+        return inv;
     }
-}
 
-// Conservative RFLAGS liveness check: returns false ONLY if a subsequent
-// instruction in the same straight-line block unconditionally overwrites
-// CF/OF/SF/ZF/PF before any branch, call, or flag-reading instruction.
-bool flags_may_be_read_after(const vector<obfuscator::instruction_t>& instrs,
-                             vector<obfuscator::instruction_t>::const_iterator it) {
-    ++it;
-    for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
-        auto m = it->zyinstr->info.mnemonic;
-        if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
-            m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND || m == ZYDIS_MNEMONIC_OR || m == ZYDIS_MNEMONIC_CALL ||
-            m == ZYDIS_MNEMONIC_RET)
-            return false;
-        if (m == ZYDIS_MNEMONIC_NOP || m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVZX ||
-            m == ZYDIS_MNEMONIC_MOVSX || m == ZYDIS_MNEMONIC_MOVSXD || m == ZYDIS_MNEMONIC_LEA ||
-            m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
-            continue;
-        return true;
-    }
-    return true;
-}
-
-x86::Gp pick_scratch_gp64(const x86::Gp& a, const x86::Gp& b, const x86::Gp& c = x86::rsp) {
-    static const x86::Gp pool[] = {x86::r10, x86::r11, x86::r9, x86::r8, x86::rcx, x86::rdx, x86::rax};
-    const uint32_t ida = a.id();
-    const uint32_t idb = b.id();
-    const uint32_t idc = c.id();
-    for (const auto& cand : pool) {
-        if (cand.id() != ida && cand.id() != idb && cand.id() != idc && cand.id() != x86::rsp.id()) {
-            return cand;
+    // 2-stage invertible SPN bijection mod 2^w:
+    //   f(v)   = ((v * m1 + b1) ^ k) * m2
+    //   f^-1(z) = ((z * m2_inv) ^ k - b1) * m1_inv
+    // Breaks linear-only MBA simplifiers because XOR sits between two odd multiplications.
+    inline void emit_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
+        const uint32_t b1 = (mba_rng() & 0x3FFFFFFFu) | 0x13579u;
+        const uint32_t k = (mba_rng() & 0x7FFFFFFFu) | 0x2468Au;
+        if (is64) {
+            const uint64_t m1 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+            const uint64_t m2 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+            const uint64_t m1i = mba_modinv64(m1);
+            const uint64_t m2i = mba_modinv64(m2);
+            a.mov(t, static_cast<int64_t>(m1));
+            a.imul(dst, t);
+            a.add(dst, static_cast<int32_t>(b1));
+            a.xor_(dst, static_cast<int32_t>(k));
+            a.mov(t, static_cast<int64_t>(m2));
+            a.imul(dst, t);
+            // Exact inverse
+            a.mov(t, static_cast<int64_t>(m2i));
+            a.imul(dst, t);
+            a.xor_(dst, static_cast<int32_t>(k));
+            a.sub(dst, static_cast<int32_t>(b1));
+            a.mov(t, static_cast<int64_t>(m1i));
+            a.imul(dst, t);
+        } else {
+            const uint32_t m1 = (mba_rng() | 1u);
+            const uint32_t m2 = (mba_rng() | 1u);
+            const uint32_t m1i = mba_modinv32(m1);
+            const uint32_t m2i = mba_modinv32(m2);
+            a.imul(dst, dst, static_cast<int32_t>(m1));
+            a.add(dst, static_cast<int32_t>(b1));
+            a.xor_(dst, static_cast<int32_t>(k));
+            a.imul(dst, dst, static_cast<int32_t>(m2));
+            // Exact inverse
+            a.imul(dst, dst, static_cast<int32_t>(m2i));
+            a.xor_(dst, static_cast<int32_t>(k));
+            a.sub(dst, static_cast<int32_t>(b1));
+            a.imul(dst, dst, static_cast<int32_t>(m1i));
         }
     }
-    return x86::Gp();
-}
 
-x86::Gp as_width(const x86::Gp& r, bool is64) {
-    return is64 ? static_cast<x86::Gp>(r.r64()) : static_cast<x86::Gp>(r.r32());
-}
+    // 3-stage rotate-SPN bijection mod 2^w:
+    //   f(v)    = rol(v * m1 + b1, r) ^ k
+    //   f^-1(z) = (ror(z ^ k, r) - b1) * m1_inv
+    inline void emit_rot_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
+        const uint32_t b1 = (mba_rng() & 0x3FFFFFFFu) | 0x05A5Au;
+        const uint32_t k = (mba_rng() & 0x7FFFFFFFu) | 0x3C3C3u;
+        const uint8_t r = static_cast<uint8_t>((mba_rng() % (is64 ? 31u : 15u)) + 1u);
+        if (is64) {
+            const uint64_t m1 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+            const uint64_t m1i = mba_modinv64(m1);
+            a.mov(t, static_cast<int64_t>(m1));
+            a.imul(dst, t);
+            a.add(dst, static_cast<int32_t>(b1));
+            a.rol(dst, r);
+            a.xor_(dst, static_cast<int32_t>(k));
+            a.xor_(dst, static_cast<int32_t>(k));
+            a.ror(dst, r);
+            a.sub(dst, static_cast<int32_t>(b1));
+            a.mov(t, static_cast<int64_t>(m1i));
+            a.imul(dst, t);
+        } else {
+            const uint32_t m1 = (mba_rng() | 1u);
+            const uint32_t m1i = mba_modinv32(m1);
+            a.imul(dst, dst, static_cast<int32_t>(m1));
+            a.add(dst, static_cast<int32_t>(b1));
+            a.rol(dst, r);
+            a.xor_(dst, static_cast<int32_t>(k));
+            a.xor_(dst, static_cast<int32_t>(k));
+            a.ror(dst, r);
+            a.sub(dst, static_cast<int32_t>(b1));
+            a.imul(dst, dst, static_cast<int32_t>(m1i));
+        }
+    }
 
-bool extract_reg_reg(const obfuscator::instruction_t& ins, x86::Gp& out_dst, x86::Gp& out_src, bool& out_is64) {
-    const auto& op0 = ins.zyinstr->operands[0];
-    const auto& op1 = ins.zyinstr->operands[1];
-    if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
-    if (op0.size != op1.size || (op0.size != 32 && op0.size != 64)) return false;
+    // Wrap `dst` in an exact invertible linear bijection mod 2^32 (zero-extended if 32-bit) or additive mask if 64-bit.
+    inline void emit_affine_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
+        const uint32_t b = (mba_rng() & 0x3FFFFFFFu) | 0x10101u;
+        if (is64) {
+            const uint64_t m = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+            const uint64_t minv = mba_modinv64(m);
+            a.mov(t, static_cast<int64_t>(m));
+            a.imul(dst, t);
+            a.add(dst, static_cast<int32_t>(b));
+            a.sub(dst, static_cast<int32_t>(b));
+            a.mov(t, static_cast<int64_t>(minv));
+            a.imul(dst, t);
+        } else {
+            const uint32_t m = (mba_rng() | 1u);
+            const uint32_t minv = mba_modinv32(m);
+            a.imul(dst, dst, static_cast<int32_t>(m));
+            a.add(dst, static_cast<int32_t>(b));
+            a.sub(dst, static_cast<int32_t>(b));
+            a.imul(dst, dst, static_cast<int32_t>(minv));
+        }
+    }
 
-    auto d = resolve_reg(op0.reg.value);
-    auto s = resolve_reg(op1.reg.value);
-    if (!d.isValid() || !s.isValid()) return false;
-    if (d.id() == s.id() || d.id() == x86::rsp.id() || s.id() == x86::rsp.id()) return false;
+    // Conservative RFLAGS liveness check: returns false ONLY if a subsequent
+    // instruction in the same straight-line block unconditionally overwrites
+    // CF/OF/SF/ZF/PF before any branch, call, or flag-reading instruction.
+    bool flags_may_be_read_after(const vector<obfuscator::instruction_t>& instrs,
+                                 vector<obfuscator::instruction_t>::const_iterator it) {
+        ++it;
+        for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
+            auto m = it->zyinstr->info.mnemonic;
+            if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD ||
+                m == ZYDIS_MNEMONIC_SUB || m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND ||
+                m == ZYDIS_MNEMONIC_OR || m == ZYDIS_MNEMONIC_CALL || m == ZYDIS_MNEMONIC_RET)
+                return false;
+            if (m == ZYDIS_MNEMONIC_NOP || m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVZX ||
+                m == ZYDIS_MNEMONIC_MOVSX || m == ZYDIS_MNEMONIC_MOVSXD || m == ZYDIS_MNEMONIC_LEA ||
+                m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
+                continue;
+            return true;
+        }
+        return true;
+    }
 
-    out_is64 = (op0.size == 64);
-    out_dst = as_width(d, out_is64);
-    out_src = as_width(s, out_is64);
-    return true;
-}
+    x86::Gp pick_scratch_gp64(const x86::Gp& a, const x86::Gp& b, const x86::Gp& c = x86::rsp) {
+        static const x86::Gp pool[] = {x86::r10, x86::r11, x86::r9, x86::r8, x86::rcx, x86::rdx, x86::rax};
+        const uint32_t ida = a.id();
+        const uint32_t idb = b.id();
+        const uint32_t idc = c.id();
+        for (const auto& cand : pool) {
+            if (cand.id() != ida && cand.id() != idb && cand.id() != idc && cand.id() != x86::rsp.id()) {
+                return cand;
+            }
+        }
+        return x86::Gp();
+    }
 
-bool replace_ins_with_code(obfuscator* self, vector<obfuscator::function_t>::iterator& func,
-                           vector<obfuscator::instruction_t>::iterator& ins, asmjit::CodeHolder& ch) {
-    const uint8_t* sb = ch.textSection()->buffer().data();
-    const size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0) return false;
-    auto jit = self->disassemble_blob(sb, static_cast<uint32_t>(sz));
-    if (jit.empty()) return false;
+    x86::Gp as_width(const x86::Gp& r, bool is64) {
+        return is64 ? static_cast<x86::Gp>(r.r64()) : static_cast<x86::Gp>(r.r32());
+    }
 
-    const size_t idx = (size_t)(ins - func->instructions.begin());
-    const int orig_id = ins->inst_id;
-    const int orig_bid = ins->block_id;
-    for (auto& ji : jit)
-        ji.block_id = orig_bid;
-    jit.front().inst_id = orig_id;
+    bool extract_reg_reg(const obfuscator::instruction_t& ins, x86::Gp& out_dst, x86::Gp& out_src, bool& out_is64) {
+        const auto& op0 = ins.zyinstr->operands[0];
+        const auto& op1 = ins.zyinstr->operands[1];
+        if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_REGISTER)
+            return false;
+        if (op0.size != op1.size || (op0.size != 32 && op0.size != 64))
+            return false;
 
-    const size_t count = jit.size();
-    func->instructions.erase(func->instructions.begin() + (ptrdiff_t)idx);
-    ins = func->instructions.insert(func->instructions.begin() + (ptrdiff_t)idx, make_move_iterator(jit.begin()),
-                                    make_move_iterator(jit.end()));
-    ins += (ptrdiff_t)count - 1;
-    return true;
-}
+        auto d = resolve_reg(op0.reg.value);
+        auto s = resolve_reg(op1.reg.value);
+        if (!d.isValid() || !s.isValid())
+            return false;
+        if (d.id() == s.id() || d.id() == x86::rsp.id() || s.id() == x86::rsp.id())
+            return false;
+
+        out_is64 = (op0.size == 64);
+        out_dst = as_width(d, out_is64);
+        out_src = as_width(s, out_is64);
+        return true;
+    }
+
+    bool replace_ins_with_code(obfuscator* self, vector<obfuscator::function_t>::iterator& func,
+                               vector<obfuscator::instruction_t>::iterator& ins, asmjit::CodeHolder& ch) {
+        const uint8_t* sb = ch.textSection()->buffer().data();
+        const size_t sz = ch.textSection()->buffer().size();
+        if (sz == 0)
+            return false;
+        auto jit = self->disassemble_blob(sb, static_cast<uint32_t>(sz));
+        if (jit.empty())
+            return false;
+
+        const size_t idx = (size_t)(ins - func->instructions.begin());
+        const int orig_id = ins->inst_id;
+        const int orig_bid = ins->block_id;
+        for (auto& ji : jit)
+            ji.block_id = orig_bid;
+        jit.front().inst_id = orig_id;
+
+        const size_t count = jit.size();
+        func->instructions.erase(func->instructions.begin() + (ptrdiff_t)idx);
+        ins = func->instructions.insert(func->instructions.begin() + (ptrdiff_t)idx, make_move_iterator(jit.begin()),
+                                        make_move_iterator(jit.end()));
+        ins += (ptrdiff_t)count - 1;
+        return true;
+    }
 
 } // namespace
 
@@ -223,12 +229,15 @@ bool replace_ins_with_code(obfuscator* self, vector<obfuscator::function_t>::ite
 //   v1: x + y = (x | y) + (x & y)
 //   v2: x + y = ((x ^ y) + 2*(x & y) + K) - K
 bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins)) return false;
+    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+        return false;
     x86::Gp x, y;
     bool is64 = false;
-    if (!extract_reg_reg(*ins, x, y, is64)) return false;
+    if (!extract_reg_reg(*ins, x, y, is64))
+        return false;
     x86::Gp t64 = pick_scratch_gp64(x, y);
-    if (!t64.isValid()) return false;
+    if (!t64.isValid())
+        return false;
     x86::Gp t = as_width(t64, is64);
 
     auto& ch = acquire_code_holder();
@@ -289,12 +298,15 @@ bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instr
 //   v0: x - y = (x ^ y) - 2*(~x & y)
 //   v1: x - y = (x & ~y) - (~x & y)
 bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins)) return false;
+    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+        return false;
     x86::Gp x, y;
     bool is64 = false;
-    if (!extract_reg_reg(*ins, x, y, is64)) return false;
+    if (!extract_reg_reg(*ins, x, y, is64))
+        return false;
     x86::Gp t1_64 = pick_scratch_gp64(x, y);
-    if (!t1_64.isValid()) return false;
+    if (!t1_64.isValid())
+        return false;
     x86::Gp t1 = as_width(t1_64, is64);
 
     auto& ch = acquire_code_holder();
@@ -311,7 +323,8 @@ bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instr
         a.pop(t1_64);
     } else if (variant == 1u) {
         x86::Gp t2_64 = pick_scratch_gp64(x, y, t1_64);
-        if (!t2_64.isValid()) return false;
+        if (!t2_64.isValid())
+            return false;
         x86::Gp t2 = as_width(t2_64, is64);
         a.push(t1_64);
         a.push(t2_64);
@@ -340,12 +353,15 @@ bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instr
 //   v0: x ^ y = (x | y) - (x & y)
 //   v1: x ^ y = (x + y) - 2*(x & y)
 bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins)) return false;
+    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+        return false;
     x86::Gp x, y;
     bool is64 = false;
-    if (!extract_reg_reg(*ins, x, y, is64)) return false;
+    if (!extract_reg_reg(*ins, x, y, is64))
+        return false;
     x86::Gp t64 = pick_scratch_gp64(x, y);
-    if (!t64.isValid()) return false;
+    if (!t64.isValid())
+        return false;
     x86::Gp t = as_width(t64, is64);
 
     auto& ch = acquire_code_holder();
@@ -398,12 +414,15 @@ bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instr
 //   v0: x & y = (x + y) - (x | y)
 //   v1: x & y = ~(~x | ~y)
 bool obfuscator::mba_mutate_and(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins)) return false;
+    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+        return false;
     x86::Gp x, y;
     bool is64 = false;
-    if (!extract_reg_reg(*ins, x, y, is64)) return false;
+    if (!extract_reg_reg(*ins, x, y, is64))
+        return false;
     x86::Gp t64 = pick_scratch_gp64(x, y);
-    if (!t64.isValid()) return false;
+    if (!t64.isValid())
+        return false;
     x86::Gp t = as_width(t64, is64);
 
     auto& ch = acquire_code_holder();
@@ -437,12 +456,15 @@ bool obfuscator::mba_mutate_and(vector<function_t>::iterator& func, vector<instr
 //   v0: x | y = (x + y) - (x & y)
 //   v1: x | y = ~(~x & ~y)
 bool obfuscator::mba_mutate_or(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins)) return false;
+    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+        return false;
     x86::Gp x, y;
     bool is64 = false;
-    if (!extract_reg_reg(*ins, x, y, is64)) return false;
+    if (!extract_reg_reg(*ins, x, y, is64))
+        return false;
     x86::Gp t64 = pick_scratch_gp64(x, y);
-    if (!t64.isValid()) return false;
+    if (!t64.isValid())
+        return false;
     x86::Gp t = as_width(t64, is64);
 
     auto& ch = acquire_code_holder();
@@ -476,13 +498,17 @@ bool obfuscator::mba_mutate_or(vector<function_t>::iterator& func, vector<instru
 //   v0: x * y = ((x + k) * y) - (k * y)
 //   v1: x * y = ((x ^ k) + 2*(x & k)) * y - (k * y)
 bool obfuscator::mba_mutate_imul(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins)) return false;
-    if (ins->zyinstr->info.operand_count_visible != 2) return false;
+    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+        return false;
+    if (ins->zyinstr->info.operand_count_visible != 2)
+        return false;
     x86::Gp x, y;
     bool is64 = false;
-    if (!extract_reg_reg(*ins, x, y, is64)) return false;
+    if (!extract_reg_reg(*ins, x, y, is64))
+        return false;
     x86::Gp t64 = pick_scratch_gp64(x, y);
-    if (!t64.isValid()) return false;
+    if (!t64.isValid())
+        return false;
     x86::Gp t = as_width(t64, is64);
     int32_t k = (int32_t)((mba_rng() & 0x7FFFu) | 0x135u);
 

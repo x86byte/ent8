@@ -1279,7 +1279,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         dst.flags = flags;
     };
 
-    auto* sec_textx = pe->section(".textx");
+    auto* sec_textx = sec_code_;
     if (sec_textx && total_size_used >= 64u) {
         const uint32_t max_w0 = (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE) ? (256u * 1024u) : (4u * 1024u * 1024u);
         const uint32_t raw_end = (uint32_t)min<uint64_t>(buf_sz64, (uint64_t)sec_textx->VirtualAddress +
@@ -1428,9 +1428,19 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     asmjit::CodeHolder ch;
     ch.init(rt.environment());
     asmjit::x86::Assembler a(&ch);
-    a.embed("\xE8\x00\x00\x00\x00", 5);  // call $+5
-    a.pop(x86::r11);                     // r11 = image_base + stub_base
-    a.sub(x86::r11, (int32_t)stub_base); // r11 = image_base
+    if (!stub_prologue_bytes_.empty()) {
+        a.embed(stub_prologue_bytes_.data(), (uint32_t)stub_prologue_bytes_.size());
+        if (stub_prologue_mode_ == 2u) {
+            a.pop(x86::r11);
+            a.sub(x86::r11, (int32_t)stub_base);
+        } else if (stub_prologue_mode_ == 3u) {
+            a.lea(x86::r11, x86::qword_ptr(x86::r11, -(int32_t)stub_base));
+        }
+    } else {
+        a.embed("\xE8\x00\x00\x00\x00", 5);  // call $+5
+        a.pop(x86::r11);                     // r11 = image_base + stub_base
+        a.sub(x86::r11, (int32_t)stub_base); // r11 = image_base
+    }
 
     // Save all entry caller registers (DLL hinstDLL/fdwReason/lpvReserved, SYS DriverObject/RegistryPath)
     a.push(x86::rcx);
@@ -3796,6 +3806,43 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     if (!index_reloc_refs())
         throw runtime_error("couldn't index relative references");
     ndata_seal_rva_ = sec_keys ? (sec_keys->VirtualAddress + PE_NDATA_SEAL_OFFSET) : 0u;
+    sec_code_ = sec_code;
+    stub_prologue_mode_ = (uint8_t)(ent8_rand32() % 4u);
+    stub_prologue_bytes_.clear();
+    if (sec_stub) {
+        const uint32_t stub_rva0 = sec_stub->VirtualAddress;
+        if (stub_prologue_mode_ == 0u) {
+            const int32_t disp = -(int32_t)(stub_rva0 + 7u);
+            stub_prologue_bytes_ = {
+                0x4C, 0x8D, 0x1D, (uint8_t)disp, (uint8_t)(disp >> 8), (uint8_t)(disp >> 16), (uint8_t)(disp >> 24)};
+        } else if (stub_prologue_mode_ == 1u) {
+            static const vector<uint8_t> pads[] = {
+                {0x66, 0x90},       {0x0F, 0x1F, 0x00}, {0x0F, 0x1F, 0x40, 0x00},
+                {0x48, 0x87, 0xDB}, {0x4D, 0x87, 0xE4}, {0x48, 0x8D, 0x3F},
+            };
+            const auto& p = pads[ent8_rand32() % ARRAY_SIZE(pads)];
+            stub_prologue_bytes_.insert(stub_prologue_bytes_.end(), p.begin(), p.end());
+            const int32_t disp = -(int32_t)(stub_rva0 + (uint32_t)p.size() + 7u);
+            stub_prologue_bytes_.push_back(0x4C);
+            stub_prologue_bytes_.push_back(0x8D);
+            stub_prologue_bytes_.push_back(0x1D);
+            stub_prologue_bytes_.push_back((uint8_t)disp);
+            stub_prologue_bytes_.push_back((uint8_t)(disp >> 8));
+            stub_prologue_bytes_.push_back((uint8_t)(disp >> 16));
+            stub_prologue_bytes_.push_back((uint8_t)(disp >> 24));
+        } else if (stub_prologue_mode_ == 2u) {
+            const uint8_t k = (uint8_t)(1u + (ent8_rand32() % 6u));
+            stub_prologue_bytes_.push_back(0xE8);
+            stub_prologue_bytes_.push_back(k);
+            stub_prologue_bytes_.push_back(0x00);
+            stub_prologue_bytes_.push_back(0x00);
+            stub_prologue_bytes_.push_back(0x00);
+            for (uint8_t i = 0; i < k; ++i)
+                stub_prologue_bytes_.push_back((uint8_t)(ent8_rand32() & 0xFFu));
+        } else {
+            stub_prologue_bytes_ = {0xE8, 0x00, 0x00, 0x00, 0x00, 0x41, 0x5B};
+        }
+    }
     auto* opt = &pe->nt()->OptionalHeader;
     const bool is_kernel = (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE);
     const size_t cff_instr_limit = is_kernel ? 400u : 600u;

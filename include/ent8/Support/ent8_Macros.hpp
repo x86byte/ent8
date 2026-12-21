@@ -46,13 +46,28 @@ static inline uint64_t ent8_splitmix64(uint64_t x) {
     return x ^ (x >> 31);
 }
 
+inline volatile long long g_ent8_global_seed = 0;
+inline volatile long long g_ent8_seed_seq = 0;
+
+static inline void ent8_set_global_seed(uint64_t seed) {
+    if (seed == 0)
+        seed = 0x9E3779B97F4A7C15ULL;
+    _InterlockedExchange64(&g_ent8_global_seed, (long long)seed);
+    _InterlockedExchange64(&g_ent8_seed_seq, 0);
+}
+
+static inline bool ent8_is_deterministic() {
+    return g_ent8_global_seed != 0;
+}
+
 static inline uint64_t ent8_rand64() {
-    static volatile long long g_seed_seq = 0;
     thread_local uint64_t s = 0;
     if (s == 0) {
-        long long seq = _InterlockedIncrement64(&g_seed_seq);
-        uint64_t seed =
-            __rdtsc() ^ ((uint64_t)(uintptr_t)&s * 0xD6E8FEB86659FD93ULL) ^ ((uint64_t)seq * 0x9E3779B97F4A7C15ULL);
+        const long long seq = _InterlockedIncrement64(&g_ent8_seed_seq);
+        const uint64_t fixed = (uint64_t)g_ent8_global_seed;
+        uint64_t seed = fixed ? (fixed ^ ((uint64_t)seq * 0x9E3779B97F4A7C15ULL))
+                              : (__rdtsc() ^ ((uint64_t)(uintptr_t)&s * 0xD6E8FEB86659FD93ULL) ^
+                                 ((uint64_t)seq * 0x9E3779B97F4A7C15ULL));
         s = ent8_splitmix64(seed);
         if (s == 0)
             s = 0x9E3779B97F4A7C15ULL;

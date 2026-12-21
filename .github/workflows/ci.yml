@@ -15,6 +15,30 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  format-check:
+    name: Format Check (clang-format)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned clang-format
+        run: python -m pip install --disable-pip-version-check "clang-format==23.1.8"
+
+      - name: Verify C++ formatting and indentation
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t FILES < <(find include src -type f \( -name '*.hpp' -o -name '*.cpp' \) | sort)
+          echo "Checking ${#FILES[@]} source/header files against .clang-format"
+          clang-format --dry-run --Werror --style=file "${FILES[@]}"
+
   build-and-test:
     name: Build & Test (${{ matrix.config }})
     runs-on: windows-latest

@@ -120,3 +120,12 @@ target_link_libraries(ent8 PRIVATE
 set_target_properties(ent8 PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
+
+add_executable(ent8_tests tests/unit_tests.cpp)
+target_include_directories(ent8_tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
+target_compile_definitions(ent8_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+set_target_properties(ent8_tests PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+)
+enable_testing()
+add_test(NAME ent8_unit_tests COMMAND ent8_tests)

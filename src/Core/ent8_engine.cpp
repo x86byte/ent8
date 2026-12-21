@@ -244,9 +244,14 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
         if (sec_rdata && rd_end > rd_start && cached_str_cands.size() < 12288u) {
             for (size_t ii = 0; ii < tmp.size() && cached_str_cands.size() < 12288u; ++ii) {
                 const auto& ins = tmp[ii];
-                if (ins.zyinstr->info.mnemonic != ZYDIS_MNEMONIC_LEA)
+                const auto mn = ins.zyinstr->info.mnemonic;
+                const bool is_str_load =
+                    (mn == ZYDIS_MNEMONIC_LEA || mn == ZYDIS_MNEMONIC_MOVUPS || mn == ZYDIS_MNEMONIC_MOVDQU ||
+                     mn == ZYDIS_MNEMONIC_MOVAPS || mn == ZYDIS_MNEMONIC_MOVDQA || mn == ZYDIS_MNEMONIC_VMOVDQU ||
+                     mn == ZYDIS_MNEMONIC_VMOVUPS || mn == ZYDIS_MNEMONIC_VMOVAPS || mn == ZYDIS_MNEMONIC_MOVQ);
+                if (!is_str_load)
                     continue;
-                if (ins.zyinstr->operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY)
+                if (ins.zyinstr->info.operand_count < 2 || ins.zyinstr->operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY)
                     continue;
                 if (ins.zyinstr->operands[1].mem.base != ZYDIS_REGISTER_RIP)
                     continue;
@@ -265,7 +270,7 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                 uint32_t slen = 0;
                 bool ascii_ok = true;
                 int alpha_cnt = 0;
-                while (rva + slen < rd_end && slen <= 220) {
+                while (rva + slen < rd_end && slen < 512u) {
                     uint8_t c = buf[rva + slen];
                     if (c == 0)
                         break;
@@ -277,10 +282,16 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                         ++alpha_cnt;
                     ++slen;
                 }
-                if (ascii_ok && slen <= 220 && rva + slen < rd_end && buf[rva + slen] == 0 &&
-                    (slen >= 6 || (slen >= 4 && alpha_cnt >= 2))) {
+                const bool null_term = (rva + slen < rd_end && buf[rva + slen] == 0);
+                if (ascii_ok && null_term && (slen >= 6 || (slen >= 4 && alpha_cnt >= 2))) {
                     seen_str_starts.insert(rva);
                     cached_str_cands.push_back({rva, slen + 1, classify_priority(rva, slen)});
+                    continue;
+                }
+                // Catch non-null-terminated concatenated printable runs (e.g., Rust &str slices and SIMD inline copies)
+                if (slen >= 8u && alpha_cnt >= 4) {
+                    seen_str_starts.insert(rva);
+                    cached_str_cands.push_back({rva, slen, classify_priority(rva, slen)});
                     continue;
                 }
 
@@ -1078,8 +1089,13 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 }
             }
 
-            stable_sort(candidates.begin(), candidates.end(),
-                        [](const RawStrCand& a, const RawStrCand& b) { return a.priority < b.priority; });
+            stable_sort(candidates.begin(), candidates.end(), [](const RawStrCand& a, const RawStrCand& b) {
+                if (a.priority != b.priority)
+                    return a.priority < b.priority;
+                if (a.blen != b.blen)
+                    return a.blen > b.blen;
+                return a.rva < b.rva;
+            });
 
             const uint32_t iat_tbl_bytes = (uint32_t)hidden_iats.size() * (uint32_t)sizeof(HiddenIatEntry);
             const uint32_t max_str_cap = (sec_keys->SizeOfRawData > PE_NDATA_TABLES_OFFSET + iat_tbl_bytes)

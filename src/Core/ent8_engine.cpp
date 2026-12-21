@@ -1684,43 +1684,80 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.and_(x86::rsp, -16);
         a.sub(x86::rsp, 0x540);
 
-        // 1) ProcessDebugPort check via NtQueryInformationProcess(-1, 7, &port, 8, 0)
+        // 1) ProcessDebugPort (7), ProcessDebugObjectHandle (0x1E), ProcessDebugFlags (0x1F)
+        //    via NtQueryInformationProcess with fail-closed lookup/status and inline-hook checks.
+        asmjit::Label nt_bad = a.newLabel(), nt_checks_done = a.newLabel();
+        auto emit_inline_hook_check = [&](const x86::Gp& fn_reg) {
+            a.cmp(x86::byte_ptr(fn_reg), (int8_t)0xCC);
+            a.je(nt_bad);
+            a.cmp(x86::byte_ptr(fn_reg), (int8_t)0xE9);
+            a.je(nt_bad);
+            a.cmp(x86::byte_ptr(fn_reg), (int8_t)0xEB);
+            a.je(nt_bad);
+            a.cmp(x86::word_ptr(fn_reg), (int16_t)0x25FF);
+            a.je(nt_bad);
+        };
         {
-            asmjit::Label skip_qip = a.newLabel(), bp_qip_ok = a.newLabel();
             a.mov(x86::ecx, (int32_t)h_nt_qip);
             a.call(nt_find);
             a.test(x86::rax, x86::rax);
-            a.jz(skip_qip);
-            a.cmp(x86::byte_ptr(x86::rax), (int8_t)0xCC);
-            a.jne(bp_qip_ok);
-            a.ud2();
-            a.bind(bp_qip_ok);
-            a.mov(x86::qword_ptr(x86::rsp, 0x30), 0);       // dbg_port = 0
-            a.mov(x86::qword_ptr(x86::rsp, 0x20), 0);       // arg5: ReturnLength = NULL
-            a.mov(x86::r9d, 8);                             // arg4: len = 8
-            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x30)); // arg3: &dbg_port
-            a.mov(x86::edx, 7);                             // arg2: ProcessDebugPort
-            a.mov(x86::rcx, -1);                            // arg1: NtCurrentProcess()
+            a.jz(nt_bad);
+            emit_inline_hook_check(x86::rax);
+            a.mov(x86::qword_ptr(x86::rsp, 0x38), x86::rax);
+
+            // 1a) ProcessDebugPort (class 7)
+            a.mov(x86::qword_ptr(x86::rsp, 0x30), 0);
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), 0);
+            a.mov(x86::r9d, 8);
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::edx, 7);
+            a.mov(x86::rcx, -1);
             a.call(x86::rax);
             a.test(x86::eax, x86::eax);
-            a.jnz(skip_qip);
+            a.jnz(nt_bad);
             a.cmp(x86::qword_ptr(x86::rsp, 0x30), 0);
-            a.jz(skip_qip);
-            a.ud2();
-            a.bind(skip_qip);
+            a.jne(nt_bad);
+
+            // 1b) ProcessDebugObjectHandle (class 0x1E): clean process yields STATUS_PORT_NOT_SET (0xC0000353)
+            asmjit::Label dgo_clean = a.newLabel();
+            a.mov(x86::rax, x86::qword_ptr(x86::rsp, 0x38));
+            a.mov(x86::qword_ptr(x86::rsp, 0x30), 0);
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), 0);
+            a.mov(x86::r9d, 8);
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::edx, 0x1E);
+            a.mov(x86::rcx, -1);
+            a.call(x86::rax);
+            a.cmp(x86::eax, (int32_t)0xC0000353u);
+            a.je(dgo_clean);
+            a.test(x86::eax, x86::eax);
+            a.jnz(nt_bad);
+            a.cmp(x86::qword_ptr(x86::rsp, 0x30), 0);
+            a.jne(nt_bad);
+            a.bind(dgo_clean);
+
+            // 1c) ProcessDebugFlags (class 0x1F): 0 indicates debugger present
+            a.mov(x86::rax, x86::qword_ptr(x86::rsp, 0x38));
+            a.mov(x86::qword_ptr(x86::rsp, 0x30), 0);
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), 0);
+            a.mov(x86::r9d, 4);
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::edx, 0x1F);
+            a.mov(x86::rcx, -1);
+            a.call(x86::rax);
+            a.test(x86::eax, x86::eax);
+            a.jnz(nt_bad);
+            a.cmp(x86::dword_ptr(x86::rsp, 0x30), 0);
+            a.je(nt_bad);
         }
 
         // 2) Hardware Debug Registers (Dr0..Dr3) check via NtGetContextThread(-2, &ctx)
         {
-            asmjit::Label skip_ctx = a.newLabel(), bp_ctx_ok = a.newLabel();
             a.mov(x86::ecx, (int32_t)h_nt_gct);
             a.call(nt_find);
             a.test(x86::rax, x86::rax);
-            a.jz(skip_ctx);
-            a.cmp(x86::byte_ptr(x86::rax), (int8_t)0xCC);
-            a.jne(bp_ctx_ok);
-            a.ud2();
-            a.bind(bp_ctx_ok);
+            a.jz(nt_bad);
+            emit_inline_hook_check(x86::rax);
             a.lea(x86::rdi, x86::qword_ptr(x86::rsp, 0x40)); // 16-aligned CONTEXT buffer
             a.mov(x86::dword_ptr(x86::rdi, off_cflags), (int32_t)CONTEXT_DEBUG_REGISTERS);
             a.xor_(x86::edx, x86::edx);
@@ -1732,16 +1769,18 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.mov(x86::rcx, -2);       // arg1: NtCurrentThread()
             a.call(x86::rax);
             a.test(x86::eax, x86::eax);
-            a.jnz(skip_ctx);
+            a.jnz(nt_bad);
             a.lea(x86::rdi, x86::qword_ptr(x86::rsp, 0x40));
             a.mov(x86::rax, x86::qword_ptr(x86::rdi, off_dr0));
             a.or_(x86::rax, x86::qword_ptr(x86::rdi, off_dr1));
             a.or_(x86::rax, x86::qword_ptr(x86::rdi, off_dr2));
             a.or_(x86::rax, x86::qword_ptr(x86::rdi, off_dr3));
             a.test(x86::rax, x86::rax);
-            a.jz(skip_ctx);
+            a.jnz(nt_bad);
+            a.jmp(nt_checks_done);
+            a.bind(nt_bad);
             a.ud2();
-            a.bind(skip_ctx);
+            a.bind(nt_checks_done);
         }
 
         a.mov(x86::rsp, x86::rbx);

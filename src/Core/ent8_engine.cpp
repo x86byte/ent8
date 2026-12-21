@@ -715,7 +715,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 continue;
             const char* dll_name = reinterpret_cast<const char*>(buf + desc->Name);
             const size_t dll_max = (size_t)(buf_sz64 - desc->Name);
-            if (strnlen(dll_name, dll_max) == dll_max || _stricmp(dll_name, "KERNEL32.dll") != 0)
+            if (strnlen(dll_name, dll_max) == dll_max)
+                continue;
+            const bool is_target_dll =
+                (_stricmp(dll_name, "KERNEL32.dll") == 0) || (_stricmp(dll_name, "KERNELBASE.dll") == 0) ||
+                (_stricmp(dll_name, "ntdll.dll") == 0) || (_strnicmp(dll_name, "api-ms-win-core-", 16) == 0);
+            if (!is_target_dll)
                 continue;
             uint32_t ilt_rva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
             uint32_t iat_rva = desc->FirstThunk;
@@ -724,25 +729,6 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             auto* ilt = reinterpret_cast<uint64_t*>(buf + ilt_rva);
             const size_t max_thunks = min<size_t>((size_t)((buf_sz64 - ilt_rva) / sizeof(uint64_t)),
                                                   (size_t)((buf_sz64 - iat_rva) / sizeof(uint64_t)));
-            uint64_t dummy_ilt = 0;
-            for (size_t i = 0; i < max_thunks && ilt[i] != 0; ++i) {
-                if (ilt[i] & IMAGE_ORDINAL_FLAG64)
-                    continue;
-                uint64_t ibn_rva = ilt[i] & 0x7FFFFFFFULL;
-                if (ibn_rva + 3ULL > buf_sz64)
-                    continue;
-                const char* fn = reinterpret_cast<const char*>(buf + ibn_rva + 2);
-                const size_t fn_max = (size_t)(buf_sz64 - (ibn_rva + 2));
-                if (strnlen(fn, fn_max) == fn_max)
-                    continue;
-                if (strcmp(fn, "GetCurrentProcessId") == 0 || strcmp(fn, "GetLastError") == 0 ||
-                    strcmp(fn, "QueryPerformanceCounter") == 0 || strcmp(fn, "GetTickCount64") == 0) {
-                    dummy_ilt = ilt[i];
-                    break;
-                }
-            }
-            if (dummy_ilt == 0)
-                continue;
             static const char* const kSensitiveApis[] = {"IsDebuggerPresent",
                                                          "CheckRemoteDebuggerPresent",
                                                          "GetProcAddress",
@@ -793,6 +779,37 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                                                          "GetCPInfo",
                                                          "Sleep",
                                                          "TerminateProcess"};
+            auto is_sensitive = [&](const char* name) -> bool {
+                for (const char* s : kSensitiveApis) {
+                    if (strcmp(name, s) == 0)
+                        return true;
+                }
+                return false;
+            };
+            uint64_t dummy_ilt = 0;
+            uint64_t fallback_dummy_ilt = 0;
+            for (size_t i = 0; i < max_thunks && ilt[i] != 0; ++i) {
+                if (ilt[i] & IMAGE_ORDINAL_FLAG64)
+                    continue;
+                uint64_t ibn_rva = ilt[i] & 0x7FFFFFFFULL;
+                if (ibn_rva + 3ULL > buf_sz64)
+                    continue;
+                const char* fn = reinterpret_cast<const char*>(buf + ibn_rva + 2);
+                const size_t fn_max = (size_t)(buf_sz64 - (ibn_rva + 2));
+                if (strnlen(fn, fn_max) == fn_max)
+                    continue;
+                if (!is_sensitive(fn) && fallback_dummy_ilt == 0)
+                    fallback_dummy_ilt = ilt[i];
+                if (strcmp(fn, "GetCurrentProcessId") == 0 || strcmp(fn, "GetLastError") == 0 ||
+                    strcmp(fn, "QueryPerformanceCounter") == 0 || strcmp(fn, "GetTickCount64") == 0) {
+                    dummy_ilt = ilt[i];
+                    break;
+                }
+            }
+            if (dummy_ilt == 0)
+                dummy_ilt = fallback_dummy_ilt;
+            if (dummy_ilt == 0)
+                continue;
             for (size_t i = 0; i < max_thunks && ilt[i] != 0 && hidden_iats.size() < 96; ++i) {
                 if (ilt[i] & IMAGE_ORDINAL_FLAG64)
                     continue;
@@ -2357,26 +2374,86 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     a.add(x86::rax, x86::r11); // rax = image_base + ep
     a.jmp(x86::rax);
     if (iat_cnt > 0) {
+        const uint32_t h_k32 = keyed_hash_cstr("kernel32.dll");
+        const uint32_t h_kb = keyed_hash_cstr("kernelbase.dll");
+        const uint32_t h_nt = keyed_hash_cstr("ntdll.dll");
         a.bind(resolver_lbl);
+        a.push(x86::rbx);
+        a.push(x86::r12);
+        a.push(x86::r13);
+        a.push(x86::r14);
+        a.mov(x86::r12d, x86::ecx); // target export hash
+
         asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
         peb_m.setSegment(x86::gs);
         a.mov(x86::rax, peb_m);
-        a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18));
-        a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x20));
-        a.mov(x86::rax, x86::qword_ptr(x86::rax));
-        a.mov(x86::rax, x86::qword_ptr(x86::rax));
-        a.mov(x86::r8, x86::qword_ptr(x86::rax, 0x20));
+        a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18)); // Ldr
+        a.lea(x86::r14, x86::qword_ptr(x86::rax, 0x20)); // &InMemoryOrderModuleList head
+        a.mov(x86::rbx, x86::qword_ptr(x86::r14));       // first entry
+        a.mov(x86::r13d, 64);                            // module cap
+
+        asmjit::Label m_loop = a.newLabel(), m_hl = a.newLabel(), m_lc = a.newLabel();
+        asmjit::Label m_match = a.newLabel(), m_next = a.newLabel(), not_found = a.newLabel();
+        asmjit::Label loop_n = a.newLabel(), hash_l = a.newLabel(), hash_done = a.newLabel();
+
+        a.bind(m_loop);
+        a.cmp(x86::rbx, x86::r14);
+        a.je(not_found);
+        a.test(x86::r13d, x86::r13d);
+        a.jz(not_found);
+        a.dec(x86::r13d);
+
+        a.movzx(x86::ecx, x86::word_ptr(x86::rbx, 0x48)); // BaseDllName.Length (bytes)
+        a.shr(x86::ecx, 1);
+        a.test(x86::ecx, x86::ecx);
+        a.jz(m_next);
+        a.mov(x86::r10, x86::qword_ptr(x86::rbx, 0x50)); // BaseDllName.Buffer
+        a.test(x86::r10, x86::r10);
+        a.jz(m_next);
+        a.mov(x86::eax, (int32_t)seal_hash_basis_);
+        a.bind(m_hl);
+        a.movzx(x86::esi, x86::word_ptr(x86::r10));
+        a.cmp(x86::esi, 'A');
+        a.jb(m_lc);
+        a.cmp(x86::esi, 'Z');
+        a.ja(m_lc);
+        a.or_(x86::esi, 0x20);
+        a.bind(m_lc);
+        a.xor_(x86::eax, x86::esi);
+        a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+        a.rol(x86::eax, seal_hash_rot_);
+        a.add(x86::r10, 2);
+        a.dec(x86::ecx);
+        a.jnz(m_hl);
+
+        a.cmp(x86::eax, (int32_t)h_k32);
+        a.je(m_match);
+        a.cmp(x86::eax, (int32_t)h_kb);
+        a.je(m_match);
+        a.cmp(x86::eax, (int32_t)h_nt);
+        a.je(m_match);
+        a.jmp(m_next);
+
+        a.bind(m_match);
+        a.mov(x86::r8, x86::qword_ptr(x86::rbx, 0x20)); // DllBase
+        a.test(x86::r8, x86::r8);
+        a.jz(m_next);
         a.mov(x86::edx, x86::dword_ptr(x86::r8, 0x3C));
         a.add(x86::rdx, x86::r8);
-        a.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88));
+        a.mov(x86::ecx, x86::dword_ptr(x86::rdx, 0x8C)); // Export directory size
+        a.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88)); // Export directory RVA
+        a.test(x86::edx, x86::edx);
+        a.jz(m_next);
+        a.push(x86::rdx); // [rsp+8] = exp_rva
+        a.push(x86::rcx); // [rsp+0] = exp_sz
         a.add(x86::rdx, x86::r8);
         a.mov(x86::r9d, x86::dword_ptr(x86::rdx, 0x18));
         a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20));
         a.add(x86::r10, x86::r8);
-        asmjit::Label loop_n = a.newLabel(), not_found = a.newLabel(), hash_l = a.newLabel(), hash_done = a.newLabel();
         a.bind(loop_n);
         a.test(x86::r9d, x86::r9d);
-        a.jz(not_found);
+        asmjit::Label m_next_pop = a.newLabel();
+        a.jz(m_next_pop);
         a.dec(x86::r9d);
         a.mov(x86::r11d, x86::dword_ptr(x86::r10, x86::r9, 2));
         a.add(x86::r11, x86::r8);
@@ -2391,7 +2468,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.inc(x86::r11);
         a.jmp(hash_l);
         a.bind(hash_done);
-        a.cmp(x86::eax, x86::ecx);
+        a.cmp(x86::eax, x86::r12d);
         a.jne(loop_n);
         a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x24));
         a.add(x86::r10, x86::r8);
@@ -2399,17 +2476,43 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C));
         a.add(x86::r10, x86::r8);
         a.mov(x86::eax, x86::dword_ptr(x86::r10, x86::r9, 2));
+        // Skip forwarder string RVAs inside [exp_rva, exp_rva + exp_sz)
+        a.mov(x86::r10d, x86::dword_ptr(x86::rsp, 8)); // exp_rva
+        a.mov(x86::r11d, x86::dword_ptr(x86::rsp, 0)); // exp_sz
+        a.add(x86::r11d, x86::r10d);                   // exp_end
+        a.cmp(x86::eax, x86::r10d);
+        asmjit::Label direct_ok = a.newLabel();
+        a.jb(direct_ok);
+        a.cmp(x86::eax, x86::r11d);
+        a.jb(m_next_pop);
+        a.bind(direct_ok);
+        a.add(x86::rsp, 16);
         a.add(x86::rax, x86::r8);
+        a.pop(x86::r14);
+        a.pop(x86::r13);
+        a.pop(x86::r12);
+        a.pop(x86::rbx);
         a.ret();
+
+        a.bind(m_next_pop);
+        a.add(x86::rsp, 16);
+        a.bind(m_next);
+        a.mov(x86::rbx, x86::qword_ptr(x86::rbx));
+        a.jmp(m_loop);
+
         a.bind(not_found);
+        a.pop(x86::r14);
+        a.pop(x86::r13);
+        a.pop(x86::r12);
+        a.pop(x86::rbx);
         a.xor_(x86::eax, x86::eax);
         a.ret();
     }
 
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
-    if (ssz > 3584u || (uint64_t)stub_rva + ssz > buf_sz64 || ssz > sec_stub->SizeOfRawData)
-        throw runtime_error("Entry stub exceeded .rsdata reserved region");
+    if (ssz > 4096u || (uint64_t)stub_rva + ssz > buf_sz64 || ssz > sec_stub->SizeOfRawData)
+        throw runtime_error("Entry stub exceeded reserved stub region");
     memcpy(buf + stub_rva, sb, ssz);
     if (has_tls && tls_thunk_rva != 0 && (uint64_t)cb_arr_rva + sizeof(uint64_t) <= buf_sz64) {
         const uint64_t patched_cb0 = opt->ImageBase + (uint64_t)tls_thunk_rva;

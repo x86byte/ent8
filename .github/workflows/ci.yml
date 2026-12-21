@@ -235,9 +235,10 @@ jobs:
                 if ($rptr -gt 0 -and $rsz -gt 0) { $lastRaw = $rptr + $rsz }
                 $names += $sname
               }
-              foreach ($req in @('.ndata', '.rsdata', '.textx')) {
-                if ($req -notin $names) { throw "$label missing section $req" }
+              foreach ($banned in @('.ndata', '.rsdata', '.textx')) {
+                if ($banned -in $names) { throw "$label unexpectedly contains static section $banned" }
               }
+              if ($nsec -lt 4) { throw "$label expected at least 4 sections, got $nsec" }
               Write-Output ("Verified {0}: nsec={1} SizeOfImage=0x{2:X} fileLen={3}" -f $label, $nsec, $szImg, $fs.Length)
             } finally {
               $fs.Dispose()
@@ -279,16 +280,22 @@ jobs:
             $szOpt = [BitConverter]::ToUInt16($b, $lf + 20)
             $so = $lf + 24 + $szOpt
             $m = @{}
+            $secList = @()
             for ($i = 0; $i -lt $nsec; $i++) {
               $o = $so + $i * 40
               $nm = [System.Text.Encoding]::ASCII.GetString($b, $o, 8).TrimEnd([char]0)
-              $m[$nm] = [pscustomobject]@{
-                HdrOff = $o; Span = [Math]::Max([BitConverter]::ToUInt32($b, $o + 8), [BitConverter]::ToUInt32($b, $o + 16)); VA = [BitConverter]::ToUInt32($b, $o + 12); RawPtr = [BitConverter]::ToUInt32($b, $o + 20)
+              $secObj = [pscustomobject]@{
+                Name = $nm; HdrOff = $o; Span = [Math]::Max([BitConverter]::ToUInt32($b, $o + 8), [BitConverter]::ToUInt32($b, $o + 16)); VA = [BitConverter]::ToUInt32($b, $o + 12); RawPtr = [BitConverter]::ToUInt32($b, $o + 20)
               }
+              $m[$nm] = $secObj
+              $secList += $secObj
             }
-            $nd = $m['.ndata'].RawPtr + 256
+            $keysSec = $secList[$nsec - 3]
+            $stubSec = $secList[$nsec - 2]
+            $codeSec = $secList[$nsec - 1]
+            $nd = $keysSec.RawPtr + 256
             return [pscustomobject]@{
-              lfanew = $lf; secs = $m; sealOff = $nd; ndRaw = $m['.ndata'].RawPtr
+              lfanew = $lf; secs = $m; sealOff = $nd; ndRaw = $keysSec.RawPtr; stubRaw = $stubSec.RawPtr; codeRaw = $codeSec.RawPtr
               oep = [BitConverter]::ToUInt32($b, $lf + 24 + 16)
               salt = [BitConverter]::ToUInt32($b, $nd + 0)
               stubLen = [BitConverter]::ToUInt32($b, $nd + 8)
@@ -296,8 +303,8 @@ jobs:
               winCnt = [BitConverter]::ToUInt32($b, $nd + 20)
               w0Rva = [BitConverter]::ToUInt32($b, $nd + 32)
               w1Rva = [BitConverter]::ToUInt32($b, $nd + 48)
-              initFlag = [BitConverter]::ToUInt32($b, $m['.ndata'].RawPtr + 352)
-              strike = [BitConverter]::ToUInt32($b, $m['.ndata'].RawPtr + 356)
+              initFlag = [BitConverter]::ToUInt32($b, $keysSec.RawPtr + 352)
+              strike = [BitConverter]::ToUInt32($b, $keysSec.RawPtr + 356)
             }
           }
           function RvaToRaw($si, [uint32]$rva) {
@@ -349,8 +356,8 @@ jobs:
             $w0Raw = RvaToRaw $si $si.w0Rva
             $w1Raw = if ($si.winCnt -gt 1) { RvaToRaw $si $si.w1Rva } else { [uint32]0 }
             $vectors = @(
-              { param($d) $d[$si.secs['.rsdata'].RawPtr + 16] = $d[$si.secs['.rsdata'].RawPtr + 16] -bxor 0x55 },
-              { param($d) $d[$si.secs['.textx'].RawPtr + 32] = 0xCC },
+              { param($d) $d[$si.stubRaw + 16] = $d[$si.stubRaw + 16] -bxor 0x55 },
+              { param($d) $d[$si.codeRaw + 32] = 0xCC },
               { param($d) if ($w1Raw -gt 0) { $d[$w1Raw] = 0xCC } else { $d[$si.sealOff + 16] = 0 } },
               { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $d, $si.sealOff + 16, 4) },
               { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]16), 0, $d, $si.sealOff + 36, 4); [Array]::Copy([BitConverter]::GetBytes([uint32]((Fnv1a $d $w0Raw 16) -bxor $si.salt)), 0, $d, $si.sealOff + 40, 4) },
@@ -375,7 +382,7 @@ jobs:
             $si = Get-SealInfo $orig
             $w0Raw = RvaToRaw $si $si.w0Rva
             $dllVecs = @(
-              { param($d) $d[$si.secs['.rsdata'].RawPtr + 16] = $d[$si.secs['.rsdata'].RawPtr + 16] -bxor 0x55 },
+              { param($d) $d[$si.stubRaw + 16] = $d[$si.stubRaw + 16] -bxor 0x55 },
               { param($d) $d[$w0Raw + 32] = $d[$w0Raw + 32] -bxor 0xAA },
               { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]16), 0, $d, $si.sealOff + 36, 4); [Array]::Copy([BitConverter]::GetBytes([uint32]((Fnv1a $d $w0Raw 16) -bxor $si.salt)), 0, $d, $si.sealOff + 40, 4) },
               { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]$origOep), 0, $d, $si.lfanew + 24 + 16, 4) },

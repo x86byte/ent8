@@ -166,8 +166,8 @@ int main(int argc, char* argv[]) {
         log_open(binary_path.c_str());
         log_printf(MSG_INFO "Target : %s\n", binary_path.c_str());
         PeFile pe(binary_path);
-        if (pe.arch() != PeArch::X64)
-            throw runtime_error("Only x64 PE targets are supported");
+        if (pe.arch() != PeArch::X64 && pe.arch() != PeArch::X86)
+            throw runtime_error("Only x64 and x86 PE targets are supported");
         log_printf(MSG_INFO "Type   : %s (%s)  (EP RVA = 0x%08X)\n", pe_type_str(pe.type()), pe_arch_str(pe.arch()),
                    pe.entry_rva());
         PdbReader pdb(&pe);
@@ -175,8 +175,9 @@ int main(int argc, char* argv[]) {
         pe.release_raw();
         log_printf(MSG_INFO "PDB    : %d function(s) found\n\n", (int)functions.size());
         const uint64_t n_fns64 = functions.size();
-        const uint64_t pdata_mul = (pe.type() == PeType::SYS) ? 1u : 2u;
-        const uint64_t raw_rs64 = PE_RSDATA_OVERHEAD + (n_fns64 * pdata_mul + 64u) * PE_RSDATA_ENTRY_SIZE;
+        const uint64_t pdata_mul = pe.is_x86() ? 0u : ((pe.type() == PeType::SYS) ? 1u : 2u);
+        const uint64_t raw_rs64 =
+            pe.is_x86() ? PE_RSDATA_INIT : (PE_RSDATA_OVERHEAD + (n_fns64 * pdata_mul + 64u) * PE_RSDATA_ENTRY_SIZE);
         uint32_t rsdata_sz = PE_RSDATA_INIT;
         while (rsdata_sz < raw_rs64 && rsdata_sz < (1u << 29))
             rsdata_sz <<= 1;
@@ -276,11 +277,11 @@ int main(int argc, char* argv[]) {
             const size_t hdr_read = min<size_t>(sizeof(hdr_buf), fsz);
             fin.read((char*)hdr_buf, (streamsize)hdr_read);
             auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(hdr_buf);
-            if (dos->e_magic == IMAGE_DOS_SIGNATURE && (size_t)dos->e_lfanew + sizeof(IMAGE_NT_HEADERS64) <= hdr_read) {
-                auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(hdr_buf + dos->e_lfanew);
-                if (nt->Signature == IMAGE_NT_SIGNATURE) {
-                    const size_t ck_off = (size_t)dos->e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) +
-                                          offsetof(IMAGE_OPTIONAL_HEADER64, CheckSum);
+            if (dos->e_magic == IMAGE_DOS_SIGNATURE &&
+                (size_t)dos->e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) <= hdr_read) {
+                auto* nt_sig = reinterpret_cast<DWORD*>(hdr_buf + dos->e_lfanew);
+                if (*nt_sig == IMAGE_NT_SIGNATURE) {
+                    const size_t ck_off = pe.checksum_offset();
                     fin.seekg(0);
                     vector<uint8_t> chunk(65536);
                     uint64_t acc = 0;

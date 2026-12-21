@@ -1925,6 +1925,10 @@ void obfuscator::run_semantic_scan() {
 
 void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
                      bool patch_ep) {
+    if (pe && pe->is_x86()) {
+        run_x86(sec_code, sec_keys, sec_stub, patch_ep);
+        return;
+    }
     _set_se_translator([](unsigned int code, EXCEPTION_POINTERS* ep) {
         uintptr_t mod_base = (uintptr_t)GetModuleHandleW(nullptr);
         uintptr_t fault_ip = (ep && ep->ExceptionRecord) ? (uintptr_t)ep->ExceptionRecord->ExceptionAddress : 0;

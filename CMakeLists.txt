@@ -58,6 +58,7 @@ set(SOURCES
     src/Core/ent8_engine.cpp
     src/Core/ent8_lazy_str.cpp
     src/Core/ent8_stub.cpp
+    src/Core/ent8_x86.cpp
     src/Analysis/bb_driver.cpp
     src/Analysis/semantic_bridge.cpp
     src/BinaryFormat/pe_parser.cpp

@@ -466,6 +466,8 @@ class obfuscator {
     void register_function_table(vector<PdbReader::FuncInfo> syms);
     void run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
              bool patch_ep);
+    void run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
+                 bool patch_ep);
     uint32_t get_added_size();
     vector<instruction_t> disassemble_blob(const uint8_t* buf, uint32_t len);
     static int alloc_inst_id();

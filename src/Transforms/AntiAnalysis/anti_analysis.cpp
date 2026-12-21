@@ -202,19 +202,17 @@ bool obfuscator::inject_fake_call_graph(vector<obfuscator::function_t>::iterator
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty()) return false;
     int tail_bid = instrs.back().block_id;
-    static const uint32_t fake_targets[] = {
-        0x41414141, 0x42424242, 0x43434343, 0x44444444, 0x50000000, 0x60000000, 0x70000000, 0x7FFF0000,
-    };
     for (auto& inst : jit) {
         inst.block_id = tail_bid;
         if (inst.zyinstr->info.mnemonic == ZYDIS_MNEMONIC_CALL) {
             inst.has_relative = false;
             inst.isjmpcall = false;
-            uint32_t fake = fake_targets[ent8_rand32() % 8u];
-            inst.raw_bytes[1] = (uint8_t)(fake & 0xFF);
-            inst.raw_bytes[2] = (uint8_t)((fake >> 8) & 0xFF);
-            inst.raw_bytes[3] = (uint8_t)((fake >> 16) & 0xFF);
-            inst.raw_bytes[4] = (uint8_t)((fake >> 24) & 0xFF);
+            int32_t mag = (int32_t)(0x40u + (ent8_rand32() % 0x3FF00u));
+            uint32_t rel = (uint32_t)((ent8_rand32() & 1u) ? mag : -mag);
+            inst.raw_bytes[1] = (uint8_t)(rel & 0xFFu);
+            inst.raw_bytes[2] = (uint8_t)((rel >> 8) & 0xFFu);
+            inst.raw_bytes[3] = (uint8_t)((rel >> 16) & 0xFFu);
+            inst.raw_bytes[4] = (uint8_t)((rel >> 24) & 0xFFu);
         } else {
             inst.has_relative = false;
             inst.isjmpcall = false;

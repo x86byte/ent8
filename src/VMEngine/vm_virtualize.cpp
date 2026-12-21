@@ -7,16 +7,17 @@
 
 using namespace std;
 
-// Hardened x64 Register-Based Bytecode Virtual Machine (ent8 VM v4):
-// - 74 virtual opcodes randomized per site across a 256-slot opcode space
-// - Shuffled handler dispatch order per VM instance
-// - Dual-mode polymorphic 8-bit bijective bytecode stream cipher with dynamic
-//   mid-stream VM_KEY_RATCHET key mutation
+// Hardened x64 Register-Based Bytecode Virtual Machine (ent8 VM v5):
+// - 119 virtual opcodes randomized per site across a 256-slot opcode space
+// - Per-site virtual register permutation (reg_perm[16]) eliminating fixed slot offsets
+// - Per-site randomized dispatch (shuffled linear, XOR-masked linear, or balanced BST)
+// - 4-mode polymorphic 8-bit bijective bytecode stream cipher (incl. plaintext-feedback
+//   mode 3) with dynamic mid-stream VM_KEY_RATCHET key mutation
 // - Interleaved VM_NOP_JUNK and VM_FRAME_GUARD anti-analysis bytecodes
 // - Hardware-exact virtual RFLAGS (vflags at [r14 + 128]) across all 64/32-bit
-//   ALU, MBA, shift/rotate, unary, IMUL, CMP/TEST, CMOVcc, and SETcc handlers
-// - Caller-accurate RSP snapshot at vreg[4] with frame-alias bounds checking
-//   for safe stack and heap memory loads/stores
+//   ALU, MBA, shift/rotate (incl. CL rotates), unary, IMUL, CMP/TEST, CMOVcc, and SETcc
+// - Caller-accurate RSP snapshot at vreg[reg_perm[4]] with frame-alias bounds checking
+//   for safe 8/16/32/64-bit, sign-extended, SIB-indexed, and immediate memory operations
 
 enum VmOpKind : size_t {
     VM_MOV_RR = 0,
@@ -64,9 +65,13 @@ enum VmOpKind : size_t {
     VM_SHL_CL,
     VM_SHR_CL,
     VM_SAR_CL,
+    VM_ROL_CL,
+    VM_ROR_CL,
     VM_SHL32_CL,
     VM_SHR32_CL,
     VM_SAR32_CL,
+    VM_ROL32_CL,
+    VM_ROR32_CL,
     VM_INC_R,
     VM_DEC_R,
     VM_NEG_R,
@@ -81,8 +86,19 @@ enum VmOpKind : size_t {
     VM_LOAD32,
     VM_LOAD16_ZX,
     VM_LOAD8_ZX,
+    VM_LOAD8_SX64,
+    VM_LOAD8_SX32,
+    VM_LOAD16_SX64,
+    VM_LOAD16_SX32,
+    VM_LOAD32_SX64,
+    VM_LOAD64_SIB,
+    VM_LOAD32_SIB,
     VM_STORE64,
     VM_STORE32,
+    VM_STORE16,
+    VM_STORE8,
+    VM_STORE64_MEM_I32,
+    VM_STORE32_MEM_I32,
     VM_CMP64_RR,
     VM_CMP64_RI32,
     VM_CMP32_RR,
@@ -408,11 +424,13 @@ static void push_u64(vector<uint8_t>& bc, uint64_t v) {
 }
 
 static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uint8_t, VM_OP_COUNT>& op_map,
-                           vector<uint8_t>& bc, array<bool, VM_OP_COUNT>& used_ops) {
+                           const array<uint8_t, 16>& reg_perm, vector<uint8_t>& bc,
+                           array<bool, VM_OP_COUNT>& used_ops) {
     auto emit_op = [&](VmOpKind k) {
         bc.push_back(op_map[k]);
         used_ops[k] = true;
     };
+    auto rp = [&](int logical_idx) -> uint8_t { return reg_perm[(size_t)logical_idx]; };
     if (ins.is_first_instruction || ins.has_relative || ins.isjmpcall) return false;
 
     const auto& zy = *ins.zyinstr;
@@ -442,7 +460,7 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
             int dst8 = zyreg_to_low8_idx(op0.reg.value);
             if (dst8 < 0) return false;
             emit_op(VM_SETCC_R8);
-            bc.push_back((uint8_t)dst8);
+            bc.push_back(rp(dst8));
             bc.push_back((uint8_t)cc);
             return true;
         }
@@ -453,7 +471,7 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
 
         if (mn == ZYDIS_MNEMONIC_BSWAP) {
             emit_op(is32 ? VM_BSWAP32 : VM_BSWAP64);
-            bc.push_back((uint8_t)dst);
+            bc.push_back(rp(dst));
             return true;
         }
 
@@ -482,7 +500,7 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
                 return false;
         }
         emit_op(kind);
-        bc.push_back((uint8_t)dst);
+        bc.push_back(rp(dst));
         return true;
     }
 
@@ -502,8 +520,8 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
         int64_t imm = op2.imm.is_signed ? op2.imm.value.s : (int64_t)op2.imm.value.u;
         if (imm < INT32_MIN || imm > INT32_MAX) return false;
         emit_op(d32 ? VM_IMUL32_RRI32 : VM_IMUL_RRI32);
-        bc.push_back((uint8_t)dst);
-        bc.push_back((uint8_t)src);
+        bc.push_back(rp(dst));
+        bc.push_back(rp(src));
         push_u32(bc, (uint32_t)(int32_t)imm);
         return true;
     }
@@ -513,30 +531,72 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
     const auto& op0 = zy.operands[0];
     const auto& op1 = zy.operands[1];
 
-    // Memory store: mov [base + disp32], reg (safe for non-negative RSP frame offsets or heap pointers)
-    if (mn == ZYDIS_MNEMONIC_MOV && op0.type == ZYDIS_OPERAND_TYPE_MEMORY && op1.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+    // Memory store: mov [base + disp32], reg (64/32/16/8-bit) or mov [base + disp32], imm32
+    if (mn == ZYDIS_MNEMONIC_MOV && op0.type == ZYDIS_OPERAND_TYPE_MEMORY &&
         op0.mem.segment != ZYDIS_REGISTER_FS && op0.mem.segment != ZYDIS_REGISTER_GS &&
         op0.mem.index == ZYDIS_REGISTER_NONE) {
-        bool b32 = false, s32 = false;
+        bool b32 = false;
         int base = zyreg_to_vm_idx(op0.mem.base, b32);
-        int src = zyreg_to_vm_idx(op1.reg.value, s32);
-        if (base < 0 || b32 || src < 0 || src == 4) return false;
+        if (base < 0 || b32) return false;
         int64_t disp = op0.mem.disp.has_displacement ? op0.mem.disp.value : 0;
         if (disp < INT32_MIN || disp > INT32_MAX) return false;
         if (base == 4 && disp < 0) return false;
-        if (op0.size == 64 && !s32) {
-            emit_op(VM_STORE64);
-            bc.push_back((uint8_t)base);
-            bc.push_back((uint8_t)src);
-            push_u32(bc, (uint32_t)(int32_t)disp);
-            return true;
+
+        if (op1.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+            int64_t imm = op1.imm.is_signed ? op1.imm.value.s : (int64_t)op1.imm.value.u;
+            if (op0.size == 64 && imm >= INT32_MIN && imm <= INT32_MAX) {
+                emit_op(VM_STORE64_MEM_I32);
+                bc.push_back(rp(base));
+                push_u32(bc, (uint32_t)(int32_t)disp);
+                push_u32(bc, (uint32_t)(int32_t)imm);
+                return true;
+            }
+            if (op0.size == 32) {
+                emit_op(VM_STORE32_MEM_I32);
+                bc.push_back(rp(base));
+                push_u32(bc, (uint32_t)(int32_t)disp);
+                push_u32(bc, (uint32_t)imm);
+                return true;
+            }
+            return false;
         }
-        if (op0.size == 32 && s32) {
-            emit_op(VM_STORE32);
-            bc.push_back((uint8_t)base);
-            bc.push_back((uint8_t)src);
-            push_u32(bc, (uint32_t)(int32_t)disp);
-            return true;
+
+        if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+            if (op0.size == 16) {
+                int s16 = zyreg_to_16_idx(op1.reg.value);
+                if (s16 < 0) return false;
+                emit_op(VM_STORE16);
+                bc.push_back(rp(base));
+                bc.push_back(rp(s16));
+                push_u32(bc, (uint32_t)(int32_t)disp);
+                return true;
+            }
+            if (op0.size == 8) {
+                int s8 = zyreg_to_low8_idx(op1.reg.value);
+                if (s8 < 0) return false;
+                emit_op(VM_STORE8);
+                bc.push_back(rp(base));
+                bc.push_back(rp(s8));
+                push_u32(bc, (uint32_t)(int32_t)disp);
+                return true;
+            }
+            bool s32 = false;
+            int src = zyreg_to_vm_idx(op1.reg.value, s32);
+            if (src < 0 || src == 4) return false;
+            if (op0.size == 64 && !s32) {
+                emit_op(VM_STORE64);
+                bc.push_back(rp(base));
+                bc.push_back(rp(src));
+                push_u32(bc, (uint32_t)(int32_t)disp);
+                return true;
+            }
+            if (op0.size == 32 && s32) {
+                emit_op(VM_STORE32);
+                bc.push_back(rp(base));
+                bc.push_back(rp(src));
+                push_u32(bc, (uint32_t)(int32_t)disp);
+                return true;
+            }
         }
         return false;
     }
@@ -558,8 +618,8 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
         if (mn == ZYDIS_MNEMONIC_LEA && !d32) {
             if (op1.mem.index == ZYDIS_REGISTER_NONE) {
                 emit_op(VM_LEA_DISP);
-                bc.push_back((uint8_t)dst);
-                bc.push_back((uint8_t)base);
+                bc.push_back(rp(dst));
+                bc.push_back(rp(base));
                 push_u32(bc, (uint32_t)(int32_t)disp);
                 return true;
             }
@@ -569,12 +629,41 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
                 (op1.mem.scale == 1 || op1.mem.scale == 2 || op1.mem.scale == 4 || op1.mem.scale == 8)) {
                 uint8_t sc_shift = (op1.mem.scale == 1) ? 0 : (op1.mem.scale == 2) ? 1 : (op1.mem.scale == 4) ? 2 : 3;
                 emit_op(VM_LEA_SIB);
-                bc.push_back((uint8_t)dst);
-                bc.push_back((uint8_t)base);
-                bc.push_back((uint8_t)idx);
+                bc.push_back(rp(dst));
+                bc.push_back(rp(base));
+                bc.push_back(rp(idx));
                 bc.push_back(sc_shift);
                 push_u32(bc, (uint32_t)(int32_t)disp);
                 return true;
+            }
+            return false;
+        }
+
+        // SIB-indexed 64/32-bit loads (non-RSP base to avoid unexpected stack aliasing)
+        if (mn == ZYDIS_MNEMONIC_MOV && op1.mem.index != ZYDIS_REGISTER_NONE && base != 4) {
+            bool i32 = false;
+            int idx = zyreg_to_vm_idx(op1.mem.index, i32);
+            if (idx >= 0 && !i32 &&
+                (op1.mem.scale == 1 || op1.mem.scale == 2 || op1.mem.scale == 4 || op1.mem.scale == 8)) {
+                uint8_t sc_shift = (op1.mem.scale == 1) ? 0 : (op1.mem.scale == 2) ? 1 : (op1.mem.scale == 4) ? 2 : 3;
+                if (op1.size == 64 && !d32) {
+                    emit_op(VM_LOAD64_SIB);
+                    bc.push_back(rp(dst));
+                    bc.push_back(rp(base));
+                    bc.push_back(rp(idx));
+                    bc.push_back(sc_shift);
+                    push_u32(bc, (uint32_t)(int32_t)disp);
+                    return true;
+                }
+                if (op1.size == 32 && d32) {
+                    emit_op(VM_LOAD32_SIB);
+                    bc.push_back(rp(dst));
+                    bc.push_back(rp(base));
+                    bc.push_back(rp(idx));
+                    bc.push_back(sc_shift);
+                    push_u32(bc, (uint32_t)(int32_t)disp);
+                    return true;
+                }
             }
             return false;
         }
@@ -583,15 +672,15 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
             if (mn == ZYDIS_MNEMONIC_MOV) {
                 if (op1.size == 64 && !d32) {
                     emit_op(VM_LOAD64);
-                    bc.push_back((uint8_t)dst);
-                    bc.push_back((uint8_t)base);
+                    bc.push_back(rp(dst));
+                    bc.push_back(rp(base));
                     push_u32(bc, (uint32_t)(int32_t)disp);
                     return true;
                 }
                 if (op1.size == 32 && d32) {
                     emit_op(VM_LOAD32);
-                    bc.push_back((uint8_t)dst);
-                    bc.push_back((uint8_t)base);
+                    bc.push_back(rp(dst));
+                    bc.push_back(rp(base));
                     push_u32(bc, (uint32_t)(int32_t)disp);
                     return true;
                 }
@@ -599,26 +688,49 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
             if (mn == ZYDIS_MNEMONIC_MOVZX) {
                 if (op1.size == 8) {
                     emit_op(VM_LOAD8_ZX);
-                    bc.push_back((uint8_t)dst);
-                    bc.push_back((uint8_t)base);
+                    bc.push_back(rp(dst));
+                    bc.push_back(rp(base));
                     push_u32(bc, (uint32_t)(int32_t)disp);
                     return true;
                 }
                 if (op1.size == 16) {
                     emit_op(VM_LOAD16_ZX);
-                    bc.push_back((uint8_t)dst);
-                    bc.push_back((uint8_t)base);
+                    bc.push_back(rp(dst));
+                    bc.push_back(rp(base));
                     push_u32(bc, (uint32_t)(int32_t)disp);
                     return true;
                 }
+            }
+            if (mn == ZYDIS_MNEMONIC_MOVSX) {
+                if (op1.size == 8) {
+                    emit_op(d32 ? VM_LOAD8_SX32 : VM_LOAD8_SX64);
+                    bc.push_back(rp(dst));
+                    bc.push_back(rp(base));
+                    push_u32(bc, (uint32_t)(int32_t)disp);
+                    return true;
+                }
+                if (op1.size == 16) {
+                    emit_op(d32 ? VM_LOAD16_SX32 : VM_LOAD16_SX64);
+                    bc.push_back(rp(dst));
+                    bc.push_back(rp(base));
+                    push_u32(bc, (uint32_t)(int32_t)disp);
+                    return true;
+                }
+            }
+            if (mn == ZYDIS_MNEMONIC_MOVSXD && !d32 && op1.size == 32) {
+                emit_op(VM_LOAD32_SX64);
+                bc.push_back(rp(dst));
+                bc.push_back(rp(base));
+                push_u32(bc, (uint32_t)(int32_t)disp);
+                return true;
             }
         }
         return false;
     }
 
-    // Register-register operations (including MOVZX, MOVSX, MOVSXD, CL shifts, CMOVcc)
+    // Register-register operations (including MOVZX, MOVSX, MOVSXD, CL shifts/rotates, CMOVcc)
     if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER) {
-        // Variable shift by CL
+        // Variable shift / rotate by CL
         if (op1.reg.value == ZYDIS_REGISTER_CL) {
             VmOpKind sk = VM_OP_COUNT;
             if (!d32) {
@@ -628,6 +740,10 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
                     sk = VM_SHR_CL;
                 else if (mn == ZYDIS_MNEMONIC_SAR)
                     sk = VM_SAR_CL;
+                else if (mn == ZYDIS_MNEMONIC_ROL)
+                    sk = VM_ROL_CL;
+                else if (mn == ZYDIS_MNEMONIC_ROR)
+                    sk = VM_ROR_CL;
             } else {
                 if (mn == ZYDIS_MNEMONIC_SHL)
                     sk = VM_SHL32_CL;
@@ -635,10 +751,14 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
                     sk = VM_SHR32_CL;
                 else if (mn == ZYDIS_MNEMONIC_SAR)
                     sk = VM_SAR32_CL;
+                else if (mn == ZYDIS_MNEMONIC_ROL)
+                    sk = VM_ROL32_CL;
+                else if (mn == ZYDIS_MNEMONIC_ROR)
+                    sk = VM_ROR32_CL;
             }
             if (sk != VM_OP_COUNT) {
                 emit_op(sk);
-                bc.push_back((uint8_t)dst);
+                bc.push_back(rp(dst));
                 return true;
             }
         }
@@ -649,16 +769,16 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
             if (s8 >= 0) {
                 VmOpKind zk = (mn == ZYDIS_MNEMONIC_MOVZX) ? VM_MOVZX_R8 : (d32 ? VM_MOVSX32_R8 : VM_MOVSX64_R8);
                 emit_op(zk);
-                bc.push_back((uint8_t)dst);
-                bc.push_back((uint8_t)s8);
+                bc.push_back(rp(dst));
+                bc.push_back(rp(s8));
                 return true;
             }
             int s16 = zyreg_to_16_idx(op1.reg.value);
             if (s16 >= 0) {
                 VmOpKind zk = (mn == ZYDIS_MNEMONIC_MOVZX) ? VM_MOVZX_R16 : (d32 ? VM_MOVSX32_R16 : VM_MOVSX64_R16);
                 emit_op(zk);
-                bc.push_back((uint8_t)dst);
-                bc.push_back((uint8_t)s16);
+                bc.push_back(rp(dst));
+                bc.push_back(rp(s16));
                 return true;
             }
             return false;
@@ -670,8 +790,8 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
 
         if (!d32 && s32 && mn == ZYDIS_MNEMONIC_MOVSXD) {
             emit_op(VM_MOVSXD_RR);
-            bc.push_back((uint8_t)dst);
-            bc.push_back((uint8_t)src);
+            bc.push_back(rp(dst));
+            bc.push_back(rp(src));
             return true;
         }
 
@@ -681,8 +801,8 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
         int cc = mnemonic_to_cc(mn, is_cmov, is_setcc);
         if (is_cmov && cc >= 0) {
             emit_op(d32 ? VM_CMOVCC32_RR : VM_CMOVCC64_RR);
-            bc.push_back((uint8_t)dst);
-            bc.push_back((uint8_t)src);
+            bc.push_back(rp(dst));
+            bc.push_back(rp(src));
             bc.push_back((uint8_t)cc);
             return true;
         }
@@ -752,8 +872,8 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
                 return false;
         }
         emit_op(kind);
-        bc.push_back((uint8_t)dst);
-        bc.push_back((uint8_t)src);
+        bc.push_back(rp(dst));
+        bc.push_back(rp(src));
         return true;
     }
 
@@ -764,12 +884,12 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
         if (mn == ZYDIS_MNEMONIC_MOV) {
             if (!d32) {
                 emit_op(VM_MOV_RI64);
-                bc.push_back((uint8_t)dst);
+                bc.push_back(rp(dst));
                 push_u64(bc, (uint64_t)imm);
                 return true;
             }
             emit_op(VM_MOV32_RI32);
-            bc.push_back((uint8_t)dst);
+            bc.push_back(rp(dst));
             push_u32(bc, (uint32_t)imm);
             return true;
         }
@@ -798,7 +918,7 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
                     bk = VM_BTC32_RI8;
             }
             emit_op(bk);
-            bc.push_back((uint8_t)dst);
+            bc.push_back(rp(dst));
             bc.push_back(bit_idx);
             return true;
         }
@@ -831,7 +951,7 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
                     kind = VM_ROR32_RI8;
             }
             emit_op(kind);
-            bc.push_back((uint8_t)dst);
+            bc.push_back(rp(dst));
             bc.push_back(sh);
             return true;
         }
@@ -855,7 +975,7 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
             else
                 return false;
             emit_op(kind);
-            bc.push_back((uint8_t)dst);
+            bc.push_back(rp(dst));
             push_u32(bc, (uint32_t)(int32_t)imm);
             return true;
         }
@@ -879,7 +999,7 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
             else
                 return false;
             emit_op(kind);
-            bc.push_back((uint8_t)dst);
+            bc.push_back(rp(dst));
             push_u32(bc, (uint32_t)imm);
             return true;
         }
@@ -889,7 +1009,25 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
 }
 
 bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction) return false;
+    if (ins->is_first_instruction || ins->has_relative || ins->isjmpcall) return false;
+
+    size_t start_idx = (size_t)(ins - func->instructions.begin());
+    if (start_idx + 1 >= func->instructions.size()) return false;
+    int seq_bid = func->instructions[start_idx].block_id;
+    if (func->instructions[start_idx + 1].block_id != seq_bid) return false;
+
+    // Fast pre-check before shuffling opcode/register tables or scanning branch targets.
+    static const array<uint8_t, VM_OP_COUNT> kProbeOpMap{};
+    static const array<uint8_t, 16> kProbeRegPerm = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    {
+        array<bool, VM_OP_COUNT> probe_used{};
+        vector<uint8_t> probe_bc;
+        probe_bc.reserve(24);
+        if (!encode_vm_insn(func->instructions[start_idx], kProbeOpMap, kProbeRegPerm, probe_bc, probe_used))
+            return false;
+        if (!encode_vm_insn(func->instructions[start_idx + 1], kProbeOpMap, kProbeRegPerm, probe_bc, probe_used))
+            return false;
+    }
 
     Ent8FastRng rng{};
 
@@ -899,6 +1037,11 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     array<uint8_t, VM_OP_COUNT> op_map{};
     for (size_t i = 0; i < VM_OP_COUNT; ++i)
         op_map[i] = pool[i];
+
+    // Per-site virtual register permutation eliminating fixed [r14 + reg*8] slot offsets.
+    array<uint8_t, 16> reg_perm{};
+    iota(reg_perm.begin(), reg_perm.end(), 0);
+    shuffle(reg_perm.begin(), reg_perm.end(), rng);
 
     // Collect 2..14 consecutive VM-compatible instructions in the same basic block,
     // ensuring none of the interior instructions (1..count-1) are branch targets.
@@ -911,8 +1054,6 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     array<bool, VM_OP_COUNT> used_ops{};
     vector<uint8_t> plain_bc;
     vector<pair<size_t, uint8_t>> ratchet_points;
-    size_t start_idx = (size_t)(ins - func->instructions.begin());
-    int seq_bid = func->instructions[start_idx].block_id;
     size_t count = 0;
 
     // Optional initial frame integrity check at VM entry
@@ -925,7 +1066,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
             if (cand.block_id != seq_bid) break;
             if (branch_targets.count(cand.inst_id)) break;
         }
-        if (!encode_vm_insn(cand, op_map, plain_bc, used_ops)) break;
+        if (!encode_vm_insn(cand, op_map, reg_perm, plain_bc, used_ops)) break;
         ++count;
 
         // Interleave polymorphic key-ratchet or junk-nop virtual instructions
@@ -949,14 +1090,16 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
 
     // Activate 3 compact decoy handlers per VM site alongside used handlers so
     // the dispatch table stays irregular without emitting 100+ dead handlers.
-    static const VmOpKind kCompactDecoys[] = {VM_ADD_RR,  VM_SUB_RR,  VM_XOR_RR,   VM_AND_RR,    VM_OR_RR,
-                                              VM_SHL_RI8, VM_ROR_RI8, VM_CMP64_RR, VM_TEST64_RR, VM_LEA_DISP,
-                                              VM_INC_R,   VM_NEG_R,   VM_BSWAP64,  VM_NOP_JUNK,  VM_KEY_RATCHET};
+    static const VmOpKind kCompactDecoys[] = {VM_ADD_RR,    VM_SUB_RR,  VM_XOR_RR,   VM_AND_RR,    VM_OR_RR,
+                                              VM_SHL_RI8,   VM_ROR_RI8, VM_CMP64_RR, VM_TEST64_RR, VM_LEA_DISP,
+                                              VM_INC_R,     VM_NEG_R,   VM_BSWAP64,  VM_NOP_JUNK,  VM_KEY_RATCHET,
+                                              VM_LOAD8_SX64, VM_STORE8, VM_ROL_CL};
     for (int dc = 0; dc < 3; ++dc)
         used_ops[kCompactDecoys[rng() % (sizeof(kCompactDecoys) / sizeof(kCompactDecoys[0]))]] = true;
 
-    // Polymorphic 8-bit bijective bytecode stream cipher (3 per-site cipher layouts)
-    const uint8_t stream_mode = (uint8_t)(rng() % 3u);
+    // Polymorphic 8-bit bijective bytecode stream cipher (4 per-site cipher layouts;
+    // mode 2 uses ciphertext feedback and mode 3 uses plaintext feedback).
+    const uint8_t stream_mode = (uint8_t)(rng() % 4u);
     uint8_t key0 = (uint8_t)((rng() & 0xFFu) | 1u);
     uint8_t salt = (uint8_t)((rng() & 0xFFu) | 0x13u);
     uint8_t mul = (uint8_t)((rng() & 0xFFu) | 1u);
@@ -982,11 +1125,18 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
             uint8_t v = (uint8_t)((uint8_t)(plain_bc[i] ^ key) * mul);
             enc_bc[i] = (uint8_t)(v + salt);
             key = (uint8_t)(((key << rot_r) | (key >> (8u - rot_r))) ^ step_xor);
-        } else {
+        } else if (stream_mode == 2u) {
             uint8_t v = (uint8_t)((uint8_t)(plain_bc[i] * mul) + key);
             uint8_t c = (uint8_t)(((v << rot_r) | (v >> (8u - rot_r))) ^ salt);
             enc_bc[i] = c;
             key = (uint8_t)((uint8_t)((uint8_t)(key + c) * mul) ^ step_xor);
+        } else {
+            uint8_t p = plain_bc[i];
+            uint8_t v = (uint8_t)((uint8_t)(p + salt) ^ key);
+            uint8_t c = (uint8_t)(v * mul);
+            c = (uint8_t)((c << rot_r) | (c >> (8u - rot_r)));
+            enc_bc[i] = c;
+            key = (uint8_t)((uint8_t)((uint8_t)(key + p) * mul) ^ step_xor);
         }
         if (rp_cursor < ratchet_points.size() && ratchet_points[rp_cursor].first == i) {
             uint8_t s = (uint8_t)(key + ratchet_points[rp_cursor].second);
@@ -1006,7 +1156,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         if (used_ops[i]) h_lbl[i] = a.newLabel();
     }
 
-    // Stack frame: [rsp+0..127] = vreg[0..15], [rsp+128..135] = vflags
+    // Stack frame: [rsp + reg_perm[i]*8] = vreg[i] (i in 0..15), [rsp + 128..135] = vflags
     const x86::Gp host_regs[16] = {x86::rax, x86::rcx, x86::rdx, x86::rbx, x86::rsp, x86::rbp, x86::rsi, x86::rdi,
                                    x86::r8,  x86::r9,  x86::r10, x86::r11, x86::r12, x86::r13, x86::r14, x86::r15};
     array<int, 15> save_order = {0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
@@ -1018,19 +1168,19 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.pushfq();
         a.sub(x86::rsp, 128);
         for (int i : save_order)
-            a.mov(x86::qword_ptr(x86::rsp, i * 8), host_regs[i]);
+            a.mov(x86::qword_ptr(x86::rsp, (int)reg_perm[(size_t)i] * 8), host_regs[i]);
     } else {
         a.lea(x86::rsp, x86::ptr(x86::rsp, -136));
         for (int i : save_order)
-            a.mov(x86::qword_ptr(x86::rsp, i * 8), host_regs[i]);
+            a.mov(x86::qword_ptr(x86::rsp, (int)reg_perm[(size_t)i] * 8), host_regs[i]);
         a.pushfq();
         a.pop(x86::rax);
         a.mov(x86::qword_ptr(x86::rsp, 128), x86::rax);
     }
 
-    // Store caller RSP (rsp + 136) into vreg[4]
+    // Store caller RSP (rsp + 136) into vreg[reg_perm[4]]
     a.lea(x86::rax, x86::ptr(x86::rsp, 136));
-    a.mov(x86::qword_ptr(x86::rsp, 4 * 8), x86::rax);
+    a.mov(x86::qword_ptr(x86::rsp, (int)reg_perm[4] * 8), x86::rax);
 
     a.lea(x86::r14, x86::ptr(x86::rsp));
     asmjit::Label after_bc_init = a.newLabel();
@@ -1067,7 +1217,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
             a.xor_(x86::al, x86::r13b);
             a.rol(x86::r13b, rot_r);
             a.xor_(x86::r13b, step_xor);
-        } else {
+        } else if (stream_mode == 2u) {
             a.push(x86::rcx);
             a.mov(x86::cl, x86::al);
             a.xor_(x86::al, salt);
@@ -1079,6 +1229,15 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
             a.imul(x86::r13d, x86::r13d, (int32_t)mul);
             a.xor_(x86::r13b, step_xor);
             a.pop(x86::rcx);
+        } else {
+            a.ror(x86::al, rot_r);
+            a.imul(x86::eax, x86::eax, (int32_t)mul_inv);
+            a.xor_(x86::al, x86::r13b);
+            a.sub(x86::al, salt);
+            a.add(x86::r13b, x86::al);
+            a.movzx(x86::r13d, x86::r13b);
+            a.imul(x86::r13d, x86::r13d, (int32_t)mul);
+            a.xor_(x86::r13b, step_xor);
         }
     };
 
@@ -1104,19 +1263,68 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.bind(alias_ok);
     };
 
-    // Shuffled handler dispatch order
-    array<size_t, VM_OP_COUNT - 1> disp_order{};
-    iota(disp_order.begin(), disp_order.end(), 0);
-    shuffle(disp_order.begin(), disp_order.end(), rng);
+    // Per-site randomized dispatch:
+    //   0 = shuffled linear cmp/je
+    //   1 = XOR-masked shuffled linear cmp/je
+    //   2 = XOR-masked balanced binary search tree (O(log N))
+    const uint8_t dispatch_mode = (uint8_t)(rng() % 3u);
+    const uint8_t disp_mask = (dispatch_mode == 0u) ? 0u : (uint8_t)((rng() & 0xFEu) | 1u);
 
     a.bind(loop_lbl);
     next_byte();
-    a.cmp(x86::al, op_map[VM_HALT]);
-    a.je(done_lbl);
-    for (size_t idx : disp_order) {
-        if (!used_ops[idx]) continue;
-        a.cmp(x86::al, op_map[idx]);
-        a.je(h_lbl[idx]);
+    if (disp_mask != 0u) a.xor_(x86::al, (int32_t)disp_mask);
+    if (dispatch_mode == 2u) {
+        vector<pair<uint8_t, asmjit::Label>> entries;
+        entries.reserve(VM_OP_COUNT);
+        entries.push_back({(uint8_t)(op_map[VM_HALT] ^ disp_mask), done_lbl});
+        for (size_t idx = 0; idx < VM_OP_COUNT - 1; ++idx) {
+            if (used_ops[idx]) entries.push_back({(uint8_t)(op_map[idx] ^ disp_mask), h_lbl[idx]});
+        }
+        sort(entries.begin(), entries.end(),
+             [](const pair<uint8_t, asmjit::Label>& lhs, const pair<uint8_t, asmjit::Label>& rhs) {
+                 return lhs.first < rhs.first;
+             });
+        auto emit_bst = [&](auto&& self, size_t lo, size_t hi) -> void {
+            const size_t n = hi - lo;
+            if (n == 0) {
+                a.jmp(trap_lbl);
+                return;
+            }
+            if (n == 1) {
+                a.cmp(x86::al, entries[lo].first);
+                a.je(entries[lo].second);
+                a.jmp(trap_lbl);
+                return;
+            }
+            if (n == 2) {
+                a.cmp(x86::al, entries[lo].first);
+                a.je(entries[lo].second);
+                a.cmp(x86::al, entries[lo + 1].first);
+                a.je(entries[lo + 1].second);
+                a.jmp(trap_lbl);
+                return;
+            }
+            const size_t mid = lo + n / 2;
+            asmjit::Label right_lbl = a.newLabel();
+            a.cmp(x86::al, entries[mid].first);
+            a.je(entries[mid].second);
+            a.ja(right_lbl);
+            self(self, lo, mid);
+            a.bind(right_lbl);
+            self(self, mid + 1, hi);
+        };
+        emit_bst(emit_bst, 0, entries.size());
+    } else {
+        array<size_t, VM_OP_COUNT - 1> disp_order{};
+        iota(disp_order.begin(), disp_order.end(), 0);
+        shuffle(disp_order.begin(), disp_order.end(), rng);
+        a.cmp(x86::al, (uint8_t)(op_map[VM_HALT] ^ disp_mask));
+        a.je(done_lbl);
+        for (size_t idx : disp_order) {
+            if (!used_ops[idx]) continue;
+            a.cmp(x86::al, (uint8_t)(op_map[idx] ^ disp_mask));
+            a.je(h_lbl[idx]);
+        }
     }
     a.bind(trap_lbl);
     a.ud2();
@@ -1203,8 +1411,21 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.bind(h_lbl[VM_ADD32_RR]);
         decode_dst_src32();
         a.mov(x86::edx, x86::dword_ptr(x86::r14, x86::rcx, 3));
-        a.add(x86::edx, x86::eax);
+        a.mov(x86::r15d, x86::edx);
+        a.add(x86::r15d, x86::eax);
         save_vflags();
+        if ((rng() & 1u) == 0u) {
+            a.mov(x86::r15d, x86::edx);
+            a.and_(x86::r15d, x86::eax);
+            a.shl(x86::r15d, 1);
+            a.xor_(x86::edx, x86::eax);
+            a.add(x86::edx, x86::r15d);
+        } else {
+            a.mov(x86::r15d, x86::edx);
+            a.and_(x86::r15d, x86::eax);
+            a.or_(x86::edx, x86::eax);
+            a.add(x86::edx, x86::r15d);
+        }
         a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rdx);
         a.jmp(loop_lbl);
     }
@@ -1256,8 +1477,20 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.bind(h_lbl[VM_SUB32_RR]);
         decode_dst_src32();
         a.mov(x86::edx, x86::dword_ptr(x86::r14, x86::rcx, 3));
-        a.sub(x86::edx, x86::eax);
+        a.cmp(x86::edx, x86::eax);
         save_vflags();
+        if ((rng() & 1u) == 0u) {
+            a.mov(x86::r15d, x86::edx);
+            a.not_(x86::r15d);
+            a.and_(x86::r15d, x86::eax);
+            a.shl(x86::r15d, 1);
+            a.xor_(x86::edx, x86::eax);
+            a.sub(x86::edx, x86::r15d);
+        } else {
+            a.not_(x86::edx);
+            a.add(x86::edx, x86::eax);
+            a.not_(x86::edx);
+        }
         a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rdx);
         a.jmp(loop_lbl);
     }
@@ -1309,7 +1542,11 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.bind(h_lbl[VM_XOR32_RR]);
         decode_dst_src32();
         a.mov(x86::edx, x86::dword_ptr(x86::r14, x86::rcx, 3));
-        a.xor_(x86::edx, x86::eax);
+        a.mov(x86::r15d, x86::edx);
+        a.or_(x86::edx, x86::eax);
+        a.and_(x86::r15d, x86::eax);
+        a.sub(x86::edx, x86::r15d);
+        a.test(x86::edx, x86::edx);
         save_vflags();
         a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rdx);
         a.jmp(loop_lbl);
@@ -1318,8 +1555,14 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     if (used_ops[VM_AND_RR]) {
         a.bind(h_lbl[VM_AND_RR]);
         decode_dst_src64();
-        a.and_(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+        a.mov(x86::rdx, x86::qword_ptr(x86::r14, x86::rcx, 3));
+        a.mov(x86::r15, x86::rdx);
+        a.or_(x86::rdx, x86::rax);
+        a.xor_(x86::r15, x86::rax);
+        a.sub(x86::rdx, x86::r15);
+        a.test(x86::rdx, x86::rdx);
         save_vflags();
+        a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rdx);
         a.jmp(loop_lbl);
     }
 
@@ -1336,8 +1579,14 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     if (used_ops[VM_OR_RR]) {
         a.bind(h_lbl[VM_OR_RR]);
         decode_dst_src64();
-        a.or_(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+        a.mov(x86::rdx, x86::qword_ptr(x86::r14, x86::rcx, 3));
+        a.mov(x86::r15, x86::rdx);
+        a.xor_(x86::rdx, x86::rax);
+        a.and_(x86::r15, x86::rax);
+        a.add(x86::rdx, x86::r15);
+        a.test(x86::rdx, x86::rdx);
         save_vflags();
+        a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rdx);
         a.jmp(loop_lbl);
     }
 
@@ -1483,7 +1732,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         next_byte();
         a.movzx(x86::edx, x86::al);
         if (by_cl) {
-            a.mov(x86::cl, x86::byte_ptr(x86::r14, 1 * 8));
+            a.mov(x86::cl, x86::byte_ptr(x86::r14, (int)reg_perm[1] * 8));
         } else {
             next_byte();
             a.mov(x86::cl, x86::al);
@@ -1510,6 +1759,8 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     emit_shift64(VM_SHL_CL, 0, true);
     emit_shift64(VM_SHR_CL, 1, true);
     emit_shift64(VM_SAR_CL, 2, true);
+    emit_shift64(VM_ROL_CL, 3, true);
+    emit_shift64(VM_ROR_CL, 4, true);
 
     auto emit_shift32 = [&](VmOpKind k, int mode, bool by_cl) {
         if (!used_ops[k]) return;
@@ -1517,7 +1768,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         next_byte();
         a.movzx(x86::edx, x86::al);
         if (by_cl) {
-            a.mov(x86::cl, x86::byte_ptr(x86::r14, 1 * 8));
+            a.mov(x86::cl, x86::byte_ptr(x86::r14, (int)reg_perm[1] * 8));
         } else {
             next_byte();
             a.mov(x86::cl, x86::al);
@@ -1546,6 +1797,8 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     emit_shift32(VM_SHL32_CL, 0, true);
     emit_shift32(VM_SHR32_CL, 1, true);
     emit_shift32(VM_SAR32_CL, 2, true);
+    emit_shift32(VM_ROL32_CL, 3, true);
+    emit_shift32(VM_ROR32_CL, 4, true);
 
     // --- 64-bit & 32-bit Unary (preserving CF across INC/DEC) ---
     auto emit_unary64 = [&](VmOpKind k, int mode) {
@@ -1630,7 +1883,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.jmp(loop_lbl);
     }
 
-    auto emit_load = [&](VmOpKind k, int width_bytes) {
+    auto emit_load = [&](VmOpKind k, int mode) {
         if (!used_ops[k]) return;
         a.bind(h_lbl[k]);
         next_byte();
@@ -1641,21 +1894,66 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         read_imm32_to_rax();
         a.add(x86::r15, x86::rax);
         verify_no_frame_alias(x86::r15);
-        if (width_bytes == 8)
+        if (mode == 0)
             a.mov(x86::rax, x86::qword_ptr(x86::r15));
-        else if (width_bytes == 4)
+        else if (mode == 1)
             a.mov(x86::eax, x86::dword_ptr(x86::r15));
-        else if (width_bytes == 2)
+        else if (mode == 2)
             a.movzx(x86::eax, x86::word_ptr(x86::r15));
-        else
+        else if (mode == 3)
             a.movzx(x86::eax, x86::byte_ptr(x86::r15));
+        else if (mode == 4)
+            a.movsx(x86::rax, x86::byte_ptr(x86::r15));
+        else if (mode == 5)
+            a.movsx(x86::eax, x86::byte_ptr(x86::r15));
+        else if (mode == 6)
+            a.movsx(x86::rax, x86::word_ptr(x86::r15));
+        else if (mode == 7)
+            a.movsx(x86::eax, x86::word_ptr(x86::r15));
+        else
+            a.movsxd(x86::rax, x86::dword_ptr(x86::r15));
         a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
         a.jmp(loop_lbl);
     };
-    emit_load(VM_LOAD64, 8);
-    emit_load(VM_LOAD32, 4);
+    emit_load(VM_LOAD64, 0);
+    emit_load(VM_LOAD32, 1);
     emit_load(VM_LOAD16_ZX, 2);
-    emit_load(VM_LOAD8_ZX, 1);
+    emit_load(VM_LOAD8_ZX, 3);
+    emit_load(VM_LOAD8_SX64, 4);
+    emit_load(VM_LOAD8_SX32, 5);
+    emit_load(VM_LOAD16_SX64, 6);
+    emit_load(VM_LOAD16_SX32, 7);
+    emit_load(VM_LOAD32_SX64, 8);
+
+    auto emit_load_sib = [&](VmOpKind k, bool is64) {
+        if (!used_ops[k]) return;
+        a.bind(h_lbl[k]);
+        next_byte();
+        a.movzx(x86::ecx, x86::al);
+        next_byte();
+        a.movzx(x86::edx, x86::al);
+        a.mov(x86::r15, x86::qword_ptr(x86::r14, x86::rdx, 3));
+        next_byte();
+        a.movzx(x86::edx, x86::al);
+        a.mov(x86::rdx, x86::qword_ptr(x86::r14, x86::rdx, 3));
+        next_byte();
+        a.push(x86::rcx);
+        a.mov(x86::cl, x86::al);
+        a.shl(x86::rdx, x86::cl);
+        a.pop(x86::rcx);
+        a.add(x86::r15, x86::rdx);
+        read_imm32_to_rax();
+        a.add(x86::r15, x86::rax);
+        verify_no_frame_alias(x86::r15);
+        if (is64)
+            a.mov(x86::rax, x86::qword_ptr(x86::r15));
+        else
+            a.mov(x86::eax, x86::dword_ptr(x86::r15));
+        a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::rax);
+        a.jmp(loop_lbl);
+    };
+    emit_load_sib(VM_LOAD64_SIB, true);
+    emit_load_sib(VM_LOAD32_SIB, false);
 
     auto emit_store = [&](VmOpKind k, int width_bytes) {
         if (!used_ops[k]) return;
@@ -1673,14 +1971,41 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         if (width_bytes == 8) {
             a.mov(x86::rax, x86::qword_ptr(x86::r14, x86::rdx, 3));
             a.mov(x86::qword_ptr(x86::r15), x86::rax);
-        } else {
+        } else if (width_bytes == 4) {
             a.mov(x86::eax, x86::dword_ptr(x86::r14, x86::rdx, 3));
             a.mov(x86::dword_ptr(x86::r15), x86::eax);
+        } else if (width_bytes == 2) {
+            a.mov(x86::ax, x86::word_ptr(x86::r14, x86::rdx, 3));
+            a.mov(x86::word_ptr(x86::r15), x86::ax);
+        } else {
+            a.mov(x86::al, x86::byte_ptr(x86::r14, x86::rdx, 3));
+            a.mov(x86::byte_ptr(x86::r15), x86::al);
         }
         a.jmp(loop_lbl);
     };
     emit_store(VM_STORE64, 8);
     emit_store(VM_STORE32, 4);
+    emit_store(VM_STORE16, 2);
+    emit_store(VM_STORE8, 1);
+
+    auto emit_store_mem_i32 = [&](VmOpKind k, bool is64) {
+        if (!used_ops[k]) return;
+        a.bind(h_lbl[k]);
+        next_byte();
+        a.movzx(x86::ecx, x86::al);
+        a.mov(x86::r15, x86::qword_ptr(x86::r14, x86::rcx, 3));
+        read_imm32_to_rax();
+        a.add(x86::r15, x86::rax);
+        verify_no_frame_alias(x86::r15);
+        read_imm32_to_rax();
+        if (is64)
+            a.mov(x86::qword_ptr(x86::r15), x86::rax);
+        else
+            a.mov(x86::dword_ptr(x86::r15), x86::eax);
+        a.jmp(loop_lbl);
+    };
+    emit_store_mem_i32(VM_STORE64_MEM_I32, true);
+    emit_store_mem_i32(VM_STORE32_MEM_I32, false);
 
     // --- Virtual RFLAGS (64-bit & 32-bit CMP / TEST) ---
     if (used_ops[VM_CMP64_RR]) {
@@ -1796,16 +2121,16 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
 
     if (used_ops[VM_CDQE]) {
         a.bind(h_lbl[VM_CDQE]);
-        a.movsxd(x86::rax, x86::dword_ptr(x86::r14, 0));
-        a.mov(x86::qword_ptr(x86::r14, 0), x86::rax);
+        a.movsxd(x86::rax, x86::dword_ptr(x86::r14, (int)reg_perm[0] * 8));
+        a.mov(x86::qword_ptr(x86::r14, (int)reg_perm[0] * 8), x86::rax);
         a.jmp(loop_lbl);
     }
 
     if (used_ops[VM_CQO]) {
         a.bind(h_lbl[VM_CQO]);
-        a.mov(x86::rax, x86::qword_ptr(x86::r14, 0));
+        a.mov(x86::rax, x86::qword_ptr(x86::r14, (int)reg_perm[0] * 8));
         a.cqo();
-        a.mov(x86::qword_ptr(x86::r14, 2 * 8), x86::rdx);
+        a.mov(x86::qword_ptr(x86::r14, (int)reg_perm[2] * 8), x86::rdx);
         a.jmp(loop_lbl);
     }
 
@@ -2082,7 +2407,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     if (used_ops[VM_FRAME_GUARD]) {
         a.bind(h_lbl[VM_FRAME_GUARD]);
         a.mov(x86::rax, x86::r14);
-        a.cmp(x86::rax, x86::qword_ptr(x86::r14, 4 * 8));
+        a.cmp(x86::rax, x86::qword_ptr(x86::r14, (int)reg_perm[4] * 8));
         a.jae(trap_lbl);
         a.lea(x86::rdx, x86::ptr(x86::rax, 1));
         a.imul(x86::rax, x86::rdx);
@@ -2095,7 +2420,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     a.bind(done_lbl);
     if (frame_mode == 0u) {
         for (int i : rest_order)
-            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, i * 8));
+            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, (int)reg_perm[(size_t)i] * 8));
         a.add(x86::rsp, 128);
         a.popfq();
     } else {
@@ -2103,7 +2428,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.push(x86::rax);
         a.popfq();
         for (int i : rest_order)
-            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, i * 8));
+            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, (int)reg_perm[(size_t)i] * 8));
         a.lea(x86::rsp, x86::ptr(x86::rsp, 136));
     }
 

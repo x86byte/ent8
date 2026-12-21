@@ -41,6 +41,7 @@ static inline void dbg_log(const char* fmt, ...) {
 #include <string>
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #include <atomic>
 #include <cstring>
@@ -482,10 +483,51 @@ class obfuscator {
     vector<pair<int32_t, cross_target_t>> cross_target_offs;
     vector<str_cand_t> cached_str_cands;
     JitRuntime rt;
+
+    struct LazyStrSite {
+        uint32_t lea_rva = 0;
+        uint32_t call_rva = 0; // non-zero for Tier 1 ephemeral call-scoped site
+        uint32_t str_rva = 0;
+        uint32_t desc_rva = 0;
+        uint32_t blen = 0;
+        bool ephemeral = false;
+        uint32_t iat_rva = 0;
+    };
+
+    struct LazyStrMeta {
+        uint32_t rva = 0;
+        uint32_t blen = 0;
+        uint8_t mode = 0;
+        uint32_t key0 = 0;
+        uint32_t key1 = 0;
+        uint32_t desc_rva = 0;
+        uint32_t slot_off = 0;
+        bool ephemeral = false;
+        bool rolled_back = false;
+    };
+
     uint32_t total_size_used = 0;
     uint32_t last_enc_strings = 0;
+    uint32_t last_lazy_strings = 0;
+    uint32_t last_ephemeral_strings = 0;
     uint32_t last_hidden_imports = 0;
     uint32_t ndata_seal_rva_ = 0;
+    uint32_t lazy_pool_start_ = 0;
+    uint32_t lazy_helper_rva_ = 0;
+    uint32_t lazy_eph_helper_rva_ = 0;
+    uint32_t lazy_tbl_mul_ = 0x9E3779B1u;
+    uint32_t lazy_tbl_key_ = 0xA5C35A3Cu;
+    uint8_t lazy_str_rot_ = 7;
+    uint32_t lazy_str_mul_ = 0x01000001u;
+    uint8_t lazy_aff_mul_ = 0xB5u;
+    uint8_t lazy_aff_inv_ = 1u;
+    vector<LazyStrMeta> lazy_strings_;
+    unordered_map<uint32_t, size_t> lazy_site_by_lea_rva_;
+    vector<LazyStrSite> lazy_sites_;
+    vector<pair<uint32_t, uint32_t>> lazy_str_spans_;
+    unordered_map<uint32_t, size_t> lazy_by_rva_;
+    unordered_set<uint32_t> lazy_rewritten_rvas_;
+    mutex lazy_mtx_;
     PIMAGE_SECTION_HEADER sec_code_ = nullptr;
     uint8_t stub_prologue_mode_ = 0;
     vector<uint8_t> stub_prologue_bytes_;
@@ -511,6 +553,14 @@ class obfuscator {
     bool rehydrate_function(function_t& fn);
     void compact_function(function_t& fn, vector<pair<int, cross_target_t>>& local_cross);
     void inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub);
+    void prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_code, uint32_t& textx_consumed,
+                              const vector<size_t>& work_indices);
+    bool rewrite_lazy_strings_in_func(vector<function_t>::iterator& func);
+    void rollback_lazy_strings_for_func(const function_t& fn);
+    void encrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t len, uint8_t mode, uint32_t key0,
+                           uint32_t key1) const;
+    void decrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t len, uint8_t mode, uint32_t key0,
+                           uint32_t key1) const;
     void mark_dispatch_tables();
     bool index_reloc_refs();
     void assign_vmoffsets(PIMAGE_SECTION_HEADER sec);

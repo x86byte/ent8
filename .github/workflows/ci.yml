@@ -268,6 +268,10 @@ jobs:
             }
             Assert-NativePe "$PWD\ci_work\ntoskrnl.ent8.exe" "ntoskrnl.ent8.exe"
           }
+          $hardTargets = @('ci_work\hello.ent8.exe','ci_work\taskmgr_cpp.ent8.exe','ci_work\cmd.ent8.exe','ci_work\driver_native.ent8.sys','ci_work\ntoskrnl.ent8.exe') | Where-Object { Test-Path $_ }
+          if (Test-Path ci_work\taskmgr_rs.ent8.exe) { $hardTargets += 'ci_work\taskmgr_rs.ent8.exe' }
+          python tests/verify_hardening.py --forbid-default-sections @hardTargets
+          if ($LASTEXITCODE -ne 0) { throw "verify_hardening.py failed" }
 
       - name: Verify anti-tamper and seal integrity
         if: matrix.config == 'Release'

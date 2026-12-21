@@ -20,7 +20,7 @@ Report vulnerabilities privately using one of the following channels:
 
 Please include:
 
-- A clear description of the issue and affected component (for example `PE/`, `Utils/pdb_parser.cpp`, `Materialization/`, or `Instrumentation/`).
+- A clear description of the issue and affected component (for example `src/BinaryFormat/`, `src/Support/pdb_parser.cpp`, `src/Analysis/`, `src/Transforms/`, or `src/VMEngine/`).
 - Steps to reproduce or a minimal input binary/test case.
 - Expected vs. actual behavior (crash, memory corruption, malformed PE output, or unintended behavior).
 - Build configuration (MSVC version, Debug/Release, target architecture).
@@ -36,7 +36,7 @@ Please include:
 In scope:
 
 - Memory safety issues (out-of-bounds read/write, integer overflow, use-after-free) in PE/PDB parsing or binary rewriting.
-- Untrusted input handling crashes in `PE/pe_parser.cpp`, `Utils/pdb_parser.cpp`, and `Materialization/`.
+- Untrusted input handling crashes in `src/BinaryFormat/pe_parser.cpp`, `src/Support/pdb_parser.cpp`, and `src/Analysis/`.
 - Supply-chain issues in build configuration or fetched dependencies (`CMakeLists.txt`).
 
 Out of scope:

@@ -10,12 +10,14 @@ This file lists the maintainers responsible for reviewing pull requests, managin
 
 | Area | Path | Owner |
 | ---- | ---- | ----- |
-| Entry point & CLI | `_MAIN/` | `@x86byte` |
-| Core orchestration | `Core/` | `@x86byte` |
-| PE parsing & emission | `PE/` | `@x86byte` |
-| CFG / SSA / semantic analysis | `Materialization/` | `@x86byte` |
-| Instrumentation passes | `Instrumentation/` | `@x86byte` |
-| PDB parsing & utilities | `Utils/` | `@x86byte` |
+| Entry point & CLI | `src/Driver/` | `@x86byte` |
+| Core orchestration | `src/Core/`, `include/ent8/Core/` | `@x86byte` |
+| PE parsing & emission | `src/BinaryFormat/`, `include/ent8/BinaryFormat/` | `@x86byte` |
+| CFG / SSA / semantic analysis | `src/Analysis/`, `include/ent8/Analysis/` | `@x86byte` |
+| Transformation passes | `src/Transforms/` (`AntiAnalysis/`, `ControlFlow/`, `Mutation/`) | `@x86byte` |
+| Bytecode VM engine | `src/VMEngine/` | `@x86byte` |
+| PDB parsing & support utilities | `src/Support/`, `include/ent8/Support/` | `@x86byte` |
+| GUI (planned) | `gui/` | `@x86byte` |
 | Build, CI, and governance | `CMakeLists.txt`, `CMakePresets.json`, `.github/` | `@x86byte` |
 
 ## Review Expectations

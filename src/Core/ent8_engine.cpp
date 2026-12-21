@@ -685,10 +685,30 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                                                          "GetEnvironmentVariableW",
                                                          "QueryPerformanceCounter",
                                                          "GetTickCount64",
+                                                         "GetTickCount",
                                                          "GetCurrentProcessId",
+                                                         "GetCurrentThreadId",
+                                                         "GetCurrentProcess",
+                                                         "GetSystemInfo",
+                                                         "GetSystemTimeAsFileTime",
+                                                         "IsProcessorFeaturePresent",
+                                                         "MultiByteToWideChar",
+                                                         "WideCharToMultiByte",
+                                                         "GetStdHandle",
+                                                         "GetFileType",
+                                                         "GetModuleHandleExW",
+                                                         "GetModuleHandleExA",
+                                                         "GetProcessHeap",
+                                                         "SetLastError",
+                                                         "GetEnvironmentStringsW",
+                                                         "FreeEnvironmentStringsW",
+                                                         "GetConsoleMode",
+                                                         "GetConsoleOutputCP",
+                                                         "GetACP",
+                                                         "GetCPInfo",
                                                          "Sleep",
                                                          "TerminateProcess"};
-            for (size_t i = 0; i < max_thunks && ilt[i] != 0 && hidden_iats.size() < 64; ++i) {
+            for (size_t i = 0; i < max_thunks && ilt[i] != 0 && hidden_iats.size() < 96; ++i) {
                 if (ilt[i] & IMAGE_ORDINAL_FLAG64) continue;
                 if (ilt[i] == dummy_ilt) continue;
                 uint64_t ibn_rva = ilt[i] & 0x7FFFFFFFULL;
@@ -908,6 +928,30 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                         }
                     }
                 }
+
+                // Indirect .rdata const wchar_t* UTF-16LE string pointer tables
+                if ((srva & 1u) == 0u && srva + 10u <= rd_end && !seen_starts.count(srva)) {
+                    uint32_t wlen = 0;
+                    int walpha = 0;
+                    bool wok = true;
+                    while (srva + (wlen + 1u) * 2u <= rd_end && wlen <= 110u) {
+                        uint8_t lo = buf[srva + wlen * 2u];
+                        uint8_t hi = buf[srva + wlen * 2u + 1u];
+                        if (lo == 0u && hi == 0u) break;
+                        if (hi != 0u || !is_printable_ascii(lo)) {
+                            wok = false;
+                            break;
+                        }
+                        if ((lo >= 'A' && lo <= 'Z') || (lo >= 'a' && lo <= 'z')) ++walpha;
+                        ++wlen;
+                    }
+                    uint32_t wbytes = (wlen + 1u) * 2u;
+                    if (wok && wlen >= 4u && wlen <= 110u && walpha >= 2 && srva + wbytes <= rd_end &&
+                        buf[srva + wlen * 2u] == 0u && buf[srva + wlen * 2u + 1u] == 0u &&
+                        !overlaps_excluded(srva, srva + wbytes) && seen_starts.insert(srva).second) {
+                        candidates.push_back({srva, wbytes, 0});
+                    }
+                }
             }
 
             // Source C: Inline [uint32 len][ASCII] literals in .rdata (e.g. merged Rust panic! messages)
@@ -959,7 +1003,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 if (clash) continue;
                 chosen_spans.push_back({cand.rva, cand.rva + cand.blen});
 
-                uint8_t cmode = (uint8_t)(enc_strings.size() % 4u);
+                uint8_t cmode = (uint8_t)(enc_strings.size() % 5u);
                 uint32_t skey0 = (ent8_rand32() | 0x01010101u);
                 uint32_t skey1 = (ent8_rand32() | 0x02040811u);
 
@@ -996,7 +1040,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                         uint8_t p = buf[cand.rva + j];
                         buf[cand.rva + j] = (uint8_t)(((uint8_t)((p ^ k_xor) + k_add)) * aff_mul);
                     }
-                } else {
+                } else if (cmode == 3u) {
                     // Mode 3: Stateful ciphertext-feedback ARX ratchet cipher
                     uint32_t state = skey0 ^ ((skey1 << 13) | (skey1 >> 19));
                     for (uint32_t j = 0; j < cand.blen; ++j) {
@@ -1009,6 +1053,26 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                         buf[cand.rva + j] = c;
                         uint32_t sc = state ^ (uint32_t)c;
                         state = ((sc << 5) | (sc >> 27)) + skey1;
+                    }
+                } else {
+                    // Mode 4: 4-round ARX Feistel sponge with ciphertext feedback & affine layer
+                    uint32_t s0 = skey0 ^ 0xA5A55A5Au;
+                    uint32_t s1 = skey1 + 0x3C6EF372u;
+                    for (uint32_t j = 0; j < cand.blen; ++j) {
+                        uint32_t t0 = s0 + (j * 0x9E3779B1u);
+                        uint32_t t1 = s1 ^ (j * 0x85EBCA6Bu);
+                        for (int r = 0; r < 4; ++r) {
+                            uint32_t f = ((t1 << 7) | (t1 >> 25)) * 0xC2B2AE35u;
+                            uint32_t nxt = t0 ^ (f + t1);
+                            t0 = t1;
+                            t1 = nxt;
+                        }
+                        uint8_t ks = (uint8_t)(t0 ^ (t0 >> 16) ^ (t1 >> 8));
+                        uint8_t p = buf[cand.rva + j];
+                        uint8_t c = (uint8_t)(((uint8_t)(p ^ ks)) * aff_mul);
+                        buf[cand.rva + j] = c;
+                        s0 = ((s0 << 9) | (s0 >> 23)) + (uint32_t)c;
+                        s1 = ((s1 >> 7) | (s1 << 25)) ^ (s0 * 0x27D4EB2Du);
                     }
                 }
 
@@ -1177,6 +1241,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             h *= tbl_mul;
             h ^= (h >> 16);
             return h;
+        }
+        if (tbl_mode == 2u) {
+            uint32_t h = (tbl_key ^ (idx * 0x27D4EB2Du)) + 0x165667B1u;
+            h = ((h >> 11) | (h << 21)) ^ tbl_mul;
+            h *= 0xC2B2AE35u;
+            return h ^ (h >> 15);
         }
         uint32_t m = tbl_key ^ (idx * 0x9E3779B1u);
         return ((m << tbl_rot) | (m >> (32 - tbl_rot))) * tbl_mul;
@@ -1684,6 +1754,16 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.mov(x86::ecx, x86::eax);
             a.shr(x86::ecx, 16);
             a.xor_(x86::eax, x86::ecx);
+        } else if (tbl_mode == 2u) {
+            a.imul(x86::eax, idx_reg32, (int32_t)0x27D4EB2Du);
+            a.xor_(x86::eax, x86::ebp);
+            a.add(x86::eax, (int32_t)0x165667B1u);
+            a.ror(x86::eax, 11);
+            a.xor_(x86::eax, (int32_t)tbl_mul);
+            a.imul(x86::eax, x86::eax, (int32_t)0xC2B2AE35u);
+            a.mov(x86::ecx, x86::eax);
+            a.shr(x86::ecx, 15);
+            a.xor_(x86::eax, x86::ecx);
         } else {
             a.imul(x86::eax, idx_reg32, (int32_t)0x9E3779B1u);
             a.xor_(x86::eax, x86::ebp);
@@ -1727,6 +1807,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             asmjit::Label m1_entry = a.newLabel(), m1_loop = a.newLabel(), m1_rnd = a.newLabel();
             asmjit::Label m2_entry = a.newLabel(), m2_loop = a.newLabel();
             asmjit::Label m3_entry = a.newLabel(), m3_loop = a.newLabel();
+            asmjit::Label m4_entry = a.newLabel(), m4_loop = a.newLabel(), m4_rnd = a.newLabel();
 
             a.bind(sloop);
             emit_tbl_mask(x86::r10d);
@@ -1746,6 +1827,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.je(m2_entry);
             a.cmp(x86::ecx, 3);
             a.je(m3_entry);
+            a.cmp(x86::ecx, 4);
+            a.je(m4_entry);
 
             // Cipher Mode 0: Dual-key ARX + odd-multiply stream decrypt
             a.xor_(x86::r8d, x86::r8d);
@@ -1864,6 +1947,50 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.add(x86::r12d, x86::r9d);
             a.inc(x86::r8d);
             a.jmp(m3_loop);
+
+            // Cipher Mode 4: 4-round ARX Feistel sponge with ciphertext feedback & affine layer
+            a.bind(m4_entry);
+            a.mov(x86::r12d, x86::ebx);
+            a.xor_(x86::r12d, (int32_t)0xA5A55A5Au);
+            a.mov(x86::r13d, x86::r9d);
+            a.add(x86::r13d, (int32_t)0x3C6EF372u);
+            a.xor_(x86::r8d, x86::r8d);
+            a.bind(m4_loop);
+            a.cmp(x86::r8d, x86::edx);
+            a.jae(snext);
+            a.imul(x86::r14d, x86::r8d, (int32_t)0x9E3779B1u);
+            a.add(x86::r14d, x86::r12d);
+            a.imul(x86::r15d, x86::r8d, (int32_t)0x85EBCA6Bu);
+            a.xor_(x86::r15d, x86::r13d);
+            a.mov(x86::ecx, 4);
+            a.bind(m4_rnd);
+            a.mov(x86::eax, x86::r15d);
+            a.rol(x86::eax, 7);
+            a.imul(x86::eax, x86::eax, (int32_t)0xC2B2AE35u);
+            a.add(x86::eax, x86::r15d);
+            a.xor_(x86::r14d, x86::eax);
+            a.xchg(x86::r14d, x86::r15d);
+            a.dec(x86::ecx);
+            a.jnz(m4_rnd);
+            a.mov(x86::eax, x86::r14d);
+            a.shr(x86::eax, 16);
+            a.xor_(x86::eax, x86::r14d);
+            a.mov(x86::ecx, x86::r15d);
+            a.shr(x86::ecx, 8);
+            a.xor_(x86::eax, x86::ecx);
+            a.movzx(x86::ecx, x86::byte_ptr(x86::rdi, x86::r8));
+            a.push(x86::rcx);
+            a.imul(x86::ecx, x86::ecx, (int32_t)(uint32_t)aff_inv);
+            a.xor_(x86::cl, x86::al);
+            a.mov(x86::byte_ptr(x86::rdi, x86::r8), x86::cl);
+            a.pop(x86::rax);
+            a.rol(x86::r12d, 9);
+            a.add(x86::r12d, x86::eax);
+            a.imul(x86::eax, x86::r12d, (int32_t)0x27D4EB2Du);
+            a.ror(x86::r13d, 7);
+            a.xor_(x86::r13d, x86::eax);
+            a.inc(x86::r8d);
+            a.jmp(m4_loop);
 
             a.bind(snext);
             a.add(x86::rsi, 16);

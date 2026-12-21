@@ -139,10 +139,8 @@ int main(int argc, char* argv[]) {
         auto out_path = stem + ".ent8" + ext;
         dbg_log(MSG_DBG "saving output PE to '%s' (obfuscated_size=%u bytes)...\n", out_path.c_str(),
                 obf.get_added_size());
-        fflush(stdout);
         pe.save(out_path, sec_code, obf.get_added_size());
         dbg_log(MSG_DBG "pe.save() complete.\n");
-        fflush(stdout);
         {
             ifstream fin(out_path, ios::binary | ios::ate);
             if (!fin.is_open()) throw runtime_error("Saved output file could not be opened: " + out_path);

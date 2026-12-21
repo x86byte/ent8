@@ -588,7 +588,9 @@ class obfuscator {
     bool mba_mutate_add(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
     bool mba_mutate_sub(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
     bool mba_mutate_imul(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-    bool vm_virtualize_sequence(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
+    bool vm_virtualize_sequence(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins,
+                                bool multiblock_only = false);
+    bool vm_virtualize_multiblock(vector<function_t>::iterator& func);
     bool vm_virtualize_function(vector<function_t>::iterator& func);
     bool inject_dead_code(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
                           const InstrInfo& ii);

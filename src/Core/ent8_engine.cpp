@@ -2239,9 +2239,20 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                 bool complex_fn =
                     (fa && (int)fa->blocks.size() > 60) || (!targeted_fn && func->instructions.size() > 1500u);
 
-                // 1. Control-flow flattening runs first while instruction slots match FuncAnalysis 1:1.
+                // 1. Multi-block intra-VM CFG lifting on eligible functions before CFF rewrites branches.
+                phase = "vm_multiblock";
+                bool did_vm_mb = false;
+                if (func->mutateobf && !budget_light && !complex_fn && func->instructions.size() < 400u &&
+                    (targeted_fn || OBF_GATE(3))) {
+                    did_vm_mb = vm_virtualize_multiblock(func);
+                    if (did_vm_mb)
+                        ++cnt_vm_ops;
+                }
+
+                // 1b. Control-flow flattening runs while instruction slots match FuncAnalysis 1:1.
                 phase = "cff";
-                bool allow_cff = func->ctfflattening && !budget_light && func->instructions.size() < cff_instr_limit &&
+                bool allow_cff = !did_vm_mb && func->ctfflattening && !budget_light &&
+                                 func->instructions.size() < cff_instr_limit &&
                                  (!fa || fa->blocks.size() <= cff_block_limit);
                 if (allow_cff) {
                     if (flatten_control_flow(func))

@@ -176,6 +176,7 @@ enum VmOpKind : size_t {
     VM_SUP_MOV64_AND_RI32,
     VM_SUP_TEST32_SETCC,
     VM_OPAQUE_GUARD,
+    VM_SKIP_FWD,
     VM_NESTED_EXEC,
     VM_NOP_JUNK,
     VM_KEY_RATCHET,
@@ -1481,7 +1482,15 @@ static void init_vm_site_keys(VmSite& s, Ent8FastRng& rng) {
 
 static bool encode_vm_slice(const vector<obfuscator::instruction_t>& insns, size_t lo, size_t hi, VmSite& s,
                             Ent8FastRng& rng) {
-    for (size_t idx = lo; idx < hi && s.plain_bc.size() < 200;) {
+    for (size_t idx = lo; idx < hi && s.plain_bc.size() < 440;) {
+        if ((rng() % 4u) == 0u && s.plain_bc.size() < 420u) {
+            const uint8_t skip_n = (uint8_t)(2u + (rng() % 4u));
+            s.plain_bc.push_back(s.op_map[VM_SKIP_FWD]);
+            s.plain_bc.push_back(skip_n);
+            for (uint8_t k = 0; k < skip_n; ++k)
+                s.plain_bc.push_back((uint8_t)(rng() & 0xFFu));
+            s.used_ops[VM_SKIP_FWD] = true;
+        }
         bool fused = false;
         if (idx + 1 < hi) {
             if (try_encode_superop(insns[idx], insns[idx + 1], s.op_map, s.reg_perm, s.imm_blind, s.plain_bc,
@@ -1630,11 +1639,16 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
 
     asmjit::Label after_bc_init = a.newLabel();
     a.call(after_bc_init);
-    const size_t bc_start_off = ch.textSection()->buffer().size();
-    a.embed(site.enc_bc.data(), (uint32_t)site.enc_bc.size());
-    const size_t bc_end_off = ch.textSection()->buffer().size();
-    bc_spans.push_back({bc_start_off, bc_end_off});
-    bc_blobs.push_back(&site.enc_bc);
+    for (size_t off = 0; off < site.enc_bc.size(); off += 128u) {
+        const size_t chunk_len = min<size_t>(128u, site.enc_bc.size() - off);
+        raw_storage.emplace_back(site.enc_bc.begin() + (ptrdiff_t)off,
+                                 site.enc_bc.begin() + (ptrdiff_t)(off + chunk_len));
+        const auto& g = raw_storage.back();
+        const size_t gs = ch.textSection()->buffer().size();
+        a.embed(g.data(), (uint32_t)g.size());
+        bc_spans.push_back({gs, ch.textSection()->buffer().size()});
+        bc_blobs.push_back(&g);
+    }
     a.bind(after_bc_init);
 
     const uint8_t bc_init_mode = (uint8_t)(rng() % 3u);
@@ -3403,6 +3417,22 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
         a.jmp(loop_lbl);
     }
 
+    if (used_ops[VM_SKIP_FWD]) {
+        a.bind(h_lbl[VM_SKIP_FWD]);
+        asmjit::Label sk_loop = a.newLabel();
+        asmjit::Label sk_done = a.newLabel();
+        next_byte();
+        a.movzx(x86::ebx, x86::al);
+        a.bind(sk_loop);
+        a.test(x86::ebx, x86::ebx);
+        a.jz(sk_done);
+        next_byte();
+        a.dec(x86::ebx);
+        a.jmp(sk_loop);
+        a.bind(sk_done);
+        a.jmp(loop_lbl);
+    }
+
     if (nested_inner != nullptr && used_ops[VM_NESTED_EXEC]) {
         a.bind(h_lbl[VM_NESTED_EXEC]);
         a.push(x86::r12);
@@ -3438,9 +3468,11 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
                 continue;
             a.mov(x86::rax, x86::qword_ptr(x86::r14, (int)nested_inner->reg_perm[(size_t)i] * 8));
             a.mov(x86::qword_ptr(x86::r15, (int)reg_perm[(size_t)i] * 8), x86::rax);
+            a.mov(x86::qword_ptr(x86::r14, (int)nested_inner->reg_perm[(size_t)i] * 8), 0);
         }
         a.mov(x86::rax, x86::qword_ptr(x86::r14, 128));
         a.mov(x86::qword_ptr(x86::r15, 128), x86::rax);
+        a.mov(x86::qword_ptr(x86::r14, 128), 0);
         a.add(x86::rsp, 136);
         a.pop(x86::r14);
         a.pop(x86::r13);
@@ -3486,8 +3518,8 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     {
         array<bool, VM_OP_COUNT> probe_used{};
         vector<uint8_t> probe_bc;
-        probe_bc.reserve(256);
-        for (size_t k = 0; k < 14 && (start_idx + k) < func->instructions.size() && probe_bc.size() < 180; ++k) {
+        probe_bc.reserve(512);
+        for (size_t k = 0; k < 28 && (start_idx + k) < func->instructions.size() && probe_bc.size() < 420; ++k) {
             const auto& cand = func->instructions[start_idx + k];
             if (k > 0) {
                 if (cand.block_id != seq_bid)
@@ -3524,11 +3556,11 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
             encode_vm_slice(func->instructions, split_lo, split_hi, inner, rng)) {
             outer.plain_bc.push_back(outer.op_map[VM_NESTED_EXEC]);
             outer.used_ops[VM_NESTED_EXEC] = true;
-            if (encode_vm_slice(func->instructions, split_hi, seq_end, outer, rng) && outer.plain_bc.size() <= 238u &&
-                inner.plain_bc.size() <= 238u) {
+            if (encode_vm_slice(func->instructions, split_hi, seq_end, outer, rng) && outer.plain_bc.size() <= 508u &&
+                inner.plain_bc.size() <= 508u) {
                 finalize_vm_site(outer, rng);
                 finalize_vm_site(inner, rng);
-                use_nested = (outer.enc_bc.size() <= 240u && inner.enc_bc.size() <= 240u);
+                use_nested = (outer.enc_bc.size() <= 512u && inner.enc_bc.size() <= 512u);
             }
         }
         if (!use_nested) {
@@ -3541,10 +3573,10 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     if (!use_nested) {
         if (!encode_vm_slice(func->instructions, start_idx, seq_end, outer, rng))
             return false;
-        if (outer.plain_bc.size() > 239u)
+        if (outer.plain_bc.size() > 510u)
             return false;
         finalize_vm_site(outer, rng);
-        if (outer.enc_bc.size() > 240u)
+        if (outer.enc_bc.size() > 512u)
             return false;
     }
 
@@ -3595,16 +3627,25 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
 
     a.bind(done_lbl);
     if (frame_mode == 0u) {
-        for (int i : rest_order)
-            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, (int)outer.reg_perm[(size_t)i] * 8));
+        for (int i : rest_order) {
+            const int slot_off = (int)outer.reg_perm[(size_t)i] * 8;
+            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, slot_off));
+            a.mov(x86::qword_ptr(x86::rsp, slot_off), 0);
+        }
+        a.mov(x86::qword_ptr(x86::rsp, (int)outer.reg_perm[4] * 8), 0);
         a.add(x86::rsp, 128);
         a.popfq();
     } else {
         a.mov(x86::rax, x86::qword_ptr(x86::rsp, 128));
+        a.mov(x86::qword_ptr(x86::rsp, 128), 0);
         a.push(x86::rax);
         a.popfq();
-        for (int i : rest_order)
-            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, (int)outer.reg_perm[(size_t)i] * 8));
+        for (int i : rest_order) {
+            const int slot_off = (int)outer.reg_perm[(size_t)i] * 8;
+            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, slot_off));
+            a.mov(x86::qword_ptr(x86::rsp, slot_off), 0);
+        }
+        a.mov(x86::qword_ptr(x86::rsp, (int)outer.reg_perm[4] * 8), 0);
         a.lea(x86::rsp, x86::ptr(x86::rsp, 136));
     }
 

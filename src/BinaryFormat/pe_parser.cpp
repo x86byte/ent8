@@ -107,6 +107,14 @@ PeFile::PeFile(const string& path) : path_(path) {
             const size_t cnt = dbg_dir.Size / sizeof(IMAGE_DEBUG_DIRECTORY);
             const auto* dirs = reinterpret_cast<const IMAGE_DEBUG_DIRECTORY*>(buf_.data() + dbg_dir.VirtualAddress);
             for (size_t i = 0; i < cnt; ++i) {
+                if (dirs[i].Type == 20u && dirs[i].SizeOfData >= sizeof(uint32_t) && dirs[i].PointerToRawData != 0 &&
+                    (size_t)dirs[i].PointerToRawData + sizeof(uint32_t) <= raw_.size()) {
+                    uint32_t ex_chars = 0;
+                    memcpy(&ex_chars, raw_.data() + dirs[i].PointerToRawData, sizeof(ex_chars));
+                    if ((ex_chars & 0x0001u) != 0u)
+                        cet_compat_ = true;
+                    continue;
+                }
                 if (dirs[i].Type != IMAGE_DEBUG_TYPE_CODEVIEW || dirs[i].PointerToRawData == 0)
                     continue;
                 constexpr size_t kCvPathOff =
@@ -117,10 +125,8 @@ PeFile::PeFile(const string& path) : path_(path) {
                 const char* pname = reinterpret_cast<const char*>(raw_.data() + dirs[i].PointerToRawData + kCvPathOff);
                 const size_t max_len = dirs[i].SizeOfData - kCvPathOff;
                 const size_t slen = strnlen(pname, max_len);
-                if (slen > 0) {
+                if (slen > 0 && pdb_hint_.empty())
                     pdb_hint_.assign(pname, slen);
-                    break;
-                }
             }
         }
     }
@@ -171,6 +177,10 @@ string PeFile::path() const {
 
 const string& PeFile::pdb_hint() const {
     return pdb_hint_;
+}
+
+bool PeFile::cet_compat() const {
+    return cet_compat_;
 }
 
 void PeFile::reserve_buffer(uint32_t capacity) {

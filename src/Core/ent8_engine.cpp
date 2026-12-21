@@ -4018,7 +4018,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                         if (!budget_light && !cap_heavy && !is_block_head && !fragile_point) {
                             if (!inserted_before && func->antidisassembly && !ins->isjmpcall &&
                                 ins->raw_bytes[0] == 0xFF) {
-                                if ((ent8_rand32() & 1u) == 0u && obfuscate_ff(func, ins, !is_kernel)) {
+                                if ((ent8_rand32() & 1u) == 0u &&
+                                    obfuscate_ff(func, ins, !is_kernel && !pe->cet_compat())) {
                                     ++cnt_anti_linear;
                                     inserted_before = true;
                                 } else if (mangle_ff(func, ins)) {
@@ -4027,7 +4028,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                 }
                             }
                             if (!inserted_before && func->antidisassembly && OBF_GATE(18) &&
-                                obfuscate_ff(func, ins, !is_kernel)) {
+                                obfuscate_ff(func, ins, !is_kernel && !pe->cet_compat())) {
                                 ++cnt_anti_linear;
                                 inserted_before = true;
                             }

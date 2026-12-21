@@ -40,6 +40,7 @@ class PeFile {
     PeArch arch() const;
     string path() const;
     const string& pdb_hint() const;
+    bool cet_compat() const;
     void reserve_buffer(uint32_t capacity);
     PIMAGE_SECTION_HEADER section(const string& name);
     PIMAGE_SECTION_HEADER section_at_rva(uint32_t rva);
@@ -56,6 +57,7 @@ class PeFile {
   private:
     string path_;
     string pdb_hint_;
+    bool cet_compat_ = false;
     vector<uint8_t> buf_;
     vector<uint8_t> raw_;
     PeType type_ = PeType::UNKNOWN;

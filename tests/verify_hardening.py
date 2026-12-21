@@ -53,13 +53,42 @@ def check_no_default_sections(pe: dict, label: str) -> list[str]:
     return []
 
 
+def self_test() -> int:
+    # Build minimal synthetic PE32+ image containing RSDS leak, non-zero debug dir, and .ndata section
+    buf = bytearray(0x400)
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, 0x80)
+    buf[0x80:0x84] = b"PE\x00\x00"
+    struct.pack_into("<H", buf, 0x80 + 6, 1)  # 1 section
+    struct.pack_into("<H", buf, 0x80 + 20, 0xF0)  # sizeof optional header
+    opt = 0x80 + 24
+    struct.pack_into("<H", buf, opt, 0x20B)  # PE32+
+    struct.pack_into("<I", buf, opt + 108, 16)
+    struct.pack_into("<II", buf, opt + 112 + 6 * 8, 0x200, 28)  # non-zero debug dir
+    so = opt + 0xF0
+    buf[so : so + 8] = b".ndata\x00\x00"
+    struct.pack_into("<IIII", buf, so + 8, 0x200, 0x200, 0x200, 0x200)
+    buf[0x240:0x244] = b"RSDS"
+    buf[0x258:0x262] = b"C:\\a\\b.pdb"
+    pe = parse_pe(bytes(buf))
+    dbg_errs = check_debug_stripped(bytes(buf), pe, "synthetic")
+    sec_errs = check_no_default_sections(pe, "synthetic")
+    if len(dbg_errs) < 2 or len(sec_errs) != 1:
+        print(f"FAIL self-test: dbg_errs={dbg_errs} sec_errs={sec_errs}", file=sys.stderr)
+        return 1
+    print("PASS: verify_hardening.py self-test")
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
-        print("usage: verify_hardening.py [--forbid-default-sections] <protected.exe> [...]", file=sys.stderr)
+        print("usage: verify_hardening.py [--self-test] [--forbid-default-sections] <protected.exe> [...]", file=sys.stderr)
         return 2
     forbid_default = False
     paths = []
     for arg in argv[1:]:
+        if arg == "--self-test":
+            return self_test()
         if arg == "--forbid-default-sections":
             forbid_default = True
         else:

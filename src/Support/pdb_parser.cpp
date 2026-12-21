@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <vector>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <cstring>
@@ -49,6 +50,8 @@ static string find_pdb_path(PeFile* pe) {
 
 static vector<PdbReader::FuncInfo> enumerate_from_pdata(PeFile* pe) {
     vector<PdbReader::FuncInfo> functions;
+    if (pe->is_x86())
+        return functions;
     auto* txt = pe->section(".text");
     if (!txt)
         return functions;
@@ -221,6 +224,124 @@ static size_t discover_pdbless_leaf_functions(PeFile* pe, vector<PdbReader::Func
     return added;
 }
 
+static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
+    vector<PdbReader::FuncInfo> functions;
+    auto* txt = pe->section(".text");
+    if (!txt)
+        return functions;
+    const size_t img_size = pe->buffer()->size();
+    const uint32_t txt_start = txt->VirtualAddress;
+    const uint64_t txt_span = min(txt->Misc.VirtualSize, txt->SizeOfRawData);
+    if (txt_start >= img_size || txt_span == 0u)
+        return functions;
+    const uint32_t txt_len = (uint32_t)min<uint64_t>(img_size - txt_start, txt_span);
+    const uint8_t* raw = pe->buffer()->data();
+    const uint8_t* code = raw + txt_start;
+
+    set<uint32_t> starts;
+    auto add_seed = [&](uint32_t rva) {
+        if (rva >= txt_start && rva < txt_start + txt_len)
+            starts.insert(rva - txt_start);
+    };
+
+    add_seed(pe->entry_rva());
+    const auto exp_dir = pe->data_dir(IMAGE_DIRECTORY_ENTRY_EXPORT);
+    if (exp_dir.VirtualAddress && exp_dir.Size >= sizeof(IMAGE_EXPORT_DIRECTORY) &&
+        (uint64_t)exp_dir.VirtualAddress + sizeof(IMAGE_EXPORT_DIRECTORY) <= img_size) {
+        const auto* ed = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(raw + exp_dir.VirtualAddress);
+        const uint64_t fn_arr = (uint64_t)ed->AddressOfFunctions;
+        if (fn_arr && fn_arr + (uint64_t)ed->NumberOfFunctions * 4u <= img_size) {
+            const auto* fns = reinterpret_cast<const uint32_t*>(raw + fn_arr);
+            for (uint32_t i = 0; i < ed->NumberOfFunctions; ++i) {
+                if (fns[i] < exp_dir.VirtualAddress || fns[i] >= exp_dir.VirtualAddress + exp_dir.Size)
+                    add_seed(fns[i]);
+            }
+        }
+    }
+
+    // Conservative standard x86 prologue scan (55 8B EC / 8B FF 55 8B EC).
+    for (uint32_t off = 0; off + 5u <= txt_len; ++off) {
+        const uint8_t prev = (off > 0u) ? code[off - 1u] : 0xCCu;
+        const bool boundary = (((txt_start + off) & 0xFu) == 0u) || prev == 0xCCu || prev == 0x90u || prev == 0xC3u;
+        if (!boundary)
+            continue;
+        if (code[off] == 0x55u && code[off + 1u] == 0x8Bu && code[off + 2u] == 0xECu)
+            starts.insert(off);
+        else if (code[off] == 0x8Bu && code[off + 1u] == 0xFFu && code[off + 2u] == 0x55u && code[off + 3u] == 0x8Bu &&
+                 code[off + 4u] == 0xECu)
+            starts.insert(off);
+    }
+
+    ZydisDecoder dec{};
+    if (!ZYAN_SUCCESS(ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32)))
+        return functions;
+    ZydisDecodedInstruction ins{};
+    ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+
+    unordered_map<uint32_t, uint32_t> decoded_ends;
+    vector<uint32_t> worklist(starts.begin(), starts.end());
+    size_t wi = 0;
+    while (wi < worklist.size() && starts.size() < 32768u) {
+        const uint32_t start = worklist[wi++];
+        uint32_t cur = start;
+        uint32_t max_br = start;
+        bool clean_end = false;
+        const uint32_t limit = min<uint32_t>(txt_len, start + 4096u);
+        while (cur < limit) {
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code + cur, limit - cur, &ins, ops)))
+                break;
+            if (ins.mnemonic == ZYDIS_MNEMONIC_INT3)
+                break;
+            if (ins.mnemonic == ZYDIS_MNEMONIC_CALL && ins.operand_count >= 1 &&
+                ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative) {
+                const int64_t tgt = (int64_t)cur + ins.length + ops[0].imm.value.s;
+                if (tgt >= 0 && tgt < (int64_t)txt_len) {
+                    const uint32_t to = (uint32_t)tgt;
+                    if (starts.insert(to).second)
+                        worklist.push_back(to);
+                }
+            } else if ((ins.mnemonic == ZYDIS_MNEMONIC_JMP || ins.meta.category == ZYDIS_CATEGORY_COND_BR) &&
+                       ins.operand_count >= 1 && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                       ops[0].imm.is_relative) {
+                const int64_t bt = (int64_t)cur + ins.length + ops[0].imm.value.s;
+                if (bt >= (int64_t)start && bt < (int64_t)limit && (uint32_t)bt > max_br)
+                    max_br = (uint32_t)bt;
+            }
+            cur += ins.length;
+            if (ins.mnemonic == ZYDIS_MNEMONIC_RET || ins.mnemonic == ZYDIS_MNEMONIC_UD2 ||
+                ins.mnemonic == ZYDIS_MNEMONIC_JMP) {
+                if (cur >= max_br) {
+                    clean_end = true;
+                    break;
+                }
+            }
+        }
+        if (clean_end && cur > start + 4u)
+            decoded_ends[start] = cur;
+    }
+
+    vector<uint32_t> sorted(starts.begin(), starts.end());
+    for (size_t i = 0; i < sorted.size(); ++i) {
+        const uint32_t start = sorted[i];
+        auto dit = decoded_ends.find(start);
+        if (dit == decoded_ends.end())
+            continue;
+        uint32_t end = dit->second;
+        if (i + 1u < sorted.size() && sorted[i + 1u] < end)
+            end = sorted[i + 1u];
+        if (end <= start + 4u)
+            continue;
+        PdbReader::FuncInfo fn{};
+        fn.offset = start;
+        fn.code_size = end - start;
+        char name_buf[48];
+        snprintf(name_buf, sizeof(name_buf), "sub_%08X", txt_start + start);
+        fn.name = name_buf;
+        functions.push_back(move(fn));
+    }
+    return functions;
+}
+
 PdbReader::PdbReader(PeFile* pe) : pe_(pe) {}
 
 vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
@@ -230,6 +351,11 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
         if (!pdata_fns.empty()) {
             discover_pdbless_leaf_functions(pe_, pdata_fns);
             return pdata_fns;
+        }
+        if (pe_->is_x86()) {
+            auto x86_fns = enumerate_x86_pdbless(pe_);
+            if (!x86_fns.empty())
+                return x86_fns;
         }
         throw runtime_error("Couldn't find PDB file and no .pdata functions available.");
     }
@@ -274,11 +400,11 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
         {
             const auto* base = pe_->buffer()->data();
             const size_t img_sz = pe_->buffer()->size();
-            auto* nt = pe_->nt();
-            auto* sh = IMAGE_FIRST_SECTION(nt);
+            auto* fh = pe_->file_hdr();
+            auto* sh = pe_->first_section();
             const size_t sh_off = static_cast<size_t>(reinterpret_cast<const uint8_t*>(sh) - base);
             const size_t avail_secs = (sh_off <= img_sz) ? (img_sz - sh_off) / sizeof(IMAGE_SECTION_HEADER) : 0u;
-            const size_t n_secs = min<size_t>(nt->FileHeader.NumberOfSections, avail_secs);
+            const size_t n_secs = min<size_t>(fh->NumberOfSections, avail_secs);
             for (size_t s = 0; s < n_secs; ++s) {
                 if (strncmp(reinterpret_cast<const char*>(sh[s].Name), ".text", 5) == 0 &&
                     (sh[s].Name[5] == '\0' || sh[s].Name[5] == '$')) {

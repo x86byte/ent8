@@ -568,7 +568,8 @@ class obfuscator {
                                         vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
     bool insert_branch_predictor_poison(vector<function_t>::iterator& func_iter,
                                         vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-    bool obfuscate_ff(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
+    bool obfuscate_ff(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+                      bool allow_ret_tramp = true);
     bool mangle_not(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
     FuncBlockView build_block_view(int func_id);
     bool inject_garbage_junk(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,

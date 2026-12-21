@@ -20,8 +20,8 @@
 using namespace std;
 
 // Emits an atomic self-contained machine-code sequence as a single
-// instruction_t so block shuffling and compaction never split a short jump
-// away from its trailing dead-byte island or rogue opcode prefix.
+// instruction_t so block shuffling and compaction never split a jump or
+// return-adjustment trampoline away from its trailing dead-byte island.
 static int emit_raw_linear_gadget(int fid, vector<obfuscator::instruction_t>& instrs,
                                   vector<obfuscator::instruction_t>::iterator& it, const vector<uint8_t>& blob) {
     if (blob.empty() || blob.size() > 32u) return 0;
@@ -51,35 +51,152 @@ static bool safe_for_linear_inject(const vector<obfuscator::instruction_t>::iter
     return true;
 }
 
-// 1. Short skip over an optional decoy filler + greedy incomplete opcode prefix.
-//    CPU jumps cleanly past the island; linear-sweep decoders fall into the
-//    trailing prefix and swallow 1-8 bytes of the real instruction that follows.
+static void append_call_ret_skip_prefix(vector<uint8_t>& out, uint8_t delta) {
+    // call $+5 (5B) ; pushfq (1B) ; add/sub qword [rsp+8], +/-delta (6B) ; popfq (1B) ; ret (1B)
+    // Net GPR/RFLAGS/RSP effect = 0; jumps cleanly to offset 5 + delta without EB or Jcc.
+    out.push_back(0xE8);
+    out.push_back(0x00);
+    out.push_back(0x00);
+    out.push_back(0x00);
+    out.push_back(0x00);
+    out.push_back(0x9C);
+    if ((ent8_rand32() & 1u) == 0u) {
+        out.push_back(0x48);
+        out.push_back(0x83);
+        out.push_back(0x44);
+        out.push_back(0x24);
+        out.push_back(0x08);
+        out.push_back(delta);
+    } else {
+        out.push_back(0x48);
+        out.push_back(0x83);
+        out.push_back(0x6C);
+        out.push_back(0x24);
+        out.push_back(0x08);
+        out.push_back((uint8_t)(0u - delta));
+    }
+    out.push_back(0x9D);
+    out.push_back(0xC3);
+}
+
+// T1. Return-address-rewriting skip over rogue bytes (zero EB, zero Jcc).
+//     Defeats linear sweep, naive recursive descent, and ret-boundary splitting.
+static vector<uint8_t> gadget_linear_call_ret_skip() {
+    static const vector<uint8_t> tails[] = {
+        {0x48, 0xB8},                   // movabs rax, imm64
+        {0x49, 0xBB},                   // movabs r11, imm64
+        {0x0F, 0x84},                   // je rel32
+        {0xFF, 0x15},                   // call [rip+disp32]
+        {0xFF, 0x25},                   // jmp  [rip+disp32]
+        {0xC7, 0x05},                   // mov dword [rip+disp32], imm32
+        {0x62, 0xF1, 0x7C, 0x48},       // EVEX prefix collision
+        {0xC4, 0xE2, 0x79},             // 3-byte VEX prefix collision
+        {0xF0, 0x0F, 0x85},             // LOCK + jne rel32
+        {0xCC, 0x48, 0x81, 0xEC},       // int3 + sub esp, imm32
+    };
+    const auto& t = tails[ent8_rand32() % ARRAY_SIZE(tails)];
+    const uint8_t L = (uint8_t)t.size();
+    vector<uint8_t> out;
+    out.reserve(14u + L);
+    append_call_ret_skip_prefix(out, (uint8_t)(9u + L));
+    out.insert(out.end(), t.begin(), t.end());
+    return out;
+}
+
+// T2. Return-address-rewriting jump landing mid-instruction inside a fake movabs
+//     immediate whose embedded bytes execute `EB 02` over a trailing rogue prefix.
+static vector<uint8_t> gadget_linear_call_ret_mid_overlap() {
+    static const uint8_t leads[][2] = {{0x48, 0xB8}, {0x48, 0xB9}, {0x49, 0xBA}, {0x49, 0xBB}};
+    static const uint8_t tails[][2] = {{0x0F, 0x84}, {0x0F, 0x85}, {0xFF, 0x15}, {0xFF, 0x25}};
+    const auto& lead = leads[ent8_rand32() % ARRAY_SIZE(leads)];
+    const auto& tail = tails[ent8_rand32() % ARRAY_SIZE(tails)];
+    vector<uint8_t> out;
+    out.reserve(20u);
+    append_call_ret_skip_prefix(out, 11u); // lands at offset 16 (5 + 11)
+    out.push_back(lead[0]);
+    out.push_back(lead[1]);
+    out.push_back(0xEB); // offset 16 -> jumps to offset 20
+    out.push_back(0x02);
+    out.push_back(tail[0]);
+    out.push_back(tail[1]);
+    return out;
+}
+
+// T3. Truncated VEX2 / VEX3 / EVEX and max-length redundant prefix collision islands.
+static vector<uint8_t> gadget_linear_vex_evex_collision() {
+    static const vector<uint8_t> forms[] = {
+        {0xC5, 0xF8},                                           // truncated 2-byte VEX
+        {0xC4, 0xE2, 0x79},                                     // truncated 3-byte VEX
+        {0xC4, 0xE3, 0x7D, 0x0F},                               // 3-byte VEX + imm8 tail
+        {0x62, 0xF1, 0x7C, 0x48},                               // truncated 4-byte EVEX
+        {0x62, 0xF2, 0x7D, 0x48, 0x25},                         // EVEX + opcode tail
+        {0x66, 0x67, 0xF0, 0xF2, 0xF3, 0x48, 0x0F, 0x38, 0xF0}, // prefix-soup length trap
+    };
+    const auto& f = forms[ent8_rand32() % ARRAY_SIZE(forms)];
+    vector<uint8_t> out = {0xEB, (uint8_t)f.size()};
+    out.insert(out.end(), f.begin(), f.end());
+    return out;
+}
+
+// T4. Fake 0xFF indirect-branch / scaled jump-table / RIP-relative call islands.
+static vector<uint8_t> gadget_linear_indirect_table_trap() {
+    static const vector<uint8_t> forms[] = {
+        {0xFF, 0x15},                         // call [rip+disp32]
+        {0xFF, 0x25},                         // jmp  [rip+disp32]
+        {0x48, 0xFF, 0x15},                   // REX.W call [rip+disp32]
+        {0xFF, 0x14, 0x25},                   // call [abs32]
+        {0xFF, 0x24, 0x25},                   // jmp  [abs32]
+        {0xFF, 0x24, 0xC5},                   // jmp [rax*8 + disp32] (fake switch)
+        {0xFF, 0x24, 0xCD},                   // jmp [rcx*8 + disp32] (fake switch)
+        {0xCC, 0xFF, 0x15},                   // int3 + call [rip+disp32]
+    };
+    const auto& f = forms[ent8_rand32() % ARRAY_SIZE(forms)];
+    vector<uint8_t> out = {0xEB, (uint8_t)f.size()};
+    out.insert(out.end(), f.begin(), f.end());
+    return out;
+}
+
+// T5. Three-stage cascading overlapping EB labyrinth (16 bytes total).
+//     Runtime: 0 -> 6 -> 12 -> 16. Linear sweep cascades across 3 nested greedy traps.
+static vector<uint8_t> gadget_linear_3stage_labyrinth() {
+    static const uint8_t lead1_tbl[][2] = {{0x48, 0xB8}, {0x48, 0xB9}, {0x49, 0xBA}, {0x49, 0xBB}};
+    static const uint8_t mid1_tbl[][2] = {{0x0F, 0x84}, {0x0F, 0x85}, {0xFF, 0x15}, {0xFF, 0x25}};
+    static const uint8_t lead2_tbl[][2] = {{0x48, 0xBE}, {0x48, 0xBF}, {0x49, 0xBC}, {0x49, 0xBD}};
+    static const uint8_t mid2_tbl[][2] = {{0x66, 0xE8}, {0xC4, 0xE2}, {0x0F, 0x82}, {0x67, 0x48}};
+    static const uint8_t tail_tbl[][2] = {{0x48, 0xB8}, {0x49, 0xBB}, {0x0F, 0x84}, {0xFF, 0x25}};
+    const auto& l1 = lead1_tbl[ent8_rand32() % ARRAY_SIZE(lead1_tbl)];
+    const auto& m1 = mid1_tbl[ent8_rand32() % ARRAY_SIZE(mid1_tbl)];
+    const auto& l2 = lead2_tbl[ent8_rand32() % ARRAY_SIZE(lead2_tbl)];
+    const auto& m2 = mid2_tbl[ent8_rand32() % ARRAY_SIZE(mid2_tbl)];
+    const auto& t = tail_tbl[ent8_rand32() % ARRAY_SIZE(tail_tbl)];
+    return {0xEB, 0x04, l1[0], l1[1], m1[0], m1[1], 0xEB, 0x04, l2[0], l2[1], m2[0], m2[1], 0xEB, 0x02, t[0], t[1]};
+}
+
+// T6. Fake noreturn / fatal-trap block terminator + trailing greedy opcode prefix.
+static vector<uint8_t> gadget_linear_noreturn_boundary() {
+    static const vector<uint8_t> forms[] = {
+        {0x0F, 0x0B, 0x48, 0xB8},                   // ud2 + movabs rax
+        {0xCD, 0x29, 0x0F, 0x84},                   // int 29h (__fastfail) + je rel32
+        {0xC3, 0xCC, 0xCC, 0x48, 0xB8},             // ret + int3 pad + movabs rax
+        {0x5D, 0xC3, 0xCC, 0x0F, 0x84},             // pop rbp; ret + int3 + je rel32
+        {0x48, 0x83, 0xC4, 0x28, 0xC3, 0xE8},       // fake epilogue + call rel32
+        {0x0F, 0x0B, 0xCC, 0xFF, 0x25},             // ud2 + int3 + jmp [rip+disp32]
+    };
+    const auto& f = forms[ent8_rand32() % ARRAY_SIZE(forms)];
+    vector<uint8_t> out = {0xEB, (uint8_t)f.size()};
+    out.insert(out.end(), f.begin(), f.end());
+    return out;
+}
+
+// T7. Short skip over optional filler + greedy incomplete opcode prefix.
 static vector<uint8_t> gadget_linear_greedy_skip() {
     static const vector<uint8_t> fillers[] = {
-        {},
-        {0x90},
-        {0xCC},
-        {0xC3},
-        {0x5D, 0xC3},
-        {0x66, 0x90},
-        {0xF4},
+        {}, {0x90}, {0xCC}, {0xC3}, {0x5D, 0xC3}, {0x66, 0x90}, {0xF4},
     };
     static const vector<uint8_t> tails[] = {
-        {0x48, 0xB8},       // movabs rax, imm64
-        {0x48, 0xB9},       // movabs rcx, imm64
-        {0x49, 0xBA},       // movabs r10, imm64
-        {0x49, 0xBB},       // movabs r11, imm64
-        {0x48, 0xBE},       // movabs rsi, imm64
-        {0x48, 0xBF},       // movabs rdi, imm64
-        {0xE8},             // call rel32
-        {0xE9},             // jmp rel32
-        {0x0F, 0x84},       // je rel32
-        {0x0F, 0x85},       // jne rel32
-        {0x0F, 0x82},       // jb rel32
-        {0x68},             // push imm32
-        {0x81, 0xEC},       // sub esp, imm32
-        {0x48, 0x81, 0xC4}, // add rsp, imm32
-        {0xC7, 0x05},       // mov dword [rip+disp32], imm32
+        {0x48, 0xB8}, {0x48, 0xB9}, {0x49, 0xBA}, {0x49, 0xBB},       {0x48, 0xBE},
+        {0x48, 0xBF}, {0xE8},       {0xE9},       {0x0F, 0x84},       {0x0F, 0x85},
+        {0x0F, 0x82}, {0x68},       {0x81, 0xEC}, {0x48, 0x81, 0xC4}, {0xC7, 0x05},
     };
     const auto& f = fillers[ent8_rand32() % ARRAY_SIZE(fillers)];
     const auto& t = tails[ent8_rand32() % ARRAY_SIZE(tails)];
@@ -93,66 +210,16 @@ static vector<uint8_t> gadget_linear_greedy_skip() {
     return out;
 }
 
-// 2. Fake 0xFF indirect-call/jmp ModRM island with truncated displacement.
-static vector<uint8_t> gadget_linear_ff_trap() {
-    static const vector<uint8_t> forms[] = {
-        {0xFF, 0x15},             // call [rip+disp32]
-        {0xFF, 0x25},             // jmp  [rip+disp32]
-        {0x48, 0xFF, 0x15},       // REX.W call [rip+disp32]
-        {0xFF, 0x14, 0x25},       // call [abs32]
-        {0xFF, 0x24, 0x25},       // jmp  [abs32]
-        {0xCC, 0xFF, 0x15},       // int3 + call [rip+disp32]
-        {0x90, 0xFF, 0x25},       // nop + jmp [rip+disp32]
-    };
-    const auto& f = forms[ent8_rand32() % ARRAY_SIZE(forms)];
-    vector<uint8_t> out = {0xEB, (uint8_t)f.size()};
-    out.insert(out.end(), f.begin(), f.end());
-    return out;
-}
-
-// 3. Cascading dual-jump overlapping immediate chain (10 bytes):
-//    0: jmp +4 ; 2: <movabs prefix> <near-branch prefix> ; 6: jmp +2 ; 8: <tail prefix>
-//    Runtime path executes 0 -> 6 -> 10; linear sweep consumes offset 6..11 inside movabs.
-static vector<uint8_t> gadget_linear_cascade() {
-    static const uint8_t lead_tbl[][2] = {
-        {0x48, 0xB8}, {0x48, 0xB9}, {0x48, 0xBA}, {0x48, 0xBB}, {0x49, 0xBA}, {0x49, 0xBB},
-    };
-    static const uint8_t mid_tbl[][2] = {
-        {0x0F, 0x84}, {0x0F, 0x85}, {0xFF, 0x15}, {0xFF, 0x25},
-    };
-    static const uint8_t tail_tbl[][2] = {
-        {0x48, 0xB8}, {0x49, 0xBB}, {0x0F, 0x84}, {0xFF, 0x25},
-    };
-    const auto& lead = lead_tbl[ent8_rand32() % ARRAY_SIZE(lead_tbl)];
-    const auto& mid = mid_tbl[ent8_rand32() % ARRAY_SIZE(mid_tbl)];
-    const auto& tail = tail_tbl[ent8_rand32() % ARRAY_SIZE(tail_tbl)];
-    return {0xEB, 0x04, lead[0], lead[1], mid[0], mid[1], 0xEB, 0x02, tail[0], tail[1]};
-}
-
-// 4. Invalid LOCK / 16-bit / multi-byte SIMD prefix collision.
+// T8. Invalid LOCK / 16-bit / multi-byte SIMD prefix collision.
 static vector<uint8_t> gadget_linear_prefix_collision() {
     static const vector<uint8_t> forms[] = {
-        {0xF0, 0x0F, 0x84},       // LOCK + je rel32
-        {0xF0, 0x0F, 0x85},       // LOCK + jne rel32
-        {0x66, 0xE8},             // 16-bit call rel16
-        {0x66, 0xE9},             // 16-bit jmp rel16
-        {0x67, 0x48, 0xB8},       // addr-size + REX.W movabs rax
-        {0x66, 0x0F, 0x3A, 0x0F}, // palignr (consumes ModRM + disp + imm8)
-        {0xF3, 0x0F, 0x38, 0xF0}, // crc32 prefix (consumes ModRM + disp)
-    };
-    const auto& f = forms[ent8_rand32() % ARRAY_SIZE(forms)];
-    vector<uint8_t> out = {0xEB, (uint8_t)f.size()};
-    out.insert(out.end(), f.begin(), f.end());
-    return out;
-}
-
-// 5. Fake function boundary / epilogue + trailing greedy opcode prefix.
-static vector<uint8_t> gadget_linear_fake_boundary() {
-    static const vector<uint8_t> forms[] = {
-        {0xC3, 0xCC, 0xCC, 0x48, 0xB8},
-        {0x5D, 0xC3, 0xCC, 0x0F, 0x84},
-        {0x48, 0x83, 0xC4, 0x28, 0xC3, 0xE8},
-        {0xCC, 0xCC, 0xFF, 0x25},
+        {0xF0, 0x0F, 0x84},
+        {0xF0, 0x0F, 0x85},
+        {0x66, 0xE8},
+        {0x66, 0xE9},
+        {0x67, 0x48, 0xB8},
+        {0x66, 0x0F, 0x3A, 0x0F},
+        {0xF3, 0x0F, 0x38, 0xF0},
     };
     const auto& f = forms[ent8_rand32() % ARRAY_SIZE(forms)];
     vector<uint8_t> out = {0xEB, (uint8_t)f.size()};
@@ -161,41 +228,51 @@ static vector<uint8_t> gadget_linear_fake_boundary() {
 }
 
 bool obfuscator::obfuscate_ff(vector<obfuscator::function_t>::iterator& function,
-                              vector<obfuscator::instruction_t>::iterator& instruction) {
+                              vector<obfuscator::instruction_t>::iterator& instruction, bool allow_ret_tramp) {
     if (!safe_for_linear_inject(instruction)) return false;
     vector<uint8_t> blob;
-    switch (ent8_rand32() % 5u) {
+    const uint32_t roll = ent8_rand32() % (allow_ret_tramp ? 8u : 6u);
+    switch (roll) {
     case 0:
         blob = gadget_linear_greedy_skip();
         break;
     case 1:
-        blob = gadget_linear_ff_trap();
+        blob = gadget_linear_indirect_table_trap();
         break;
     case 2:
-        blob = gadget_linear_cascade();
+        blob = gadget_linear_3stage_labyrinth();
         break;
     case 3:
         blob = gadget_linear_prefix_collision();
         break;
+    case 4:
+        blob = gadget_linear_noreturn_boundary();
+        break;
+    case 5:
+        blob = gadget_linear_vex_evex_collision();
+        break;
+    case 6:
+        blob = gadget_linear_call_ret_skip();
+        break;
     default:
-        blob = gadget_linear_fake_boundary();
+        blob = gadget_linear_call_ret_mid_overlap();
         break;
     }
     return emit_raw_linear_gadget(function->func_id, function->instructions, instruction, blob) > 0;
 }
 
-// 64-bit LEA identity encodings: lea r64, [r64 + 0] (zero flags, zero reg delta, zero mem).
+// 64-bit LEA identity encodings: lea r64, [r64 + 0] (disp8, disp32, or SIB form).
 static vector<uint8_t> junk_lea_zero_disp() {
-    static const uint8_t regs[] = {0, 1, 2, 3, 6, 7}; // rax, rcx, rdx, rbx, rsi, rdi (or r8..r11, r14, r15)
+    static const uint8_t regs[] = {0, 1, 2, 3, 6, 7};
     const uint8_t r = regs[ent8_rand32() % ARRAY_SIZE(regs)];
     const uint8_t rex = (ent8_rand32() & 1u) ? 0x4Du : 0x48u;
-    if ((ent8_rand32() & 1u) == 0u) {
-        return {rex, 0x8D, (uint8_t)(0x40u | (r << 3) | r), 0x00};
-    }
+    const uint32_t form = ent8_rand32() % 3u;
+    if (form == 0u) return {rex, 0x8D, (uint8_t)(0x40u | (r << 3) | r), 0x00};
+    if (form == 1u) return {rex, 0x8D, (uint8_t)(0x44u | (r << 3)), (uint8_t)(0x20u | r), 0x00};
     return {rex, 0x8D, (uint8_t)(0x80u | (r << 3) | r), 0x00, 0x00, 0x00, 0x00};
 }
 
-// 64-bit self XCHG encodings: xchg r64, r64 (REX.W avoids 32-bit zero-extension; zero flags).
+// 64-bit self XCHG: xchg r64, r64 (REX.W avoids 32-bit zero-extension; zero flags).
 static vector<uint8_t> junk_xchg_self64() {
     static const uint8_t regs[] = {0, 1, 2, 3, 6, 7};
     const uint8_t r = regs[ent8_rand32() % ARRAY_SIZE(regs)];
@@ -203,7 +280,7 @@ static vector<uint8_t> junk_xchg_self64() {
     return {rex, 0x87, (uint8_t)(0xC0u | (r << 3) | r)};
 }
 
-// 64-bit self CMOVcc encodings: cmovcc r64, r64 (zero flags, preserves full 64-bit reg).
+// 64-bit self CMOVcc: cmovcc r64, r64 (zero flags, preserves full 64-bit reg).
 static vector<uint8_t> junk_cmov_self64() {
     static const uint8_t regs[] = {0, 1, 2, 3, 6, 7};
     const uint8_t r = regs[ent8_rand32() % ARRAY_SIZE(regs)];
@@ -212,24 +289,31 @@ static vector<uint8_t> junk_cmov_self64() {
     return {rex, 0x0F, cc, (uint8_t)(0xC0u | (r << 3) | r)};
 }
 
-// Unexecuted data-in-code island skipped via EB rel8, containing invalid x64-mode
-// or privileged opcode bytes to pollute linear-sweep opcode histograms.
+// 64-bit involutive pair: bswap r64 ; bswap r64 (zero flags, zero net reg delta).
+static vector<uint8_t> junk_bswap_pair64() {
+    static const uint8_t regs[] = {0, 1, 2, 3, 6, 7};
+    const uint8_t r = regs[ent8_rand32() % ARRAY_SIZE(regs)];
+    const uint8_t rex = (ent8_rand32() & 1u) ? 0x49u : 0x48u;
+    const uint8_t op = (uint8_t)(0xC8u + r);
+    return {rex, 0x0F, op, rex, 0x0F, op};
+}
+
+// 64-bit involutive pair: not r64 ; not r64 (zero flags, zero net reg delta).
+static vector<uint8_t> junk_not_pair64() {
+    static const uint8_t regs[] = {0, 1, 2, 3, 6, 7};
+    const uint8_t r = regs[ent8_rand32() % ARRAY_SIZE(regs)];
+    const uint8_t rex = (ent8_rand32() & 1u) ? 0x49u : 0x48u;
+    const uint8_t mrm = (uint8_t)(0xD0u + r);
+    return {rex, 0xF7, mrm, rex, 0xF7, mrm};
+}
+
+// Unexecuted data-in-code island skipped via EB rel8 containing x64-invalid,
+// privileged, or truncated VEX/EVEX bytes to poison opcode/lifter histograms.
 static vector<uint8_t> junk_dead_data_island() {
     static const uint8_t dead_pool[] = {
-        0x06, // invalid push es (64-bit)
-        0x07, // invalid pop es (64-bit)
-        0x1E, // invalid push ds (64-bit)
-        0x1F, // invalid pop ds (64-bit)
-        0xCE, // invalid into (64-bit)
-        0xD6, // undocumented salc
-        0xF4, // hlt
-        0xFA, // cli
-        0xFB, // sti
-        0xCC, // int3
-        0xEC, // in al, dx
-        0xEE, // out dx, al
+        0x06, 0x07, 0x1E, 0x1F, 0xCE, 0xD6, 0xF4, 0xFA, 0xFB, 0xCC, 0xEC, 0xEE, 0xC4, 0xC5, 0x62,
     };
-    const uint8_t n = (uint8_t)(3u + (ent8_rand32() % 5u));
+    const uint8_t n = (uint8_t)(3u + (ent8_rand32() % 6u));
     vector<uint8_t> out;
     out.reserve(2u + n);
     out.push_back(0xEB);
@@ -244,7 +328,7 @@ bool obfuscator::add_junk(vector<obfuscator::function_t>::iterator& function,
                           vector<obfuscator::instruction_t>::iterator& instruction) {
     if (!safe_for_linear_inject(instruction)) return false;
     vector<uint8_t> blob;
-    switch (ent8_rand32() % 4u) {
+    switch (ent8_rand32() % 6u) {
     case 0:
         blob = junk_lea_zero_disp();
         break;
@@ -253,6 +337,12 @@ bool obfuscator::add_junk(vector<obfuscator::function_t>::iterator& function,
         break;
     case 2:
         blob = junk_cmov_self64();
+        break;
+    case 3:
+        blob = junk_bswap_pair64();
+        break;
+    case 4:
+        blob = junk_not_pair64();
         break;
     default:
         blob = junk_dead_data_island();

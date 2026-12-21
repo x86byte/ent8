@@ -806,7 +806,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
 
     struct EncStrEntry {
         uint32_t rva;
-        uint32_t len_mode; // [23:0] = byte_len, [31:24] = cipher_mode (0..3)
+        uint32_t len_mode; // [23:0] = byte_len, [31:24] = cipher_mode (0..4)
         uint32_t key0;
         uint32_t key1;
     };
@@ -3091,6 +3091,46 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT].Size = 0;
         }
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DEBUG) {
+            const uint32_t dbg_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress;
+            const uint32_t dbg_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size;
+            auto* buf = pe->buffer()->data();
+            const uint64_t bsz = pe->buffer()->size();
+            const uint64_t hdr_floor = opt->SizeOfHeaders;
+            auto overlaps_other_dir = [&](uint64_t start, uint64_t end) -> bool {
+                for (DWORD di = 0; di < opt->NumberOfRvaAndSizes && di < IMAGE_NUMBEROF_DIRECTORY_ENTRIES; ++di) {
+                    if (di == IMAGE_DIRECTORY_ENTRY_DEBUG || di == IMAGE_DIRECTORY_ENTRY_SECURITY)
+                        continue;
+                    const uint64_t dva = opt->DataDirectory[di].VirtualAddress;
+                    const uint64_t dsz = opt->DataDirectory[di].Size;
+                    if (!dva || !dsz)
+                        continue;
+                    const uint64_t dend = dva + dsz;
+                    if (start < dend && end > dva)
+                        return true;
+                }
+                return false;
+            };
+            uint64_t wiped_bytes = 0;
+            if (dbg_rva && dbg_sz >= sizeof(IMAGE_DEBUG_DIRECTORY) && (uint64_t)dbg_rva >= hdr_floor &&
+                (uint64_t)dbg_rva + dbg_sz <= bsz) {
+                const size_t cnt = dbg_sz / sizeof(IMAGE_DEBUG_DIRECTORY);
+                auto* dirs = reinterpret_cast<IMAGE_DEBUG_DIRECTORY*>(buf + dbg_rva);
+                for (size_t i = 0; i < cnt; ++i) {
+                    const uint64_t p_rva = dirs[i].AddressOfRawData;
+                    const uint64_t p_sz = dirs[i].SizeOfData;
+                    if (p_rva && p_sz && p_rva >= hdr_floor && p_rva + p_sz <= bsz &&
+                        !overlaps_other_dir(p_rva, p_rva + p_sz)) {
+                        memset(buf + p_rva, 0, (size_t)p_sz);
+                        wiped_bytes += p_sz;
+                    }
+                }
+                if (!overlaps_other_dir(dbg_rva, (uint64_t)dbg_rva + dbg_sz)) {
+                    memset(buf + dbg_rva, 0, dbg_sz);
+                    wiped_bytes += dbg_sz;
+                }
+            }
+            if (wiped_bytes > 0)
+                dbg_log("[dbg] Wiped debug directory and payload bytes: %llu\n", (unsigned long long)wiped_bytes);
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0;
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = 0;
         }
@@ -4442,6 +4482,9 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
         vector<compact_reloc_t>().swap(fn.compacted_relocs);
         vector<pair<int32_t, uint32_t>>().swap(fn.fast_inst_lut);
     }
+    if (!failed_or_skipped.empty())
+        println(MSG_WARN "%zu function(s) failed or were skipped and left unprotected in .text",
+                failed_or_skipped.size());
     total_size_used = textx_consumed;
 
     dbg_log("[dbg] obfuscation loop: completed (%d processed)\n", cnt_fns_done);

@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Static hardening verifier for protected x64 PE outputs."""
+
+import re
+import struct
+import sys
+from pathlib import Path
+
+
+def parse_pe(data: bytes) -> dict:
+    if len(data) < 0x100 or data[:2] != b"MZ":
+        raise ValueError("Not a valid MZ/PE file")
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew + 0x108 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        raise ValueError("Invalid PE header")
+    nsec = struct.unpack_from("<H", data, e_lfanew + 6)[0]
+    opt_sz = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+    opt = e_lfanew + 24
+    magic = struct.unpack_from("<H", data, opt)[0]
+    if magic != 0x20B:
+        raise ValueError(f"Expected PE32+ (0x20B), got {hex(magic)}")
+    ep = struct.unpack_from("<I", data, opt + 16)[0]
+    num_rva = struct.unpack_from("<I", data, opt + 108)[0]
+    dbg_rva, dbg_sz = (0, 0)
+    if num_rva > 6:
+        dbg_rva, dbg_sz = struct.unpack_from("<II", data, opt + 112 + 6 * 8)
+    secs = []
+    for i in range(nsec):
+        so = opt + opt_sz + i * 40
+        name = data[so : so + 8].rstrip(b"\x00").decode("ascii", "replace")
+        vsz, va, rsz, rptr = struct.unpack_from("<IIII", data, so + 8)
+        chars = struct.unpack_from("<I", data, so + 36)[0]
+        secs.append((name, va, vsz, rptr, rsz, chars))
+    return {"ep": ep, "dbg": (dbg_rva, dbg_sz), "sections": secs}
+
+
+def check_debug_stripped(data: bytes, pe: dict, label: str) -> list[str]:
+    errs = []
+    if pe["dbg"] != (0, 0):
+        errs.append(f"{label}: IMAGE_DIRECTORY_ENTRY_DEBUG not zeroed: {pe['dbg']}")
+    for m in re.finditer(rb"RSDS.{20}[^\x00]{1,260}\.pdb", data, re.DOTALL):
+        errs.append(f"{label}: leaked CodeView RSDS PDB path at file offset {hex(m.start())}")
+    for m in re.finditer(rb"NB10.{8}[^\x00]{1,260}\.pdb", data, re.DOTALL):
+        errs.append(f"{label}: leaked CodeView NB10 PDB path at file offset {hex(m.start())}")
+    return errs
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print("usage: verify_hardening.py <protected.exe> [...]", file=sys.stderr)
+        return 2
+    all_errs: list[str] = []
+    for raw_path in argv[1:]:
+        p = Path(raw_path)
+        data = p.read_bytes()
+        pe = parse_pe(data)
+        errs = check_debug_stripped(data, pe, p.name)
+        if errs:
+            all_errs.extend(errs)
+            for e in errs:
+                print(f"FAIL: {e}")
+        else:
+            print(f"PASS: {p.name} (debug dir zeroed, 0 RSDS/NB10 PDB leaks)")
+    return 1 if all_errs else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

@@ -1504,26 +1504,79 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         const int32_t off_dr2 = (int32_t)offsetof(CONTEXT, Dr2);
         const int32_t off_dr3 = (int32_t)offsetof(CONTEXT, Dr3);
 
-        // Helper inline walker over PEB -> Ldr -> InMemoryOrderModuleList -> ntdll.dll (2nd entry)
+        // Helper inline walker over PEB -> Ldr -> InMemoryOrderModuleList matching ntdll.dll by hash
+        const uint32_t h_ntdll = keyed_hash_cstr("ntdll.dll");
         asmjit::Label nt_find = a.newLabel(), nt_after = a.newLabel();
         a.jmp(nt_after);
         a.bind(nt_find);
         {
+            asmjit::Label mod_loop = a.newLabel(), mod_hl = a.newLabel(), mod_lc = a.newLabel();
+            asmjit::Label mod_next = a.newLabel(), mod_found = a.newLabel(), mod_nf = a.newLabel();
+            asmjit::Label nl = a.newLabel(), nf = a.newLabel(), hl = a.newLabel(), hd = a.newLabel();
+            a.push(x86::rbx);
+            a.push(x86::r12);
+            a.mov(x86::r12d, x86::ecx);
             asmjit::x86::Mem peb_nt = x86::qword_ptr(0x60);
             peb_nt.setSegment(x86::gs);
             a.mov(x86::rax, peb_nt);
             a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18)); // Ldr
-            a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x20)); // InMemoryOrder.Flink (exe)
-            a.mov(x86::rax, x86::qword_ptr(x86::rax));       // ntdll.dll
-            a.mov(x86::r8, x86::qword_ptr(x86::rax, 0x20));  // DllBase
+            a.lea(x86::rdx, x86::qword_ptr(x86::rax, 0x20)); // &InMemoryOrderModuleList head
+            a.mov(x86::rbx, x86::qword_ptr(x86::rdx));       // first entry
+            a.mov(x86::r11d, 64);
+            a.bind(mod_loop);
+            a.cmp(x86::rbx, x86::rdx);
+            a.je(mod_nf);
+            a.test(x86::r11d, x86::r11d);
+            a.jz(mod_nf);
+            a.dec(x86::r11d);
+            a.movzx(x86::ecx, x86::word_ptr(x86::rbx, 0x48)); // BaseDllName.Length (bytes)
+            a.shr(x86::ecx, 1);
+            a.test(x86::ecx, x86::ecx);
+            a.jz(mod_next);
+            a.mov(x86::r10, x86::qword_ptr(x86::rbx, 0x50)); // BaseDllName.Buffer
+            a.test(x86::r10, x86::r10);
+            a.jz(mod_next);
+            a.mov(x86::eax, (int32_t)seal_hash_basis_);
+            a.bind(mod_hl);
+            a.movzx(x86::esi, x86::word_ptr(x86::r10));
+            a.cmp(x86::esi, 'A');
+            a.jb(mod_lc);
+            a.cmp(x86::esi, 'Z');
+            a.ja(mod_lc);
+            a.or_(x86::esi, 0x20);
+            a.bind(mod_lc);
+            a.xor_(x86::eax, x86::esi);
+            a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+            a.rol(x86::eax, seal_hash_rot_);
+            a.add(x86::r10, 2);
+            a.dec(x86::ecx);
+            a.jnz(mod_hl);
+            a.cmp(x86::eax, (int32_t)h_ntdll);
+            a.je(mod_found);
+            a.bind(mod_next);
+            a.mov(x86::rbx, x86::qword_ptr(x86::rbx));
+            a.jmp(mod_loop);
+            a.bind(mod_nf);
+            a.pop(x86::r12);
+            a.pop(x86::rbx);
+            a.xor_(x86::eax, x86::eax);
+            a.ret();
+            a.bind(mod_found);
+            a.mov(x86::r8, x86::qword_ptr(x86::rbx, 0x20)); // DllBase
+            a.mov(x86::ecx, x86::r12d);
+            a.pop(x86::r12);
+            a.pop(x86::rbx);
+            a.test(x86::r8, x86::r8);
+            a.jz(nf);
             a.mov(x86::edx, x86::dword_ptr(x86::r8, 0x3C));
             a.add(x86::rdx, x86::r8);
             a.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88));
+            a.test(x86::edx, x86::edx);
+            a.jz(nf);
             a.add(x86::rdx, x86::r8);
             a.mov(x86::r9d, x86::dword_ptr(x86::rdx, 0x18));
             a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20));
             a.add(x86::r10, x86::r8);
-            asmjit::Label nl = a.newLabel(), nf = a.newLabel(), hl = a.newLabel(), hd = a.newLabel();
             a.bind(nl);
             a.test(x86::r9d, x86::r9d);
             a.jz(nf);

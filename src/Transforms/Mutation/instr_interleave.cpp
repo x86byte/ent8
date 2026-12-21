@@ -16,11 +16,43 @@ bool obfuscator::interleave_instructions(vector<obfuscator::function_t>::iterato
     if (!asmdst.isValid() || !asmdst.isGpq() || asmdst.id() == x86::rsp.id()) return false;
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    // Preserve RFLAGS: MOV never modifies flags and often sits between CMP/TEST and Jcc.
+    // Preserve RFLAGS and exact register value via randomized bijective round-trips.
     PolyFrameState pf = emit_poly_frame_save(a, {asmdst});
-    a.mov(asmdst, asmdst);
-    a.add(asmdst, (int32_t)0);
-    a.sub(asmdst, (int32_t)0);
+    const int32_t k1 = (int32_t)((ent8_rand32() & 0x3FFFFEu) + 1u);
+    const int32_t k2 = (int32_t)((ent8_rand32() & 0x3FFFFEu) + 3u);
+    const uint8_t rot = (uint8_t)(1u + (ent8_rand32() % 63u));
+    switch (ent8_rand32() % 5u) {
+    case 0u:
+        a.xor_(asmdst, (int64_t)k1);
+        a.add(asmdst, (int64_t)k2);
+        a.sub(asmdst, (int64_t)k2);
+        a.xor_(asmdst, (int64_t)k1);
+        break;
+    case 1u:
+        a.rol(asmdst, rot);
+        a.not_(asmdst);
+        a.ror(asmdst, rot);
+        a.not_(asmdst);
+        break;
+    case 2u:
+        a.bswap(asmdst);
+        a.xor_(asmdst, (int64_t)k1);
+        a.xor_(asmdst, (int64_t)k1);
+        a.bswap(asmdst);
+        break;
+    case 3u:
+        a.lea(asmdst, x86::ptr(asmdst, k1));
+        a.xor_(asmdst, (int64_t)k2);
+        a.xor_(asmdst, (int64_t)k2);
+        a.lea(asmdst, x86::ptr(asmdst, -k1));
+        break;
+    default:
+        a.neg(asmdst);
+        a.add(asmdst, (int64_t)k1);
+        a.sub(asmdst, (int64_t)k1);
+        a.neg(asmdst);
+        break;
+    }
     emit_poly_frame_restore(a, pf);
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();

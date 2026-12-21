@@ -80,6 +80,30 @@ static vector<uint8_t> enc_imul32(int i, uint32_t v) {
     return o;
 }
 
+static vector<uint8_t> enc_add32(int i, uint32_t v) {
+    vector<uint8_t> o;
+    if (i >= 8) o.push_back(0x41);
+    o.push_back(0x81);
+    o.push_back((uint8_t)(0xC0 + (i & 7)));
+    o.push_back((uint8_t)(v));
+    o.push_back((uint8_t)(v >> 8));
+    o.push_back((uint8_t)(v >> 16));
+    o.push_back((uint8_t)(v >> 24));
+    return o;
+}
+
+static vector<uint8_t> enc_sub32(int i, uint32_t v) {
+    vector<uint8_t> o;
+    if (i >= 8) o.push_back(0x41);
+    o.push_back(0x81);
+    o.push_back((uint8_t)(0xE8 + (i & 7)));
+    o.push_back((uint8_t)(v));
+    o.push_back((uint8_t)(v >> 8));
+    o.push_back((uint8_t)(v >> 16));
+    o.push_back((uint8_t)(v >> 24));
+    return o;
+}
+
 static vector<uint8_t> enc_ror32(int i, uint8_t r) {
     vector<uint8_t> o;
     if (i >= 8) o.push_back(0x41);
@@ -187,10 +211,13 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
         }
     }
 
-    // Per-function 4-stage bijective ARX + odd-multiply state cipher:
-    //   encode(tok) = ((rotl32(tok, rot) ^ k1) * mul) ^ k2
-    //   decode(s)   = ror32(((s ^ k2) * mul_inv) ^ k1, rot)
+    // Per-function randomized 4-stage bijective ARX + odd-multiply state cipher:
+    //   mode 0: encode(tok) = ((rotl32(tok, rot) ^ k1) * mul) ^ k2
+    //           decode(s)   = ror32(((s ^ k2) * mul_inv) ^ k1, rot)
+    //   mode 1: encode(tok) = rotl32(((tok * mul) ^ k1) + k2, rot)
+    //           decode(s)   = ((ror32(s, rot) - k2) ^ k1) * mul_inv
     Ent8FastRng rng{};
+    const uint8_t cipher_mode = (uint8_t)(rng() & 1u);
     uint32_t k1 = rng();
     if (k1 == 0u) k1 = 0xA5C35A3Cu;
     uint32_t k2 = rng();
@@ -200,7 +227,10 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
     uint32_t mul_inv = modinv32(mul);
     uint8_t rot = (uint8_t)(1u + (rng() % 31u));
 
-    auto encode_state = [&](uint32_t tok) -> uint32_t { return ((rotl32(tok, rot) ^ k1) * mul) ^ k2; };
+    auto encode_state = [&](uint32_t tok) -> uint32_t {
+        if (cipher_mode == 0u) return ((rotl32(tok, rot) ^ k1) * mul) ^ k2;
+        return rotl32(((tok * mul) ^ k1) + k2, rot);
+    };
 
     vector<uint32_t> state_tokens(blocks.size(), 0u);
     unordered_set<uint32_t> used_tokens;
@@ -289,10 +319,17 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
     const int dispatcher_entry_id = disp_desync.inst_id;
     out.push_back(move(disp_desync));
 
-    push_ins(enc_xor32(disp_idx, k2), entry_bid);
-    push_ins(enc_imul32(disp_idx, mul_inv), entry_bid);
-    push_ins(enc_xor32(disp_idx, k1), entry_bid);
-    push_ins(enc_ror32(disp_idx, rot), entry_bid);
+    if (cipher_mode == 0u) {
+        push_ins(enc_xor32(disp_idx, k2), entry_bid);
+        push_ins(enc_imul32(disp_idx, mul_inv), entry_bid);
+        push_ins(enc_xor32(disp_idx, k1), entry_bid);
+        push_ins(enc_ror32(disp_idx, rot), entry_bid);
+    } else {
+        push_ins(enc_ror32(disp_idx, rot), entry_bid);
+        push_ins(enc_sub32(disp_idx, k2), entry_bid);
+        push_ins(enc_xor32(disp_idx, k1), entry_bid);
+        push_ins(enc_imul32(disp_idx, mul_inv), entry_bid);
+    }
 
     const size_t cases_start_idx = out.size();
     for (const auto& entry : disp_entries) {
@@ -322,9 +359,15 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
         uint32_t next_fake_tok = state_tokens[rng() % blocks.size()];
         int f0_id = push_ins(enc_push(disp_idx), entry_bid);
         push_ins({0x66, 0x9C}, entry_bid);
-        push_ins(enc_xor32(disp_idx, c2), entry_bid);
-        push_ins(enc_imul32(disp_idx, c1), entry_bid);
-        push_ins(enc_ror32(disp_idx, r1), entry_bid);
+        if ((fi & 1) == 0) {
+            push_ins(enc_xor32(disp_idx, c2), entry_bid);
+            push_ins(enc_imul32(disp_idx, c1), entry_bid);
+            push_ins(enc_ror32(disp_idx, r1), entry_bid);
+        } else {
+            push_ins(enc_add32(disp_idx, c2), entry_bid);
+            push_ins(enc_ror32(disp_idx, r1), entry_bid);
+            push_ins(enc_imul32(disp_idx, c1), entry_bid);
+        }
         push_ins(enc_mov32(disp_idx, encode_state(next_fake_tok)), entry_bid);
         instruction_t f6{};
         f6.load(func->func_id, {0xE9, 0x00, 0x00, 0x00, 0x00});

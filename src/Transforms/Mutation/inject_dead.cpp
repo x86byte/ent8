@@ -18,18 +18,64 @@ bool obfuscator::inject_dead_code(vector<obfuscator::function_t>::iterator& func
     if (!asmrd1.isGpq() || !asmrd2.isGpq() || !asmrl.isGpq()) return false;
     int32_t k1 = (int32_t)(ent8_rand32() % 0x3FFFFFu + 1u);
     int32_t k2 = (int32_t)(ent8_rand32() % 0x3FFFFFu + 1u);
+    int32_t odd_m = (int32_t)((ent8_rand32() & 0x3FFFFEu) | 0x10001u);
     uint8_t rot = (uint8_t)(ent8_rand32() % 62u + 1u);
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     PolyFrameState pf = (rd1 != rd2) ? emit_poly_frame_save(a, {asmrd1, asmrd2}) : emit_poly_frame_save(a, {asmrd1});
-    a.mov(asmrd1, asmrl);
-    a.add(asmrd1, (int64_t)k1);
-    a.ror(asmrd1, rot);
-    a.xor_(asmrd1, (int64_t)k2);
-    a.add(asmrd1, asmrl);
-    if (rd1 != rd2) {
-        a.mov(asmrd2, asmrd1);
-        a.xor_(asmrd2, asmrl);
+    switch (ent8_rand32() % 4u) {
+    case 0u:
+        a.mov(asmrd1, asmrl);
+        a.add(asmrd1, (int64_t)k1);
+        a.ror(asmrd1, rot);
+        a.xor_(asmrd1, (int64_t)k2);
+        a.add(asmrd1, asmrl);
+        if (rd1 != rd2) {
+            a.mov(asmrd2, asmrd1);
+            a.xor_(asmrd2, asmrl);
+        }
+        break;
+    case 1u:
+        a.mov(asmrd1, asmrl);
+        a.imul(asmrd1, asmrd1, odd_m);
+        a.add(asmrd1, (int64_t)k1);
+        a.xor_(asmrd1, asmrl);
+        if (rd1 != rd2) {
+            a.mov(asmrd2, asmrd1);
+            a.rol(asmrd2, rot);
+            a.sub(asmrd2, (int64_t)k2);
+        }
+        break;
+    case 2u:
+        a.mov(asmrd1, asmrl);
+        a.add(asmrd1, (int64_t)k1);
+        a.test(asmrd1, asmrd1);
+        if (rd1 != rd2) {
+            a.mov(asmrd2, asmrl);
+            a.xor_(asmrd2, (int64_t)k2);
+            a.cmovs(asmrd1, asmrd2);
+            a.cmovns(asmrd2, asmrd1);
+        } else {
+            a.bswap(asmrd1);
+            a.xor_(asmrd1, (int64_t)k2);
+        }
+        break;
+    default:
+        if (rd1 != rd2) {
+            a.mov(asmrd1, asmrl);
+            a.xor_(asmrd1, (int64_t)k1);
+            a.mov(asmrd2, asmrd1);
+            a.rol(asmrd2, rot);
+            a.add(asmrd2, (int64_t)k2);
+            a.xor_(asmrd1, asmrd2);
+        } else {
+            a.mov(asmrd1, asmrl);
+            a.bswap(asmrd1);
+            a.add(asmrd1, (int64_t)k1);
+            a.ror(asmrd1, rot);
+            a.xor_(asmrd1, asmrl);
+        }
+        break;
     }
 
     emit_poly_frame_restore(a, pf);

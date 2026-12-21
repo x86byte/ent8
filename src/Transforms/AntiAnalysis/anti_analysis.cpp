@@ -54,16 +54,33 @@ bool obfuscator::polymorphic_instruction(vector<obfuscator::function_t>::iterato
         if (!asmrd.isGpq()) continue;
         uint64_t magic = ent8_rand64();
         uint64_t mask = ent8_rand64();
+        uint8_t rot = (uint8_t)(1u + (ent8_rand32() % 61u));
+        int32_t m_odd = (int32_t)((ent8_rand32() & 0x3FFFFEu) | 0x10001u);
         auto& ch = acquire_code_holder();
         x86::Assembler a(&ch);
         PolyFrameState pf = emit_poly_frame_save(a, {asmrd});
-        a.mov(asmrd, (int64_t)magic);
-        a.xor_(asmrd, (int64_t)(magic ^ mask));
-        a.not_(asmrd);
-        a.add(asmrd, (int64_t)1);
-        a.xor_(asmrd, asmrd);
-        a.add(asmrd, (int64_t)2);
-        a.sub(asmrd, (int64_t)1);
+        switch (ent8_rand32() % 3u) {
+        case 0u:
+            a.mov(asmrd, (int64_t)magic);
+            a.xor_(asmrd, (int64_t)(magic ^ mask));
+            a.ror(asmrd, rot);
+            a.not_(asmrd);
+            a.add(asmrd, (int64_t)((int32_t)mask));
+            break;
+        case 1u:
+            a.mov(asmrd, (int64_t)magic);
+            a.imul(asmrd, asmrd, m_odd);
+            a.bswap(asmrd);
+            a.xor_(asmrd, (int64_t)mask);
+            break;
+        default:
+            a.mov(asmrd, (int64_t)mask);
+            a.add(asmrd, (int64_t)((int32_t)(magic & 0x3FFFFFu)));
+            a.rol(asmrd, rot);
+            a.neg(asmrd);
+            a.xor_(asmrd, (int64_t)(magic & 0x7FFFFFFFu));
+            break;
+        }
         emit_poly_frame_restore(a, pf);
         size_t sz = ch.textSection()->buffer().size();
         if (sz == 0 || sz > 160) continue;
@@ -93,13 +110,31 @@ bool obfuscator::inject_garbage_junk(vector<obfuscator::function_t>::iterator& f
         if (!asmrd.isValid()) continue;
         if (!asmrd.isGpq()) continue;
         uint64_t val1 = ent8_rand64();
+        int32_t k = (int32_t)((ent8_rand32() & 0x3FFFFEu) + 1u);
+        uint8_t rot = (uint8_t)(1u + (ent8_rand32() % 61u));
         auto& ch = acquire_code_holder();
         x86::Assembler a(&ch);
         PolyFrameState pf = emit_poly_frame_save(a, {asmrd});
-        a.mov(asmrd, (int64_t)val1);
-        a.add(asmrd, (int64_t)1);
-        a.not_(asmrd);
-        a.sub(asmrd, (int64_t)1);
+        switch (ent8_rand32() % 3u) {
+        case 0u:
+            a.mov(asmrd, (int64_t)val1);
+            a.rol(asmrd, rot);
+            a.xor_(asmrd, (int64_t)k);
+            a.neg(asmrd);
+            break;
+        case 1u:
+            a.mov(asmrd, (int64_t)val1);
+            a.bswap(asmrd);
+            a.add(asmrd, (int64_t)k);
+            a.xor_(asmrd, (int64_t)(k ^ 0x5A3C));
+            break;
+        default:
+            a.mov(asmrd, (int64_t)val1);
+            a.imul(asmrd, asmrd, (int32_t)(k | 1));
+            a.shr(asmrd, (uint8_t)(1u + (rot % 15u)));
+            a.not_(asmrd);
+            break;
+        }
         emit_poly_frame_restore(a, pf);
         size_t sz = ch.textSection()->buffer().size();
         if (sz == 0 || sz > 120) continue;

@@ -13,9 +13,17 @@ bool obfuscator::mangle_push(vector<function_t>::iterator& func, vector<instruct
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    // Use LEA to adjust RSP without clobbering RFLAGS (PUSH never modifies flags).
-    a.lea(x86::rsp, x86::ptr(x86::rsp, -8));
-    a.mov(x86::ptr(x86::rsp), r);
+    // Use LEA to adjust RSP without clobbering RFLAGS (PUSH never modifies flags),
+    // and always decrement RSP before storing so Windows APC/SEH never touches red-zone memory.
+    if ((ent8_rand32() & 1u) == 0u) {
+        a.lea(x86::rsp, x86::ptr(x86::rsp, -8));
+        a.mov(x86::ptr(x86::rsp), r);
+    } else {
+        const int32_t pad = (int32_t)(((ent8_rand32() % 4u) + 1u) * 8u);
+        a.lea(x86::rsp, x86::ptr(x86::rsp, -(8 + pad)));
+        a.mov(x86::ptr(x86::rsp, pad), r);
+        a.lea(x86::rsp, x86::ptr(x86::rsp, pad));
+    }
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0) return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
@@ -47,9 +55,17 @@ bool obfuscator::mangle_pop(vector<function_t>::iterator& func, vector<instructi
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    // Use LEA to adjust RSP without clobbering RFLAGS (POP never modifies flags).
-    a.mov(r, x86::ptr(x86::rsp));
-    a.lea(x86::rsp, x86::ptr(x86::rsp, 8));
+    // Use LEA to adjust RSP without clobbering RFLAGS (POP never modifies flags),
+    // keeping all reads strictly at or above current RSP.
+    if ((ent8_rand32() & 1u) == 0u) {
+        a.mov(r, x86::ptr(x86::rsp));
+        a.lea(x86::rsp, x86::ptr(x86::rsp, 8));
+    } else {
+        const int32_t pad = (int32_t)(((ent8_rand32() % 4u) + 1u) * 8u);
+        a.lea(x86::rsp, x86::ptr(x86::rsp, -pad));
+        a.mov(r, x86::ptr(x86::rsp, pad));
+        a.lea(x86::rsp, x86::ptr(x86::rsp, pad + 8));
+    }
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0) return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);

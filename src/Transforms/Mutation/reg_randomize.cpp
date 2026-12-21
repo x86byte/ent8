@@ -44,12 +44,17 @@ bool obfuscator::randomize_register_usage(vector<obfuscator::function_t>::iterat
         if (dst.id() == x86::rsp.id() || src.id() == x86::rsp.id() || dst.id() == src.id()) continue;
 
         x86::Gp alt64;
+        x86::Gp alt64_2;
         int start_pick = (int)(ent8_rand32() % 7u);
         for (int k = 0; k < 7; ++k) {
             const auto& cand = alt_pool[(start_pick + k) % 7];
             if (cand.id() != dst.id() && cand.id() != src.id()) {
-                alt64 = cand;
-                break;
+                if (!alt64.isValid())
+                    alt64 = cand;
+                else if (!alt64_2.isValid() && cand.id() != alt64.id()) {
+                    alt64_2 = cand;
+                    break;
+                }
             }
         }
         if (!alt64.isValid()) continue;
@@ -58,37 +63,60 @@ bool obfuscator::randomize_register_usage(vector<obfuscator::function_t>::iterat
         x86::Gp d_reg = is64 ? static_cast<x86::Gp>(dst.r64()) : static_cast<x86::Gp>(dst.r32());
         x86::Gp s_reg = is64 ? static_cast<x86::Gp>(src.r64()) : static_cast<x86::Gp>(src.r32());
         x86::Gp a_reg = is64 ? static_cast<x86::Gp>(alt64.r64()) : static_cast<x86::Gp>(alt64.r32());
+        x86::Gp op_src = a_reg;
 
         auto& ch = acquire_code_holder();
         x86::Assembler a(&ch);
-        a.push(alt64);
-        a.mov(a_reg, s_reg);
+        const uint32_t vmode = alt64_2.isValid() ? (ent8_rand32() % 3u) : (ent8_rand32() % 2u);
+        if (vmode == 0u) {
+            a.push(alt64);
+            a.mov(a_reg, s_reg);
+        } else if (vmode == 1u) {
+            a.lea(x86::rsp, x86::ptr(x86::rsp, -8));
+            a.mov(x86::ptr(x86::rsp), alt64);
+            a.mov(a_reg, s_reg);
+        } else {
+            x86::Gp a2_reg = is64 ? static_cast<x86::Gp>(alt64_2.r64()) : static_cast<x86::Gp>(alt64_2.r32());
+            a.push(alt64);
+            a.push(alt64_2);
+            a.mov(a_reg, s_reg);
+            a.mov(a2_reg, a_reg);
+            op_src = a2_reg;
+        }
         switch (mn) {
         case ZYDIS_MNEMONIC_ADD:
-            a.add(d_reg, a_reg);
+            a.add(d_reg, op_src);
             break;
         case ZYDIS_MNEMONIC_SUB:
-            a.sub(d_reg, a_reg);
+            a.sub(d_reg, op_src);
             break;
         case ZYDIS_MNEMONIC_XOR:
-            a.xor_(d_reg, a_reg);
+            a.xor_(d_reg, op_src);
             break;
         case ZYDIS_MNEMONIC_AND:
-            a.and_(d_reg, a_reg);
+            a.and_(d_reg, op_src);
             break;
         case ZYDIS_MNEMONIC_OR:
-            a.or_(d_reg, a_reg);
+            a.or_(d_reg, op_src);
             break;
         case ZYDIS_MNEMONIC_CMP:
-            a.cmp(d_reg, a_reg);
+            a.cmp(d_reg, op_src);
             break;
         case ZYDIS_MNEMONIC_TEST:
-            a.test(d_reg, a_reg);
+            a.test(d_reg, op_src);
             break;
         default:
             break;
         }
-        a.pop(alt64);
+        if (vmode == 0u) {
+            a.pop(alt64);
+        } else if (vmode == 1u) {
+            a.mov(alt64, x86::ptr(x86::rsp));
+            a.lea(x86::rsp, x86::ptr(x86::rsp, 8));
+        } else {
+            a.pop(alt64_2);
+            a.pop(alt64);
+        }
 
         size_t sz = ch.textSection()->buffer().size();
         if (sz == 0) continue;

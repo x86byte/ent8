@@ -72,8 +72,10 @@ ZydisRegister RegSet::idx_to_reg64(int idx) {
 
 ZydisRegister RegSet::first64(bool skip_rsp) const {
     for (int i = 0; i < 16; i++) {
-        if (!(bits >> i & 1)) continue;
-        if (skip_rsp && i == 4) continue;
+        if (!(bits >> i & 1))
+            continue;
+        if (skip_rsp && i == 4)
+            continue;
         return idx_to_reg64(i);
     }
     return ZYDIS_REGISTER_NONE;
@@ -82,8 +84,10 @@ ZydisRegister RegSet::first64(bool skip_rsp) const {
 vector<ZydisRegister> RegSet::all64(bool skip_rsp) const {
     vector<ZydisRegister> out;
     for (int i = 0; i < 16; i++) {
-        if (!(bits >> i & 1)) continue;
-        if (skip_rsp && i == 4) continue;
+        if (!(bits >> i & 1))
+            continue;
+        if (skip_rsp && i == 4)
+            continue;
         out.push_back(idx_to_reg64(i));
     }
     return out;
@@ -190,14 +194,18 @@ static void compute_use_def(const ZydisDecodedInstruction& instr, const ZydisDec
         if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
             bool reads = (op.actions & ZYDIS_OPERAND_ACTION_READ) || (op.actions & ZYDIS_OPERAND_ACTION_CONDREAD);
             bool writes = (op.actions & ZYDIS_OPERAND_ACTION_WRITE) || (op.actions & ZYDIS_OPERAND_ACTION_CONDWRITE);
-            if (reads && !def_out.contains(op.reg.value)) use_out.add(op.reg.value);
-            if (writes) def_out.add(op.reg.value);
+            if (reads && !def_out.contains(op.reg.value))
+                use_out.add(op.reg.value);
+            if (writes)
+                def_out.add(op.reg.value);
         } else if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
             ZydisRegister base = op.mem.base, idx = op.mem.index;
             if (base != ZYDIS_REGISTER_NONE && base != ZYDIS_REGISTER_RIP)
-                if (!def_out.contains(base)) use_out.add(base);
+                if (!def_out.contains(base))
+                    use_out.add(base);
             if (idx != ZYDIS_REGISTER_NONE)
-                if (!def_out.contains(idx)) use_out.add(idx);
+                if (!def_out.contains(idx))
+                    use_out.add(idx);
         }
     }
 }
@@ -208,7 +216,8 @@ static inline const ZydisDecoder* get_tl_decoder() {
     thread_local ZydisDecoder tl_dec{};
     thread_local bool tl_init = false;
     if (!tl_init) {
-        if (!ZYAN_SUCCESS(ZydisDecoderInit(&tl_dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64))) return nullptr;
+        if (!ZYAN_SUCCESS(ZydisDecoderInit(&tl_dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)))
+            return nullptr;
         tl_init = true;
     }
     return &tl_dec;
@@ -243,7 +252,8 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
             ZydisDecoderContext ctx;
             RawInstr ri{};
             ri.rva = base_rva + offset;
-            if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(dec, &ctx, code + offset, size - offset, &ri.info))) break;
+            if (!ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(dec, &ctx, code + offset, size - offset, &ri.info)))
+                break;
             if (ri.info.operand_count > 0) {
                 ZydisDecoderDecodeOperands(dec, &ctx, &ri.info, ri.ops, ri.info.operand_count);
             }
@@ -267,11 +277,13 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
     sorted_leaders.reserve(min<size_t>(raw.size() / 2u + 8u, 2048u));
     sorted_leaders.push_back(base_rva);
     for (const auto& ri : raw) {
-        if (!is_branch(ri.info.mnemonic) && !is_ret(ri.info.mnemonic)) continue;
+        if (!is_branch(ri.info.mnemonic) && !is_ret(ri.info.mnemonic))
+            continue;
         if (ri.info.operand_count > 0 && ri.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ri.ops[0].imm.is_relative) {
             ZyanU64 target = 0;
             if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ri.info, &ri.ops[0], ri.rva, &target))) {
-                if (target >= base_rva && target < base_rva + size) sorted_leaders.push_back(target);
+                if (target >= base_rva && target < base_rva + size)
+                    sorted_leaders.push_back(target);
             }
         }
         uint64_t fall = ri.rva + ri.length;
@@ -287,18 +299,21 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
     for (size_t li = 0; li < sorted_leaders.size(); li++) {
         uint64_t ldr = sorted_leaders[li];
         int raw_idx = find_raw_idx(ldr);
-        if (raw_idx < 0) continue;
+        if (raw_idx < 0)
+            continue;
         BBInfo bb;
         bb.id = (int)result.blocks.size();
         bb.start_rva = ldr;
         uint64_t next_leader = (li + 1 < sorted_leaders.size()) ? sorted_leaders[li + 1] : (base_rva + size);
         for (int ri = raw_idx; ri < (int)raw.size(); ri++) {
             const auto& r = raw[ri];
-            if (r.rva >= next_leader) break;
+            if (r.rva >= next_leader)
+                break;
             bb.instr_rvas.push_back(r.rva);
             bb.end_rva = r.rva + r.length;
         }
-        if (!bb.instr_rvas.empty()) result.blocks.push_back(move(bb));
+        if (!bb.instr_rvas.empty())
+            result.blocks.push_back(move(bb));
     }
     if (result.blocks.empty()) {
         result.error = "no blocks";
@@ -312,9 +327,11 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
     };
 
     for (auto& bb : result.blocks) {
-        if (bb.instr_rvas.empty()) continue;
+        if (bb.instr_rvas.empty())
+            continue;
         int last_idx = find_raw_idx(bb.instr_rvas.back());
-        if (last_idx < 0) continue;
+        if (last_idx < 0)
+            continue;
         const RawInstr& last = raw[last_idx];
         if (is_ret(last.info.mnemonic)) {
         } else if (is_branch(last.info.mnemonic)) {
@@ -323,16 +340,19 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
                 ZyanU64 target = 0;
                 if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&last.info, &last.ops[0], last.rva, &target))) {
                     int bid = find_block_by_rva(target);
-                    if (bid >= 0) bb.succs.push_back(bid);
+                    if (bid >= 0)
+                        bb.succs.push_back(bid);
                 }
             }
             if (is_conditional_branch(last.info.mnemonic)) {
                 int bid = find_block_by_rva(last.rva + last.length);
-                if (bid >= 0) bb.succs.push_back(bid);
+                if (bid >= 0)
+                    bb.succs.push_back(bid);
             }
         } else {
             int bid = find_block_by_rva(last.rva + last.length);
-            if (bid >= 0) bb.succs.push_back(bid);
+            if (bid >= 0)
+                bb.succs.push_back(bid);
         }
     }
     for (auto& bb : result.blocks)
@@ -346,7 +366,8 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
                 ++raw_cursor;
             if (raw_cursor >= raw.size() || raw[raw_cursor].rva != rva) {
                 int fallback = find_raw_idx(rva);
-                if (fallback < 0) continue;
+                if (fallback < 0)
+                    continue;
                 const auto& ri = raw[fallback];
                 RegSet u, d;
                 compute_use_def(ri.info, ri.ops, u, d);
@@ -404,7 +425,8 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
             const auto& succs = result.blocks[top.id].succs;
             if (top.edge_i < succs.size()) {
                 int s = succs[top.edge_i++];
-                if (s < 0 || (size_t)s >= n_bb) continue;
+                if (s < 0 || (size_t)s >= n_bb)
+                    continue;
                 if (color[s] == 0) {
                     color[s] = 1;
                     stk.push_back({s, 0});
@@ -477,7 +499,8 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
             const size_t ridx_hint = raw_pos + (size_t)i;
             int ridx =
                 (ridx_hint < raw.size() && raw[ridx_hint].rva == info->rva) ? (int)ridx_hint : find_raw_idx(info->rva);
-            if (ridx < 0) continue;
+            if (ridx < 0)
+                continue;
             const RawInstr& ri = raw[ridx];
             RegSet u, d;
             compute_use_def(ri.info, ri.ops, u, d);
@@ -510,9 +533,12 @@ FuncAnalysis analyze_function_ent8(const uint8_t* code, size_t size, uint64_t ba
     p.has_merge_points = (result.merge_count > 0);
     p.complexity = ((float)result.total_instrs + 5.f * result.loop_count) / 10.f;
     p.intensity = 5;
-    if (p.is_crypto_func) p.intensity += 2;
-    if (p.has_loops) p.intensity += 1;
-    if (result.total_instrs > 200) p.intensity -= 1;
+    if (p.is_crypto_func)
+        p.intensity += 2;
+    if (p.has_loops)
+        p.intensity += 1;
+    if (result.total_instrs > 200)
+        p.intensity -= 1;
     p.intensity = max(1, min(10, p.intensity));
     p.do_opaque_pred = (p.has_merge_points && p.intensity >= 4);
     p.do_dead_inject = true;

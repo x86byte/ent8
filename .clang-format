@@ -6,9 +6,11 @@ TabWidth: 4
 UseTab: Never
 ColumnLimit: 120
 BreakBeforeBraces: Attach
-AllowShortIfStatementsOnASingleLine: WithoutElse
+AllowShortBlocksOnASingleLine: Never
+AllowShortIfStatementsOnASingleLine: Never
 AllowShortLoopsOnASingleLine: false
 AllowShortFunctionsOnASingleLine: Inline
+NamespaceIndentation: All
 KeepEmptyLinesAtTheStartOfBlocks: false
 MaxEmptyLinesToKeep: 1
 SeparateDefinitionBlocks: Always

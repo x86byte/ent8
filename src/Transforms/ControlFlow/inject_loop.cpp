@@ -22,16 +22,21 @@ using namespace std;
 
 bool obfuscator::obfuscate_loop_instr(vector<obfuscator::function_t>::iterator& func,
                                       vector<obfuscator::instruction_t>::iterator& instruction, const InstrInfo& info) {
-    if (!info.is_loop_body) return false;
+    if (!info.is_loop_body)
+        return false;
     auto dead_list = info.dead_in.all64(true);
-    if (dead_list.empty()) return false;
+    if (dead_list.empty())
+        return false;
     ZydisRegister rd1 = dead_list[0];
     ZydisRegister rl = info.live_in.first64(true);
-    if (rl == ZYDIS_REGISTER_NONE) return false;
+    if (rl == ZYDIS_REGISTER_NONE)
+        return false;
     auto asmrd1 = resolve_reg(rd1);
     auto asmrl = resolve_reg(rl);
-    if (!asmrd1.isValid() || !asmrl.isValid()) return false;
-    if (!asmrd1.isGpq() || !asmrl.isGpq()) return false;
+    if (!asmrd1.isValid() || !asmrl.isValid())
+        return false;
+    if (!asmrd1.isGpq() || !asmrl.isGpq())
+        return false;
     int depth = max(1, info.loop_depth);
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
@@ -70,9 +75,11 @@ bool obfuscator::obfuscate_loop_instr(vector<obfuscator::function_t>::iterator& 
     emit_poly_frame_restore(a, pf);
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
-    if (ssz == 0) return false;
+    if (ssz == 0)
+        return false;
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;

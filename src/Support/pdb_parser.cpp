@@ -37,19 +37,23 @@
 using namespace std;
 
 static string find_pdb_path(PeFile* pe) {
-    if (!pe->pdb_hint().empty() && filesystem::exists(pe->pdb_hint())) return pe->pdb_hint();
+    if (!pe->pdb_hint().empty() && filesystem::exists(pe->pdb_hint()))
+        return pe->pdb_hint();
     filesystem::path ppdb = pe->path();
     ppdb.replace_extension(".pdb");
-    if (filesystem::exists(ppdb.string())) return ppdb.string();
+    if (filesystem::exists(ppdb.string()))
+        return ppdb.string();
     return "";
 }
 
 static vector<PdbReader::FuncInfo> enumerate_from_pdata(PeFile* pe) {
     vector<PdbReader::FuncInfo> functions;
     auto* txt = pe->section(".text");
-    if (!txt) return functions;
+    if (!txt)
+        return functions;
     auto* opt = &pe->nt()->OptionalHeader;
-    if (opt->NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION) return functions;
+    if (opt->NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+        return functions;
     const uint32_t pdata_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
     const uint32_t pdata_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
     const size_t img_size = pe->buffer()->size();
@@ -66,7 +70,8 @@ static vector<PdbReader::FuncInfo> enumerate_from_pdata(PeFile* pe) {
         const auto* e = reinterpret_cast<const uint32_t*>(raw_pdata + static_cast<size_t>(i) * 12u);
         const uint32_t begin_rva = e[0];
         const uint32_t end_rva = e[1];
-        if (begin_rva < txt_start || end_rva <= begin_rva || static_cast<uint64_t>(end_rva) > txt_end64) continue;
+        if (begin_rva < txt_start || end_rva <= begin_rva || static_cast<uint64_t>(end_rva) > txt_end64)
+            continue;
         PdbReader::FuncInfo fn{};
         fn.offset = begin_rva - txt_start;
         fn.code_size = end_rva - begin_rva;
@@ -76,7 +81,8 @@ static vector<PdbReader::FuncInfo> enumerate_from_pdata(PeFile* pe) {
         functions.push_back(move(fn));
     }
     sort(functions.begin(), functions.end(), [](const PdbReader::FuncInfo& a, const PdbReader::FuncInfo& b) {
-        if (a.offset != b.offset) return a.offset < b.offset;
+        if (a.offset != b.offset)
+            return a.offset < b.offset;
         return a.code_size > b.code_size;
     });
     functions.erase(
@@ -101,7 +107,8 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
     // pdata_fns is sorted ascending by offset and deduplicated.
 
     HANDLE hFile = CreateFileA(pdb_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) throw runtime_error("Failed to open PDB: " + pdb_path);
+    if (hFile == INVALID_HANDLE_VALUE)
+        throw runtime_error("Failed to open PDB: " + pdb_path);
 
     DWORD file_size = GetFileSize(hFile, nullptr);
     if (file_size == INVALID_FILE_SIZE || file_size == 0) {
@@ -157,12 +164,14 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
             const PDB::ArrayView<PDB::ModuleInfoStream::Module> modules = moduleInfoStream.GetModules();
 
             for (const PDB::ModuleInfoStream::Module& module : modules) {
-                if (!module.HasSymbolStream()) continue;
+                if (!module.HasSymbolStream())
+                    continue;
 
                 const PDB::ModuleSymbolStream moduleSymbolStream = module.CreateSymbolStream(rawPdbFile);
 
                 moduleSymbolStream.ForEachSymbol([&](const PDB::CodeView::DBI::Record* record) {
-                    if (!record) return;
+                    if (!record)
+                        return;
                     const char* name = nullptr;
                     uint16_t segment = 0u;
                     uint32_t offset = 0u;
@@ -191,7 +200,8 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                         size = record->data.S_GPROC32_ID.codeSize;
                     }
 
-                    if (!name || !name[0] || segment != text_section_index || size == 0u) return;
+                    if (!name || !name[0] || segment != text_section_index || size == 0u)
+                        return;
 
                     FuncInfo fn{};
                     fn.offset = offset;
@@ -217,19 +227,23 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
 
             for (const PDB::HashRecord& hashRecord : hashRecords) {
                 const PDB::CodeView::DBI::Record* record = publicStream.GetRecord(symbolRecordStream, hashRecord);
-                if (!record) continue;
+                if (!record)
+                    continue;
 
-                if (record->header.kind != PDB::CodeView::DBI::SymbolRecordKind::S_PUB32) continue;
+                if (record->header.kind != PDB::CodeView::DBI::SymbolRecordKind::S_PUB32)
+                    continue;
 
                 if ((PDB_AS_UNDERLYING(record->data.S_PUB32.flags) &
                      PDB_AS_UNDERLYING(PDB::CodeView::DBI::PublicSymbolFlags::Function)) == 0u)
                     continue;
 
-                if (record->data.S_PUB32.section != text_section_index) continue;
+                if (record->data.S_PUB32.section != text_section_index)
+                    continue;
                 const uint32_t offset = record->data.S_PUB32.offset;
                 auto mit = lower_bound(functions.begin(), functions.begin() + static_cast<ptrdiff_t>(mod_count), offset,
                                        [](const FuncInfo& f, uint32_t off) { return f.offset < off; });
-                if (mit != functions.begin() + static_cast<ptrdiff_t>(mod_count) && mit->offset == offset) continue;
+                if (mit != functions.begin() + static_cast<ptrdiff_t>(mod_count) && mit->offset == offset)
+                    continue;
 
                 FuncInfo fn{};
                 fn.offset = offset;
@@ -261,7 +275,8 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                                       [](uint32_t off, const FuncInfo& f) { return off < f.offset; });
                 if (it != functions.begin()) {
                     const auto& prev = *(it - 1);
-                    if (prev.offset == pf.offset) continue;
+                    if (prev.offset == pf.offset)
+                        continue;
                     if (prev.code_size > 0 &&
                         static_cast<uint64_t>(pf.offset) <
                             static_cast<uint64_t>(prev.offset) + static_cast<uint64_t>(prev.code_size))

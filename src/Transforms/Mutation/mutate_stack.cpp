@@ -20,13 +20,17 @@
 using namespace std;
 
 bool obfuscator::mangle_push(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->runtime_address == 0 || ins->is_first_instruction) return false;
+    if (ins->runtime_address == 0 || ins->is_first_instruction)
+        return false;
     const auto& op0 = ins->zyinstr->operands[0];
-    if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op0.size != 64) return false;
+    if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op0.size != 64)
+        return false;
     ZydisRegister r64 = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op0.reg.value);
-    if (r64 == ZYDIS_REGISTER_RSP) return false;
+    if (r64 == ZYDIS_REGISTER_RSP)
+        return false;
     auto r = resolve_reg(r64);
-    if (!r.isValid() || !r.isGpq()) return false;
+    if (!r.isValid() || !r.isGpq())
+        return false;
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
@@ -42,9 +46,11 @@ bool obfuscator::mangle_push(vector<function_t>::iterator& func, vector<instruct
         a.lea(x86::rsp, x86::ptr(x86::rsp, pad));
     }
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0) return false;
+    if (sz == 0)
+        return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
 
     int orig_id = ins->inst_id;
     int orig_bid = ins->block_id;
@@ -62,13 +68,17 @@ bool obfuscator::mangle_push(vector<function_t>::iterator& func, vector<instruct
 }
 
 bool obfuscator::mangle_pop(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->runtime_address == 0 || ins->is_first_instruction) return false;
+    if (ins->runtime_address == 0 || ins->is_first_instruction)
+        return false;
     const auto& op0 = ins->zyinstr->operands[0];
-    if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op0.size != 64) return false;
+    if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op0.size != 64)
+        return false;
     ZydisRegister r64 = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op0.reg.value);
-    if (r64 == ZYDIS_REGISTER_RSP) return false;
+    if (r64 == ZYDIS_REGISTER_RSP)
+        return false;
     auto r = resolve_reg(r64);
-    if (!r.isValid() || !r.isGpq()) return false;
+    if (!r.isValid() || !r.isGpq())
+        return false;
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
@@ -84,9 +94,11 @@ bool obfuscator::mangle_pop(vector<function_t>::iterator& func, vector<instructi
         a.lea(x86::rsp, x86::ptr(x86::rsp, pad + 8));
     }
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0) return false;
+    if (sz == 0)
+        return false;
     auto jit = this->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
 
     int orig_id = ins->inst_id;
     int orig_bid = ins->block_id;

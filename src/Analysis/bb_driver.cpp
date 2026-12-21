@@ -25,15 +25,20 @@ FuncBlockView obfuscator::build_block_view(int func_id) {
     FuncBlockView view;
     const function_t* fn_ptr = nullptr;
     size_t fidx = find_func_idx(func_id);
-    if (fidx < functions.size()) fn_ptr = &functions[fidx];
-    if (!fn_ptr || fn_ptr->has_jumptables) return view;
+    if (fidx < functions.size())
+        fn_ptr = &functions[fidx];
+    if (!fn_ptr || fn_ptr->has_jumptables)
+        return view;
     const function_t& fn = *fn_ptr;
     const int n = (int)fn.instructions.size();
-    if (n == 0) return view;
+    if (n == 0)
+        return view;
     const FuncAnalysis* fa_ptr = get_active_fa(func_id);
-    if (!fa_ptr) return view;
+    if (!fa_ptr)
+        return view;
     const FuncAnalysis& fa = *fa_ptr;
-    if (!fa.valid || fa.blocks.empty()) return view;
+    if (!fa.valid || fa.blocks.empty())
+        return view;
     const uint64_t buf_base = (uint64_t)pe->buffer()->data();
     unordered_map<uint64_t, int> ra_to_slot;
     ra_to_slot.reserve(n);
@@ -43,9 +48,11 @@ FuncBlockView obfuscator::build_block_view(int func_id) {
     sorted_starts.reserve(fa.blocks.size());
     for (const auto& bb : fa.blocks) {
         uint64_t va = buf_base + bb.start_rva;
-        if (ra_to_slot.count(va)) sorted_starts.push_back({va, bb.id});
+        if (ra_to_slot.count(va))
+            sorted_starts.push_back({va, bb.id});
     }
-    if (sorted_starts.empty()) return view;
+    if (sorted_starts.empty())
+        return view;
     sort(sorted_starts.begin(), sorted_starts.end());
     unordered_map<int, const BBInfo*> bbid_to_info;
     for (const auto& bb : fa.blocks)
@@ -63,7 +70,8 @@ FuncBlockView obfuscator::build_block_view(int func_id) {
         } else {
             last_slot = n - 1;
         }
-        if (last_slot < first_slot) last_slot = first_slot;
+        if (last_slot < first_slot)
+            last_slot = first_slot;
         const BBInfo* bb = bbid_to_info.count(bid) ? bbid_to_info.at(bid) : nullptr;
         RegSet live_in, live_out, dead_entry;
         if (bb) {

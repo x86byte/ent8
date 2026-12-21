@@ -25,7 +25,8 @@
 extern FILE* g_logfile;
 
 static inline void dbg_log(const char* fmt, ...) {
-    if (!g_logfile) return;
+    if (!g_logfile)
+        return;
     va_list args;
     va_start(args, fmt);
     vfprintf(g_logfile, fmt, args);
@@ -57,13 +58,18 @@ static inline x86::Gp resolve_reg(ZydisRegister zy) {
                                            x86::rsi, x86::rdi, x86::r8,  x86::r9,  x86::r10, x86::r11,
                                            x86::r12, x86::r13, x86::r14, x86::r15};
     auto enc = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, zy);
-    if (enc < ZYDIS_REGISTER_RAX || enc > ZYDIS_REGISTER_R15) return x86::Gp();
+    if (enc < ZYDIS_REGISTER_RAX || enc > ZYDIS_REGISTER_R15)
+        return x86::Gp();
     int id = (int)enc - (int)ZYDIS_REGISTER_RAX;
     auto base = base64[id];
-    if (zy >= ZYDIS_REGISTER_AH && zy <= ZYDIS_REGISTER_BH) return base.r8Hi();
-    if (zy >= ZYDIS_REGISTER_AL && zy <= ZYDIS_REGISTER_R15B) return base.r8Lo();
-    if (zy >= ZYDIS_REGISTER_AX && zy <= ZYDIS_REGISTER_R15W) return base.r16();
-    if (zy >= ZYDIS_REGISTER_EAX && zy <= ZYDIS_REGISTER_R15D) return base.r32();
+    if (zy >= ZYDIS_REGISTER_AH && zy <= ZYDIS_REGISTER_BH)
+        return base.r8Hi();
+    if (zy >= ZYDIS_REGISTER_AL && zy <= ZYDIS_REGISTER_R15B)
+        return base.r8Lo();
+    if (zy >= ZYDIS_REGISTER_AX && zy <= ZYDIS_REGISTER_R15W)
+        return base.r16();
+    if (zy >= ZYDIS_REGISTER_EAX && zy <= ZYDIS_REGISTER_R15D)
+        return base.r32();
     return base;
 }
 
@@ -81,8 +87,10 @@ struct PolyFrameState {
 static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer_list<x86::Gp> regs) {
     PolyFrameState st;
     for (const auto& r : regs) {
-        if (st.count >= PolyFrameState::kMaxRegs) break;
-        if (!r.isValid() || !r.isGpq() || r.id() == x86::rsp.id()) continue;
+        if (st.count >= PolyFrameState::kMaxRegs)
+            break;
+        if (!r.isValid() || !r.isGpq() || r.id() == x86::rsp.id())
+            continue;
         bool dup = false;
         for (uint8_t k = 0; k < st.count; ++k) {
             if (st.order[k].id() == r.id()) {
@@ -90,7 +98,8 @@ static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer
                 break;
             }
         }
-        if (!dup) st.order[st.count++] = r;
+        if (!dup)
+            st.order[st.count++] = r;
     }
 
     const uint8_t n = st.count;
@@ -201,7 +210,8 @@ class obfuscator {
         SmallBytes() noexcept = default;
 
         ~SmallBytes() {
-            if (cap_ > kInlineCap && st_.heap_buf) delete[] st_.heap_buf;
+            if (cap_ > kInlineCap && st_.heap_buf)
+                delete[] st_.heap_buf;
         }
 
         SmallBytes(const SmallBytes& o) { assign(o.data(), o.sz_); }
@@ -213,19 +223,23 @@ class obfuscator {
                 o.cap_ = kInlineCap;
                 o.sz_ = 0;
             } else {
-                if (sz_) memcpy(st_.inline_buf, o.st_.inline_buf, sz_);
+                if (sz_)
+                    memcpy(st_.inline_buf, o.st_.inline_buf, sz_);
                 o.sz_ = 0;
             }
         }
 
         SmallBytes& operator=(const SmallBytes& o) {
-            if (this != &o) assign(o.data(), o.sz_);
+            if (this != &o)
+                assign(o.data(), o.sz_);
             return *this;
         }
 
         SmallBytes& operator=(SmallBytes&& o) noexcept {
-            if (this == &o) return *this;
-            if (cap_ > kInlineCap && st_.heap_buf) delete[] st_.heap_buf;
+            if (this == &o)
+                return *this;
+            if (cap_ > kInlineCap && st_.heap_buf)
+                delete[] st_.heap_buf;
             sz_ = o.sz_;
             cap_ = o.cap_;
             if (cap_ > kInlineCap) {
@@ -234,7 +248,8 @@ class obfuscator {
                 o.cap_ = kInlineCap;
                 o.sz_ = 0;
             } else {
-                if (sz_) memcpy(st_.inline_buf, o.st_.inline_buf, sz_);
+                if (sz_)
+                    memcpy(st_.inline_buf, o.st_.inline_buf, sz_);
                 o.sz_ = 0;
             }
             return *this;
@@ -256,14 +271,17 @@ class obfuscator {
 
         void resize(size_t n) {
             if (n <= cap_) {
-                if (n > sz_) memset(data() + sz_, 0, n - sz_);
+                if (n > sz_)
+                    memset(data() + sz_, 0, n - sz_);
                 sz_ = (uint32_t)n;
                 return;
             }
             uint8_t* p = new uint8_t[n];
-            if (sz_) memcpy(p, data(), sz_);
+            if (sz_)
+                memcpy(p, data(), sz_);
             memset(p + sz_, 0, n - sz_);
-            if (cap_ > kInlineCap && st_.heap_buf) delete[] st_.heap_buf;
+            if (cap_ > kInlineCap && st_.heap_buf)
+                delete[] st_.heap_buf;
             st_.heap_buf = p;
             cap_ = (uint32_t)n;
             sz_ = (uint32_t)n;
@@ -275,13 +293,15 @@ class obfuscator {
                 return;
             }
             if (n <= cap_) {
-                if (b != data()) memmove(data(), b, n);
+                if (b != data())
+                    memmove(data(), b, n);
                 sz_ = (uint32_t)n;
                 return;
             }
             uint8_t* p = new uint8_t[n];
             memcpy(p, b, n);
-            if (cap_ > kInlineCap && st_.heap_buf) delete[] st_.heap_buf;
+            if (cap_ > kInlineCap && st_.heap_buf)
+                delete[] st_.heap_buf;
             st_.heap_buf = p;
             cap_ = (uint32_t)n;
             sz_ = (uint32_t)n;

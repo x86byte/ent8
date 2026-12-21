@@ -33,12 +33,14 @@ struct RegSet {
 
     void add(ZydisRegister r) {
         int i = reg_to_idx(r);
-        if (i >= 0) bits |= (1u << i);
+        if (i >= 0)
+            bits |= (1u << i);
     }
 
     void remove(ZydisRegister r) {
         int i = reg_to_idx(r);
-        if (i >= 0) bits &= ~(1u << i);
+        if (i >= 0)
+            bits &= ~(1u << i);
     }
 
     bool contains(ZydisRegister r) const {

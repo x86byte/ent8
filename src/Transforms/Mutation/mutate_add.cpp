@@ -39,22 +39,27 @@ static bool flags_may_be_read_after(const vector<obfuscator::instruction_t>& ins
 
 bool obfuscator::mangle_add(vector<obfuscator::function_t>::iterator& function,
                             vector<obfuscator::instruction_t>::iterator& instruction) {
-    if (instruction->is_first_instruction || instruction->has_relative) return false;
-    if (flags_may_be_read_after(function->instructions, instruction)) return false;
+    if (instruction->is_first_instruction || instruction->has_relative)
+        return false;
+    if (flags_may_be_read_after(function->instructions, instruction))
+        return false;
 
     const auto& op0 = instruction->zyinstr->operands[0];
     const auto& op1 = instruction->zyinstr->operands[1];
-    if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
+    if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER)
+        return false;
 
     auto first = resolve_reg(op0.reg.value);
-    if (!first.isValid() || first.id() == x86::rsp.id()) return false;
+    if (!first.isValid() || first.id() == x86::rsp.id())
+        return false;
 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
 
     if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op0.size == op1.size && (op0.size == 32 || op0.size == 64)) {
         auto second = resolve_reg(op1.reg.value);
-        if (!second.isValid() || second.id() == x86::rsp.id() || first.id() == second.id()) return false;
+        if (!second.isValid() || second.id() == x86::rsp.id() || first.id() == second.id())
+            return false;
         const uint32_t v = ent8_rand32() % 3u;
         if (v == 0u) {
             if (op0.size == 64) {
@@ -86,7 +91,8 @@ bool obfuscator::mangle_add(vector<obfuscator::function_t>::iterator& function,
         }
     } else if (op1.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && (op0.size == 32 || op0.size == 64)) {
         int64_t imm = op1.imm.is_signed ? op1.imm.value.s : (int64_t)op1.imm.value.u;
-        if (imm < INT32_MIN / 4 || imm > INT32_MAX / 4) return false;
+        if (imm < INT32_MIN / 4 || imm > INT32_MAX / 4)
+            return false;
         const uint32_t v = ent8_rand32() % 4u;
         int32_t k = (int32_t)((ent8_rand32() % 0x0FFFFFFFu) + 0x135u);
         int32_t rest = (int32_t)imm - k;
@@ -131,9 +137,11 @@ bool obfuscator::mangle_add(vector<obfuscator::function_t>::iterator& function,
 
     const uint8_t* sb = ch.textSection()->buffer().data();
     size_t ssz = ch.textSection()->buffer().size();
-    if (ssz == 0) return false;
+    if (ssz == 0)
+        return false;
     auto jit = this->disassemble_blob(sb, (uint32_t)ssz);
-    if (jit.empty()) return false;
+    if (jit.empty())
+        return false;
 
     int orig_id = instruction->inst_id;
     int orig_bid = instruction->block_id;

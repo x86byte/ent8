@@ -64,7 +64,8 @@ static obfuscator::instruction_t make_inter_chain_barrier(int fid, int bid, cons
 }
 
 bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& func_iter, const FuncAnalysis* fa) {
-    if (!fa || fa->blocks.size() < 3 || func_iter->instructions.empty()) return false;
+    if (!fa || fa->blocks.size() < 3 || func_iter->instructions.empty())
+        return false;
 
     const uint64_t buf_base = (uint64_t)pe->buffer()->data();
     const int n_blocks = (int)fa->blocks.size();
@@ -78,9 +79,11 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
         int bid = ins.block_id;
         if (bid < 0 && ins.runtime_address > 0) {
             const InstrInfo* ii = fa->get(ins.runtime_address - buf_base);
-            if (ii && ii->block_id >= 0 && ii->block_id < n_blocks) bid = ii->block_id;
+            if (ii && ii->block_id >= 0 && ii->block_id < n_blocks)
+                bid = ii->block_id;
         }
-        if (bid < 0 || bid >= n_blocks) bid = last_bid;
+        if (bid < 0 || bid >= n_blocks)
+            bid = last_bid;
         instr_block[i] = bid;
         last_bid = bid;
     }
@@ -93,7 +96,8 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
         for (size_t i = 1; i < instr_block.size(); ++i) {
             int cur_b = instr_block[i];
             if (cur_b != prev_b) {
-                if (finished_block[cur_b]) return false;
+                if (finished_block[cur_b])
+                    return false;
                 finished_block[prev_b] = true;
                 prev_b = cur_b;
             }
@@ -104,24 +108,29 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
     vector<pair<uint32_t, uint32_t>> block_span(n_blocks, {UINT32_MAX, 0u});
     for (size_t i = 0; i < old_instrs.size(); ++i) {
         int bid = instr_block[i];
-        if (block_span[bid].first == UINT32_MAX) block_span[bid].first = (uint32_t)i;
+        if (block_span[bid].first == UINT32_MAX)
+            block_span[bid].first = (uint32_t)i;
         block_span[bid].second = (uint32_t)i + 1u;
     }
 
     vector<int> fallthrough(n_blocks, -1);
     for (int bid = 0; bid < n_blocks; ++bid) {
-        if (block_span[bid].first == UINT32_MAX) continue;
+        if (block_span[bid].first == UINT32_MAX)
+            continue;
         uint32_t lslot = block_span[bid].second - 1u;
-        if (never_falls_through(old_instrs[lslot])) continue;
+        if (never_falls_through(old_instrs[lslot]))
+            continue;
         if (lslot + 1u < (uint32_t)old_instrs.size()) {
             int next_bid = instr_block[lslot + 1u];
-            if (next_bid != bid) fallthrough[bid] = next_bid;
+            if (next_bid != bid)
+                fallthrough[bid] = next_bid;
         }
     }
 
     vector<bool> is_ft_succ(n_blocks, false);
     for (int bid = 0; bid < n_blocks; ++bid) {
-        if (fallthrough[bid] >= 0) is_ft_succ[fallthrough[bid]] = true;
+        if (fallthrough[bid] >= 0)
+            is_ft_succ[fallthrough[bid]] = true;
     }
 
     vector<vector<int>> chains;
@@ -146,20 +155,24 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
 
     vector<int> roots;
     for (int bid = 0; bid < n_blocks; ++bid) {
-        if (!placed[bid] && !is_ft_succ[bid] && block_span[bid].first != UINT32_MAX) roots.push_back(bid);
+        if (!placed[bid] && !is_ft_succ[bid] && block_span[bid].first != UINT32_MAX)
+            roots.push_back(bid);
     }
     shuffle(roots.begin(), roots.end(), rng);
     for (int root : roots) {
-        if (!placed[root]) chains.push_back(build_chain(root));
+        if (!placed[root])
+            chains.push_back(build_chain(root));
     }
 
     vector<int> leftover;
     for (int bid = 0; bid < n_blocks; ++bid) {
-        if (!placed[bid] && block_span[bid].first != UINT32_MAX) leftover.push_back(bid);
+        if (!placed[bid] && block_span[bid].first != UINT32_MAX)
+            leftover.push_back(bid);
     }
     shuffle(leftover.begin(), leftover.end(), rng);
     for (int bid : leftover) {
-        if (!placed[bid]) chains.push_back(build_chain(bid));
+        if (!placed[bid])
+            chains.push_back(build_chain(bid));
     }
 
     // If any non-final chain's tail block does not end in an unconditional transfer
@@ -170,7 +183,8 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
         int tail_bid = chains[ci].back();
         if (block_span[tail_bid].first != UINT32_MAX &&
             !never_falls_through(old_instrs[block_span[tail_bid].second - 1u])) {
-            if (pinned_tail_idx != -1) return false;
+            if (pinned_tail_idx != -1)
+                return false;
             pinned_tail_idx = (int)ci;
         }
     }
@@ -180,9 +194,11 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
     }
 
     size_t shuf_end = (pinned_tail_idx != -1) ? (chains.size() - 1) : chains.size();
-    if (shuf_end > 2) shuffle(chains.begin() + 1, chains.begin() + shuf_end, rng);
+    if (shuf_end > 2)
+        shuffle(chains.begin() + 1, chains.begin() + shuf_end, rng);
 
-    if (chains.size() <= 1) return false;
+    if (chains.size() <= 1)
+        return false;
 
     vector<instruction_t> new_instrs;
     new_instrs.reserve(old_instrs.size() + chains.size());
@@ -190,7 +206,8 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
         int tail_bid = chains[ci].back();
         for (int bid : chains[ci]) {
             const auto sp = block_span[bid];
-            if (sp.first == UINT32_MAX) continue;
+            if (sp.first == UINT32_MAX)
+                continue;
             for (uint32_t p = sp.first; p < sp.second; ++p)
                 new_instrs.push_back(move(old_instrs[p]));
         }

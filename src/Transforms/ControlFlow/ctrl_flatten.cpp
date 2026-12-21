@@ -41,18 +41,21 @@ static uint32_t modinv32(uint32_t m) {
 }
 
 static vector<uint8_t> enc_push(int i) {
-    if (i < 8) return {(uint8_t)(0x50 + i)};
+    if (i < 8)
+        return {(uint8_t)(0x50 + i)};
     return {0x41, (uint8_t)(0x50 + i - 8)};
 }
 
 static vector<uint8_t> enc_pop(int i) {
-    if (i < 8) return {(uint8_t)(0x58 + i)};
+    if (i < 8)
+        return {(uint8_t)(0x58 + i)};
     return {0x41, (uint8_t)(0x58 + i - 8)};
 }
 
 static vector<uint8_t> enc_mov32(int i, uint32_t v) {
     vector<uint8_t> o;
-    if (i >= 8) o.push_back(0x41);
+    if (i >= 8)
+        o.push_back(0x41);
     o.push_back((uint8_t)(0xB8 + (i & 7)));
     o.push_back((uint8_t)(v));
     o.push_back((uint8_t)(v >> 8));
@@ -63,7 +66,8 @@ static vector<uint8_t> enc_mov32(int i, uint32_t v) {
 
 static vector<uint8_t> enc_cmp32(int i, uint32_t v) {
     vector<uint8_t> o;
-    if (i >= 8) o.push_back(0x41);
+    if (i >= 8)
+        o.push_back(0x41);
     o.push_back(0x81);
     o.push_back((uint8_t)(0xF8 + (i & 7)));
     o.push_back((uint8_t)(v));
@@ -75,7 +79,8 @@ static vector<uint8_t> enc_cmp32(int i, uint32_t v) {
 
 static vector<uint8_t> enc_xor32(int i, uint32_t v) {
     vector<uint8_t> o;
-    if (i >= 8) o.push_back(0x41);
+    if (i >= 8)
+        o.push_back(0x41);
     o.push_back(0x81);
     o.push_back((uint8_t)(0xF0 + (i & 7)));
     o.push_back((uint8_t)(v));
@@ -87,7 +92,8 @@ static vector<uint8_t> enc_xor32(int i, uint32_t v) {
 
 static vector<uint8_t> enc_imul32(int i, uint32_t v) {
     vector<uint8_t> o;
-    if (i >= 8) o.push_back(0x45); // REX.R | REX.B (32-bit)
+    if (i >= 8)
+        o.push_back(0x45); // REX.R | REX.B (32-bit)
     o.push_back(0x69);
     o.push_back((uint8_t)(0xC0 | ((i & 7) << 3) | (i & 7)));
     o.push_back((uint8_t)(v));
@@ -99,7 +105,8 @@ static vector<uint8_t> enc_imul32(int i, uint32_t v) {
 
 static vector<uint8_t> enc_add32(int i, uint32_t v) {
     vector<uint8_t> o;
-    if (i >= 8) o.push_back(0x41);
+    if (i >= 8)
+        o.push_back(0x41);
     o.push_back(0x81);
     o.push_back((uint8_t)(0xC0 + (i & 7)));
     o.push_back((uint8_t)(v));
@@ -111,7 +118,8 @@ static vector<uint8_t> enc_add32(int i, uint32_t v) {
 
 static vector<uint8_t> enc_sub32(int i, uint32_t v) {
     vector<uint8_t> o;
-    if (i >= 8) o.push_back(0x41);
+    if (i >= 8)
+        o.push_back(0x41);
     o.push_back(0x81);
     o.push_back((uint8_t)(0xE8 + (i & 7)));
     o.push_back((uint8_t)(v));
@@ -123,7 +131,8 @@ static vector<uint8_t> enc_sub32(int i, uint32_t v) {
 
 static vector<uint8_t> enc_ror32(int i, uint8_t r) {
     vector<uint8_t> o;
-    if (i >= 8) o.push_back(0x41);
+    if (i >= 8)
+        o.push_back(0x41);
     o.push_back(0xC1);
     o.push_back((uint8_t)(0xC8 + (i & 7)));
     o.push_back(r);
@@ -131,7 +140,8 @@ static vector<uint8_t> enc_ror32(int i, uint8_t r) {
 }
 
 bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& func) {
-    if (func->instructions.size() > 600u) return false;
+    if (func->instructions.size() > 600u)
+        return false;
 
     struct block_t {
         int block_id = -1;
@@ -151,14 +161,16 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
         vector<const ObfBlock*> ordered;
         ordered.reserve(view.blocks.size());
         for (const auto& ob : view.blocks)
-            if (ob.first_slot >= 0 && ob.first_slot < (int)n_orig) ordered.push_back(&ob);
+            if (ob.first_slot >= 0 && ob.first_slot < (int)n_orig)
+                ordered.push_back(&ob);
         sort(ordered.begin(), ordered.end(),
              [](const ObfBlock* a, const ObfBlock* b) { return a->first_slot < b->first_slot; });
         blocks.reserve(ordered.size());
         for (const auto* ob : ordered) {
             size_t lo = (size_t)ob->first_slot;
             size_t hi = min<size_t>((size_t)ob->last_slot, n_orig - 1);
-            if (lo > hi) continue;
+            if (lo > hi)
+                continue;
             block_t blk{};
             blk.block_id = block_iterator++;
             blk.start_slot = lo;
@@ -169,14 +181,16 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
         }
     }
     if (blocks.size() < 2) {
-        if (view.valid && view.blocks.size() > 128) return false;
+        if (view.valid && view.blocks.size() > 128)
+            return false;
         blocks.clear();
         block_iterator = 0;
         vector<int> block_starts;
         for (const auto& ins : func->instructions) {
             if (is_jmp_conditional(ins.zyinstr->info) ||
                 (ins.zyinstr->info.mnemonic == ZYDIS_MNEMONIC_JMP && ins.zyinstr->info.raw.imm->size == 8)) {
-                if (ins.relative.target_func_id == func->func_id) block_starts.push_back(ins.relative.target_inst_id);
+                if (ins.relative.target_func_id == func->func_id)
+                    block_starts.push_back(ins.relative.target_inst_id);
             }
         }
         size_t cur_start = 0;
@@ -206,7 +220,8 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
             }
         }
     }
-    if (blocks.size() < 2 || blocks.size() > 128) return false;
+    if (blocks.size() < 2 || blocks.size() > 128)
+        return false;
     for (auto cur = blocks.begin(); cur != blocks.end(); ++cur) {
         const auto& last = func->instructions[cur->end_slot];
         cur->next_block = cur->block_id + 1;
@@ -224,7 +239,8 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
         ZydisRegister dr = view.most_dead_reg(true);
         if (dr != ZYDIS_REGISTER_NONE) {
             int idx = RegSet::reg_to_idx(dr);
-            if (idx > 0 && idx != 4) disp_idx = idx;
+            if (idx > 0 && idx != 4)
+                disp_idx = idx;
         }
     }
 
@@ -236,16 +252,20 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
     Ent8FastRng rng{};
     const uint8_t cipher_mode = (uint8_t)(rng() & 1u);
     uint32_t k1 = rng();
-    if (k1 == 0u) k1 = 0xA5C35A3Cu;
+    if (k1 == 0u)
+        k1 = 0xA5C35A3Cu;
     uint32_t k2 = rng();
-    if (k2 == 0u) k2 = 0x3C5AA5C3u;
+    if (k2 == 0u)
+        k2 = 0x3C5AA5C3u;
     uint32_t mul = rng() | 1u;
-    if (mul == 1u) mul = 0x9E3779B1u;
+    if (mul == 1u)
+        mul = 0x9E3779B1u;
     uint32_t mul_inv = modinv32(mul);
     uint8_t rot = (uint8_t)(1u + (rng() % 31u));
 
     auto encode_state = [&](uint32_t tok) -> uint32_t {
-        if (cipher_mode == 0u) return ((rotl32(tok, rot) ^ k1) * mul) ^ k2;
+        if (cipher_mode == 0u)
+            return ((rotl32(tok, rot) ^ k1) * mul) ^ k2;
         return rotl32(((tok * mul) ^ k1) + k2, rot);
     };
 
@@ -264,7 +284,8 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
     func->instructions[0].inst_id = new_id;
     func->instructions[0].is_first_instruction = false;
     blocks[0].first_inst_id = new_id;
-    if (blocks[0].start_slot == blocks[0].end_slot) blocks[0].last_inst_id = new_id;
+    if (blocks[0].start_slot == blocks[0].end_slot)
+        blocks[0].last_inst_id = new_id;
 
     // Build dispatcher entries: all real blocks + 2..4 bogus decoy cases
     // whose tokens are never produced at runtime. Half of the decoys route
@@ -307,7 +328,8 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
     auto push_ins = [&](vector<uint8_t> bytes, int bid, int forced_id = -1) -> int {
         instruction_t ins{};
         ins.load(func->func_id, move(bytes));
-        if (forced_id != -1) ins.inst_id = forced_id;
+        if (forced_id != -1)
+            ins.inst_id = forced_id;
         ins.block_id = bid;
         ins.is_first_instruction = false;
         int id = ins.inst_id;
@@ -435,7 +457,8 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
             last_mnem == ZYDIS_MNEMONIC_INT3)
             continue;
 
-        if (cur.next_block < 0 || cur.next_block >= (int)blocks.size()) continue;
+        if (cur.next_block < 0 || cur.next_block >= (int)blocks.size())
+            continue;
 
         const int cur_bid = last_ins.block_id;
         if (is_jmp_conditional(last_ins.zyinstr->info) && cur.dst_block >= 0 && cur.dst_block < (int)blocks.size()) {

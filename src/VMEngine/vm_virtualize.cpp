@@ -7,9 +7,13 @@
 
 using namespace std;
 
-// Hardened x64 Register-Based Bytecode Virtual Machine (ent8 VM v6):
-// - 129 virtual opcodes (incl. 10 fused multi-instruction super-operators)
+// Hardened x64 Register-Based Bytecode Virtual Machine (ent8 VM v7):
+// - 130 virtual opcodes (incl. 10 fused super-operators and VM_NESTED_EXEC)
 //   randomized per site across a 256-slot opcode space
+// - 2-level sandwich nested VM execution (OUTER -> INNER -> OUTER) with fully
+//   independent inner opcode map, register permutation, cipher, dispatch, and blinding
+// - Cryptographic seal-bound key derivation for user-mode PEs: live tamper_cookie,
+//   session_salt, init_flag, and strike state are folded directly into key0 (branchless)
 // - Per-site virtual register permutation (reg_perm[16]) eliminating fixed slot offsets
 // - Per-site independent 32-bit affine-rotate immediate & displacement blinding
 //   (double-layered on top of the bytecode stream cipher)
@@ -148,6 +152,7 @@ enum VmOpKind : size_t {
     VM_SUP_CMP32_SETCC,
     VM_SUP_INC64_CMP_RI32,
     VM_SUP_LOAD64_ADD_R,
+    VM_NESTED_EXEC,
     VM_NOP_JUNK,
     VM_KEY_RATCHET,
     VM_FRAME_GUARD,
@@ -1165,214 +1170,172 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
     return false;
 }
 
-bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || ins->has_relative || ins->isjmpcall) return false;
+struct VmSite {
+    array<uint8_t, VM_OP_COUNT> op_map{};
+    array<uint8_t, 16> reg_perm{};
+    VmImmBlind imm_blind{};
+    array<bool, VM_OP_COUNT> used_ops{};
+    vector<uint8_t> plain_bc;
+    vector<uint8_t> enc_bc;
+    vector<pair<size_t, uint8_t>> ratchet_points;
+    uint8_t stream_mode = 0u;
+    uint8_t key0 = 1u;
+    uint8_t salt = 0x13u;
+    uint8_t mul = 0xB5u;
+    uint8_t mul_inv = 1u;
+    uint8_t step_xor = 0x5Au;
+    uint8_t rot_r = 1u;
+    uint8_t ratchet_rot = 1u;
+    uint8_t ratchet_xor = 1u;
+    uint32_t nop_junk_mul = 0x01000001u;
+    uint8_t dispatch_mode = 0u;
+    uint8_t disp_mask = 0u;
+};
 
-    size_t start_idx = (size_t)(ins - func->instructions.begin());
-    if (start_idx + 1 >= func->instructions.size()) return false;
-    int seq_bid = func->instructions[start_idx].block_id;
-    if (func->instructions[start_idx + 1].block_id != seq_bid) return false;
-
-    // Fast pre-check before shuffling opcode/register tables or scanning branch targets.
-    static const array<uint8_t, VM_OP_COUNT> kProbeOpMap{};
-    static const array<uint8_t, 16> kProbeRegPerm = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-    static const VmImmBlind kProbeBlind{};
-    {
-        array<bool, VM_OP_COUNT> probe_used{};
-        vector<uint8_t> probe_bc;
-        probe_bc.reserve(24);
-        if (!encode_vm_insn(func->instructions[start_idx], kProbeOpMap, kProbeRegPerm, kProbeBlind, probe_bc,
-                            probe_used))
-            return false;
-        if (!encode_vm_insn(func->instructions[start_idx + 1], kProbeOpMap, kProbeRegPerm, kProbeBlind, probe_bc,
-                            probe_used))
-            return false;
-    }
-
-    Ent8FastRng rng{};
-
+static void init_vm_site_keys(VmSite& s, Ent8FastRng& rng) {
     array<uint8_t, 256> pool{};
     iota(pool.begin(), pool.end(), 0);
     shuffle(pool.begin(), pool.end(), rng);
-    array<uint8_t, VM_OP_COUNT> op_map{};
     for (size_t i = 0; i < VM_OP_COUNT; ++i)
-        op_map[i] = pool[i];
+        s.op_map[i] = pool[i];
 
-    // Per-site virtual register permutation eliminating fixed [r14 + reg*8] slot offsets.
-    array<uint8_t, 16> reg_perm{};
-    iota(reg_perm.begin(), reg_perm.end(), 0);
-    shuffle(reg_perm.begin(), reg_perm.end(), rng);
+    iota(s.reg_perm.begin(), s.reg_perm.end(), 0);
+    shuffle(s.reg_perm.begin(), s.reg_perm.end(), rng);
 
-    // Per-site independent 32-bit bijective immediate/displacement blinding.
-    VmImmBlind imm_blind{};
-    imm_blind.k1 = rng();
-    if (imm_blind.k1 == 0u) imm_blind.k1 = 0xA5C35A3Cu;
-    imm_blind.k2 = rng();
-    if (imm_blind.k2 == 0u) imm_blind.k2 = 0x3C5AA5C3u;
-    imm_blind.mul = rng() | 1u;
-    if (imm_blind.mul == 1u) imm_blind.mul = 0x9E3779B1u;
-    imm_blind.mul_inv = vm_modinv32(imm_blind.mul);
-    imm_blind.rot = (uint8_t)(1u + (rng() % 31u));
+    s.imm_blind.k1 = rng();
+    if (s.imm_blind.k1 == 0u) s.imm_blind.k1 = 0xA5C35A3Cu;
+    s.imm_blind.k2 = rng();
+    if (s.imm_blind.k2 == 0u) s.imm_blind.k2 = 0x3C5AA5C3u;
+    s.imm_blind.mul = rng() | 1u;
+    if (s.imm_blind.mul == 1u) s.imm_blind.mul = 0x9E3779B1u;
+    s.imm_blind.mul_inv = vm_modinv32(s.imm_blind.mul);
+    s.imm_blind.rot = (uint8_t)(1u + (rng() % 31u));
 
-    // Collect 2..14 consecutive VM-compatible instructions in the same basic block,
-    // ensuring none of the interior instructions (1..count-1) are branch targets.
-    unordered_set<int> branch_targets;
-    for (const auto& other : func->instructions) {
-        if (other.has_relative && other.relative.target_inst_id != -1)
-            branch_targets.insert(other.relative.target_inst_id);
-    }
+    s.stream_mode = (uint8_t)(rng() % 4u);
+    s.key0 = (uint8_t)((rng() & 0xFFu) | 1u);
+    s.salt = (uint8_t)((rng() & 0xFFu) | 0x13u);
+    s.mul = (uint8_t)((rng() & 0xFFu) | 1u);
+    if (s.mul == 1u) s.mul = 0xB5u;
+    s.mul_inv = 1u;
+    for (int i = 0; i < 4; ++i)
+        s.mul_inv = (uint8_t)(s.mul_inv * (uint8_t)(2u - s.mul * s.mul_inv));
+    s.step_xor = (uint8_t)(((rng() & 0xFEu) | 1u) ^ 0x5Au);
+    s.rot_r = (uint8_t)(1u + (rng() % 7u));
+    s.ratchet_rot = (uint8_t)(1u + (rng() % 7u));
+    s.ratchet_xor = (uint8_t)((rng() & 0xFEu) | 1u);
+    s.nop_junk_mul = (uint32_t)(rng() | 0x01000001u);
+    s.dispatch_mode = (uint8_t)(rng() % 3u);
+    s.disp_mask = (s.dispatch_mode == 0u) ? 0u : (uint8_t)((rng() & 0xFEu) | 1u);
+}
 
-    array<bool, VM_OP_COUNT> used_ops{};
-    vector<uint8_t> plain_bc;
-    vector<pair<size_t, uint8_t>> ratchet_points;
-    size_t count = 0;
-
-    // Optional initial frame integrity check at VM entry
-    plain_bc.push_back(op_map[VM_FRAME_GUARD]);
-    used_ops[VM_FRAME_GUARD] = true;
-
-    for (size_t k = 0; k < 14 && (start_idx + k) < func->instructions.size() && plain_bc.size() < 200; ++k) {
-        const auto& cand = func->instructions[start_idx + k];
-        if (k > 0) {
-            if (cand.block_id != seq_bid) break;
-            if (branch_targets.count(cand.inst_id)) break;
-        }
+static bool encode_vm_slice(const vector<obfuscator::instruction_t>& insns, size_t lo, size_t hi, VmSite& s,
+                            Ent8FastRng& rng) {
+    for (size_t idx = lo; idx < hi && s.plain_bc.size() < 200;) {
         bool fused = false;
-        if (k + 1 < 14 && (start_idx + k + 1) < func->instructions.size()) {
-            const auto& cand1 = func->instructions[start_idx + k + 1];
-            if (cand1.block_id == seq_bid && !branch_targets.count(cand1.inst_id)) {
-                if (try_encode_superop(cand, cand1, op_map, reg_perm, imm_blind, plain_bc, used_ops)) {
-                    count += 2;
-                    ++k;
-                    fused = true;
-                }
+        if (idx + 1 < hi) {
+            if (try_encode_superop(insns[idx], insns[idx + 1], s.op_map, s.reg_perm, s.imm_blind, s.plain_bc,
+                                   s.used_ops)) {
+                idx += 2;
+                fused = true;
             }
         }
         if (!fused) {
-            if (!encode_vm_insn(cand, op_map, reg_perm, imm_blind, plain_bc, used_ops)) break;
-            ++count;
+            if (!encode_vm_insn(insns[idx], s.op_map, s.reg_perm, s.imm_blind, s.plain_bc, s.used_ops)) return false;
+            ++idx;
         }
-
-        // Interleave polymorphic key-ratchet or junk-nop virtual instructions
         uint32_t roll = rng() % 5u;
         if (roll == 0u) {
             uint8_t delta = (uint8_t)((rng() & 0xFEu) | 1u);
-            plain_bc.push_back(op_map[VM_KEY_RATCHET]);
-            used_ops[VM_KEY_RATCHET] = true;
-            plain_bc.push_back(delta);
-            ratchet_points.push_back({plain_bc.size() - 1, delta});
+            s.plain_bc.push_back(s.op_map[VM_KEY_RATCHET]);
+            s.used_ops[VM_KEY_RATCHET] = true;
+            s.plain_bc.push_back(delta);
+            s.ratchet_points.push_back({s.plain_bc.size() - 1, delta});
         } else if (roll == 1u) {
-            plain_bc.push_back(op_map[VM_NOP_JUNK]);
-            used_ops[VM_NOP_JUNK] = true;
-            plain_bc.push_back((uint8_t)(rng() & 0xFFu));
+            s.plain_bc.push_back(s.op_map[VM_NOP_JUNK]);
+            s.used_ops[VM_NOP_JUNK] = true;
+            s.plain_bc.push_back((uint8_t)(rng() & 0xFFu));
         }
     }
+    return true;
+}
 
-    if (count < 2) return false;
-    plain_bc.push_back(op_map[VM_HALT]);
-    if (plain_bc.size() > 240u) return false;
-
-    // Activate 3 compact decoy handlers per VM site alongside used handlers so
-    // the dispatch table stays irregular without emitting 100+ dead handlers.
-    static const VmOpKind kCompactDecoys[] = {VM_ADD_RR,    VM_SUB_RR,  VM_XOR_RR,   VM_AND_RR,    VM_OR_RR,
-                                              VM_SHL_RI8,   VM_ROR_RI8, VM_CMP64_RR, VM_TEST64_RR, VM_LEA_DISP,
-                                              VM_INC_R,     VM_NEG_R,   VM_BSWAP64,  VM_NOP_JUNK,  VM_KEY_RATCHET,
-                                              VM_LOAD8_SX64, VM_STORE8, VM_ROL_CL};
+static void finalize_vm_site(VmSite& s, Ent8FastRng& rng) {
+    s.plain_bc.push_back(s.op_map[VM_HALT]);
+    static const VmOpKind kCompactDecoys[] = {VM_ADD_RR,     VM_SUB_RR,  VM_XOR_RR,   VM_AND_RR,    VM_OR_RR,
+                                              VM_SHL_RI8,    VM_ROR_RI8, VM_CMP64_RR, VM_TEST64_RR, VM_LEA_DISP,
+                                              VM_INC_R,      VM_NEG_R,   VM_BSWAP64,  VM_NOP_JUNK,  VM_KEY_RATCHET,
+                                              VM_LOAD8_SX64, VM_STORE8,  VM_ROL_CL};
     for (int dc = 0; dc < 3; ++dc)
-        used_ops[kCompactDecoys[rng() % (sizeof(kCompactDecoys) / sizeof(kCompactDecoys[0]))]] = true;
+        s.used_ops[kCompactDecoys[rng() % (sizeof(kCompactDecoys) / sizeof(kCompactDecoys[0]))]] = true;
 
-    // Polymorphic 8-bit bijective bytecode stream cipher (4 per-site cipher layouts;
-    // mode 2 uses ciphertext feedback and mode 3 uses plaintext feedback).
-    const uint8_t stream_mode = (uint8_t)(rng() % 4u);
-    uint8_t key0 = (uint8_t)((rng() & 0xFFu) | 1u);
-    uint8_t salt = (uint8_t)((rng() & 0xFFu) | 0x13u);
-    uint8_t mul = (uint8_t)((rng() & 0xFFu) | 1u);
-    if (mul == 1u) mul = 0xB5u;
-    uint8_t mul_inv = 1u;
-    for (int i = 0; i < 4; ++i)
-        mul_inv = (uint8_t)(mul_inv * (uint8_t)(2u - mul * mul_inv));
-    uint8_t step_xor = (uint8_t)(((rng() & 0xFEu) | 1u) ^ 0x5Au);
-    uint8_t rot_r = (uint8_t)(1u + (rng() % 7u));
-    uint8_t ratchet_rot = (uint8_t)(1u + (rng() % 7u));
-    uint8_t ratchet_xor = (uint8_t)((rng() & 0xFEu) | 1u);
-    uint32_t nop_junk_mul = (uint32_t)(rng() | 0x01000001u);
-
-    uint8_t key = key0;
+    uint8_t key = s.key0;
     size_t rp_cursor = 0;
-    vector<uint8_t> enc_bc(plain_bc.size());
-    for (size_t i = 0; i < plain_bc.size(); ++i) {
-        if (stream_mode == 0u) {
-            uint8_t v = (uint8_t)(((uint8_t)(plain_bc[i] + salt)) ^ key);
-            enc_bc[i] = (uint8_t)(v * mul);
-            key = (uint8_t)(((key << rot_r) | (key >> (8u - rot_r))) ^ step_xor);
-        } else if (stream_mode == 1u) {
-            uint8_t v = (uint8_t)((uint8_t)(plain_bc[i] ^ key) * mul);
-            enc_bc[i] = (uint8_t)(v + salt);
-            key = (uint8_t)(((key << rot_r) | (key >> (8u - rot_r))) ^ step_xor);
-        } else if (stream_mode == 2u) {
-            uint8_t v = (uint8_t)((uint8_t)(plain_bc[i] * mul) + key);
-            uint8_t c = (uint8_t)(((v << rot_r) | (v >> (8u - rot_r))) ^ salt);
-            enc_bc[i] = c;
-            key = (uint8_t)((uint8_t)((uint8_t)(key + c) * mul) ^ step_xor);
+    s.enc_bc.resize(s.plain_bc.size());
+    for (size_t i = 0; i < s.plain_bc.size(); ++i) {
+        if (s.stream_mode == 0u) {
+            uint8_t v = (uint8_t)(((uint8_t)(s.plain_bc[i] + s.salt)) ^ key);
+            s.enc_bc[i] = (uint8_t)(v * s.mul);
+            key = (uint8_t)(((key << s.rot_r) | (key >> (8u - s.rot_r))) ^ s.step_xor);
+        } else if (s.stream_mode == 1u) {
+            uint8_t v = (uint8_t)((uint8_t)(s.plain_bc[i] ^ key) * s.mul);
+            s.enc_bc[i] = (uint8_t)(v + s.salt);
+            key = (uint8_t)(((key << s.rot_r) | (key >> (8u - s.rot_r))) ^ s.step_xor);
+        } else if (s.stream_mode == 2u) {
+            uint8_t v = (uint8_t)((uint8_t)(s.plain_bc[i] * s.mul) + key);
+            uint8_t c = (uint8_t)(((v << s.rot_r) | (v >> (8u - s.rot_r))) ^ s.salt);
+            s.enc_bc[i] = c;
+            key = (uint8_t)((uint8_t)((uint8_t)(key + c) * s.mul) ^ s.step_xor);
         } else {
-            uint8_t p = plain_bc[i];
-            uint8_t v = (uint8_t)((uint8_t)(p + salt) ^ key);
-            uint8_t c = (uint8_t)(v * mul);
-            c = (uint8_t)((c << rot_r) | (c >> (8u - rot_r)));
-            enc_bc[i] = c;
-            key = (uint8_t)((uint8_t)((uint8_t)(key + p) * mul) ^ step_xor);
+            uint8_t p = s.plain_bc[i];
+            uint8_t v = (uint8_t)((uint8_t)(p + s.salt) ^ key);
+            uint8_t c = (uint8_t)(v * s.mul);
+            c = (uint8_t)((c << s.rot_r) | (c >> (8u - s.rot_r)));
+            s.enc_bc[i] = c;
+            key = (uint8_t)((uint8_t)((uint8_t)(key + p) * s.mul) ^ s.step_xor);
         }
-        if (rp_cursor < ratchet_points.size() && ratchet_points[rp_cursor].first == i) {
-            uint8_t s = (uint8_t)(key + ratchet_points[rp_cursor].second);
-            key = (uint8_t)(((s << ratchet_rot) | (s >> (8u - ratchet_rot))) ^ ratchet_xor);
+        if (rp_cursor < s.ratchet_points.size() && s.ratchet_points[rp_cursor].first == i) {
+            uint8_t st = (uint8_t)(key + s.ratchet_points[rp_cursor].second);
+            key = (uint8_t)(((st << s.ratchet_rot) | (st >> (8u - s.ratchet_rot))) ^ s.ratchet_xor);
             ++rp_cursor;
         }
     }
+}
 
-    auto& ch = acquire_code_holder();
-    x86::Assembler a(&ch);
+static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, x86::Assembler& a,
+                         asmjit::CodeHolder& ch, asmjit::Label loop_lbl, asmjit::Label done_lbl,
+                         asmjit::Label trap_lbl, vector<pair<size_t, size_t>>& bc_spans,
+                         vector<const vector<uint8_t>*>& bc_blobs, vector<size_t>& seal_lea_offs, Ent8FastRng& rng) {
+    auto& op_map = site.op_map;
+    auto& reg_perm = site.reg_perm;
+    auto& imm_blind = site.imm_blind;
+    auto& used_ops = site.used_ops;
+    const uint8_t stream_mode = site.stream_mode;
+    const uint8_t key0 = site.key0;
+    const uint8_t salt = site.salt;
+    const uint8_t mul = site.mul;
+    const uint8_t mul_inv = site.mul_inv;
+    const uint8_t step_xor = site.step_xor;
+    const uint8_t rot_r = site.rot_r;
+    const uint8_t ratchet_rot = site.ratchet_rot;
+    const uint8_t ratchet_xor = site.ratchet_xor;
+    const uint32_t nop_junk_mul = site.nop_junk_mul;
+    const uint8_t dispatch_mode = site.dispatch_mode;
+    const uint8_t disp_mask = site.disp_mask;
 
-    asmjit::Label loop_lbl = a.newLabel();
-    asmjit::Label done_lbl = a.newLabel();
-    asmjit::Label trap_lbl = a.newLabel();
     array<asmjit::Label, VM_OP_COUNT> h_lbl;
     for (size_t i = 0; i < VM_OP_COUNT - 1; ++i) {
         if (used_ops[i]) h_lbl[i] = a.newLabel();
     }
 
-    // Stack frame: [rsp + reg_perm[i]*8] = vreg[i] (i in 0..15), [rsp + 128..135] = vflags
-    const x86::Gp host_regs[16] = {x86::rax, x86::rcx, x86::rdx, x86::rbx, x86::rsp, x86::rbp, x86::rsi, x86::rdi,
-                                   x86::r8,  x86::r9,  x86::r10, x86::r11, x86::r12, x86::r13, x86::r14, x86::r15};
-    array<int, 15> save_order = {0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-    array<int, 15> rest_order = save_order;
-    shuffle(save_order.begin(), save_order.end(), rng);
-    shuffle(rest_order.begin(), rest_order.end(), rng);
-    const uint8_t frame_mode = (uint8_t)(rng() % 2u);
-    if (frame_mode == 0u) {
-        a.pushfq();
-        a.sub(x86::rsp, 128);
-        for (int i : save_order)
-            a.mov(x86::qword_ptr(x86::rsp, (int)reg_perm[(size_t)i] * 8), host_regs[i]);
-    } else {
-        a.lea(x86::rsp, x86::ptr(x86::rsp, -136));
-        for (int i : save_order)
-            a.mov(x86::qword_ptr(x86::rsp, (int)reg_perm[(size_t)i] * 8), host_regs[i]);
-        a.pushfq();
-        a.pop(x86::rax);
-        a.mov(x86::qword_ptr(x86::rsp, 128), x86::rax);
-    }
-
-    // Store caller RSP (rsp + 136) into vreg[reg_perm[4]]
-    a.lea(x86::rax, x86::ptr(x86::rsp, 136));
-    a.mov(x86::qword_ptr(x86::rsp, (int)reg_perm[4] * 8), x86::rax);
-
-    a.lea(x86::r14, x86::ptr(x86::rsp));
     asmjit::Label after_bc_init = a.newLabel();
     a.call(after_bc_init);
     const size_t bc_start_off = ch.textSection()->buffer().size();
-    a.embed(enc_bc.data(), (uint32_t)enc_bc.size());
+    a.embed(site.enc_bc.data(), (uint32_t)site.enc_bc.size());
     const size_t bc_end_off = ch.textSection()->buffer().size();
+    bc_spans.push_back({bc_start_off, bc_end_off});
+    bc_blobs.push_back(&site.enc_bc);
     a.bind(after_bc_init);
+
     const uint8_t bc_init_mode = (uint8_t)(rng() % 3u);
     if (bc_init_mode == 0u) {
         a.pop(x86::r12);
@@ -1384,7 +1347,26 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.lea(x86::rsp, x86::ptr(x86::rsp, 8));
     }
 
-    a.mov(x86::r13d, (uint32_t)key0);
+    if (seal_bind) {
+        // Branchless cryptographic binding: key0 is unmasked using the armed
+        // Ent8SealHeader cookie, session_salt, init_flag, and strike count.
+        const uint8_t c_shift = (uint8_t)((rng() % 4u) * 8u);
+        const uint8_t cookie_byte = (uint8_t)((ENT8_TAMPER_COOKIE_OK >> c_shift) & 0xFFu);
+        const uint8_t key0_masked = (uint8_t)(key0 ^ cookie_byte);
+        seal_lea_offs.push_back(ch.textSection()->buffer().size());
+        a.lea(x86::r15, x86::qword_ptr(x86::rip, 0));
+        a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(obfuscator::Ent8SealHeader, tamper_cookie)));
+        a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(obfuscator::Ent8SealHeader, session_salt)));
+        a.mov(x86::edx, x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)));
+        a.dec(x86::edx);
+        a.or_(x86::edx, x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+        a.xor_(x86::eax, x86::edx);
+        if (c_shift != 0u) a.shr(x86::eax, c_shift);
+        a.mov(x86::r13d, (uint32_t)key0_masked);
+        a.xor_(x86::r13b, x86::al);
+    } else {
+        a.mov(x86::r13d, (uint32_t)key0);
+    }
 
     auto next_byte = [&]() {
         a.movzx(x86::eax, x86::byte_ptr(x86::r12));
@@ -1435,7 +1417,6 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.popfq();
     };
 
-    // Guard against effective address overlapping the VM frame [r14, r14 + 136)
     auto verify_no_frame_alias = [&](const x86::Gp& addr_reg) {
         asmjit::Label alias_ok = a.newLabel();
         a.cmp(addr_reg, x86::r14);
@@ -1446,13 +1427,6 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.ud2();
         a.bind(alias_ok);
     };
-
-    // Per-site randomized dispatch:
-    //   0 = shuffled linear cmp/je
-    //   1 = XOR-masked shuffled linear cmp/je
-    //   2 = XOR-masked balanced binary search tree (O(log N))
-    const uint8_t dispatch_mode = (uint8_t)(rng() % 3u);
-    const uint8_t disp_mask = (dispatch_mode == 0u) ? 0u : (uint8_t)((rng() & 0xFEu) | 1u);
 
     a.bind(loop_lbl);
     next_byte();
@@ -2710,11 +2684,177 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.jmp(loop_lbl);
     }
 
-    // --- Exit VM ---
+
+    if (nested_inner != nullptr && used_ops[VM_NESTED_EXEC]) {
+        a.bind(h_lbl[VM_NESTED_EXEC]);
+        a.push(x86::r12);
+        a.push(x86::r13);
+        a.push(x86::r14);
+        a.mov(x86::r15, x86::r14);
+        a.sub(x86::rsp, 136);
+        for (int i = 0; i < 16; ++i) {
+            a.mov(x86::rax, x86::qword_ptr(x86::r15, (int)reg_perm[(size_t)i] * 8));
+            a.mov(x86::qword_ptr(x86::rsp, (int)nested_inner->reg_perm[(size_t)i] * 8), x86::rax);
+        }
+        a.mov(x86::rax, x86::qword_ptr(x86::r15, 128));
+        a.mov(x86::qword_ptr(x86::rsp, 128), x86::rax);
+        a.mov(x86::r14, x86::rsp);
+
+        asmjit::Label inner_loop = a.newLabel();
+        asmjit::Label inner_done = a.newLabel();
+        asmjit::Label inner_trap = a.newLabel();
+        emit_vm_core(*nested_inner, nullptr, seal_bind, a, ch, inner_loop, inner_done, inner_trap, bc_spans, bc_blobs,
+                     seal_lea_offs, rng);
+        a.bind(inner_done);
+        a.mov(x86::r15, x86::qword_ptr(x86::r14, 136));
+        for (int i = 0; i < 16; ++i) {
+            if (i == 4) continue;
+            a.mov(x86::rax, x86::qword_ptr(x86::r14, (int)nested_inner->reg_perm[(size_t)i] * 8));
+            a.mov(x86::qword_ptr(x86::r15, (int)reg_perm[(size_t)i] * 8), x86::rax);
+        }
+        a.mov(x86::rax, x86::qword_ptr(x86::r14, 128));
+        a.mov(x86::qword_ptr(x86::r15, 128), x86::rax);
+        a.add(x86::rsp, 136);
+        a.pop(x86::r14);
+        a.pop(x86::r13);
+        a.pop(x86::r12);
+        a.jmp(loop_lbl);
+    }
+}
+
+bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
+    if (ins->is_first_instruction || ins->has_relative || ins->isjmpcall) return false;
+
+    size_t start_idx = (size_t)(ins - func->instructions.begin());
+    if (start_idx + 1 >= func->instructions.size()) return false;
+    int seq_bid = func->instructions[start_idx].block_id;
+    if (func->instructions[start_idx + 1].block_id != seq_bid) return false;
+
+    static const array<uint8_t, VM_OP_COUNT> kProbeOpMap{};
+    static const array<uint8_t, 16> kProbeRegPerm = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    static const VmImmBlind kProbeBlind{};
+    {
+        array<bool, VM_OP_COUNT> probe_used{};
+        vector<uint8_t> probe_bc;
+        probe_bc.reserve(24);
+        if (!encode_vm_insn(func->instructions[start_idx], kProbeOpMap, kProbeRegPerm, kProbeBlind, probe_bc,
+                            probe_used))
+            return false;
+        if (!encode_vm_insn(func->instructions[start_idx + 1], kProbeOpMap, kProbeRegPerm, kProbeBlind, probe_bc,
+                            probe_used))
+            return false;
+    }
+
+    unordered_set<int> branch_targets;
+    for (const auto& other : func->instructions) {
+        if (other.has_relative && other.relative.target_inst_id != -1)
+            branch_targets.insert(other.relative.target_inst_id);
+    }
+
+    size_t count = 0;
+    {
+        array<bool, VM_OP_COUNT> probe_used{};
+        vector<uint8_t> probe_bc;
+        probe_bc.reserve(256);
+        for (size_t k = 0; k < 14 && (start_idx + k) < func->instructions.size() && probe_bc.size() < 180; ++k) {
+            const auto& cand = func->instructions[start_idx + k];
+            if (k > 0) {
+                if (cand.block_id != seq_bid) break;
+                if (branch_targets.count(cand.inst_id)) break;
+            }
+            if (!encode_vm_insn(cand, kProbeOpMap, kProbeRegPerm, kProbeBlind, probe_bc, probe_used)) break;
+            ++count;
+        }
+    }
+    if (count < 2) return false;
+
+    Ent8FastRng rng{};
+    VmSite outer{};
+    VmSite inner{};
+    init_vm_site_keys(outer, rng);
+    outer.plain_bc.push_back(outer.op_map[VM_FRAME_GUARD]);
+    outer.used_ops[VM_FRAME_GUARD] = true;
+
+    bool use_nested = false;
+    const size_t seq_end = start_idx + count;
+    if (count >= 4 && (rng() % 2u) == 0u) {
+        const size_t inner_len = (count >= 6 && (rng() & 1u) == 0u) ? 3u : 2u;
+        const size_t max_lo = count - inner_len - 1u;
+        const size_t split_lo = start_idx + 1u + (max_lo > 1u ? (rng() % max_lo) : 0u);
+        const size_t split_hi = split_lo + inner_len;
+        init_vm_site_keys(inner, rng);
+        inner.plain_bc.push_back(inner.op_map[VM_FRAME_GUARD]);
+        inner.used_ops[VM_FRAME_GUARD] = true;
+        if (encode_vm_slice(func->instructions, start_idx, split_lo, outer, rng) &&
+            encode_vm_slice(func->instructions, split_lo, split_hi, inner, rng)) {
+            outer.plain_bc.push_back(outer.op_map[VM_NESTED_EXEC]);
+            outer.used_ops[VM_NESTED_EXEC] = true;
+            if (encode_vm_slice(func->instructions, split_hi, seq_end, outer, rng) &&
+                outer.plain_bc.size() <= 238u && inner.plain_bc.size() <= 238u) {
+                finalize_vm_site(outer, rng);
+                finalize_vm_site(inner, rng);
+                use_nested = (outer.enc_bc.size() <= 240u && inner.enc_bc.size() <= 240u);
+            }
+        }
+        if (!use_nested) {
+            outer = VmSite{};
+            init_vm_site_keys(outer, rng);
+            outer.plain_bc.push_back(outer.op_map[VM_FRAME_GUARD]);
+            outer.used_ops[VM_FRAME_GUARD] = true;
+        }
+    }
+    if (!use_nested) {
+        if (!encode_vm_slice(func->instructions, start_idx, seq_end, outer, rng)) return false;
+        if (outer.plain_bc.size() > 239u) return false;
+        finalize_vm_site(outer, rng);
+        if (outer.enc_bc.size() > 240u) return false;
+    }
+
+    const bool is_kernel =
+        (!pe || !pe->buffer() || pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
+    const bool seal_bind = (!is_kernel && ndata_seal_rva_ != 0 && pe->entry_rva() != 0);
+
+    auto& ch = acquire_code_holder();
+    x86::Assembler a(&ch);
+    asmjit::Label loop_lbl = a.newLabel();
+    asmjit::Label done_lbl = a.newLabel();
+    asmjit::Label trap_lbl = a.newLabel();
+
+    const x86::Gp host_regs[16] = {x86::rax, x86::rcx, x86::rdx, x86::rbx, x86::rsp, x86::rbp, x86::rsi, x86::rdi,
+                                   x86::r8,  x86::r9,  x86::r10, x86::r11, x86::r12, x86::r13, x86::r14, x86::r15};
+    array<int, 15> save_order = {0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    array<int, 15> rest_order = save_order;
+    shuffle(save_order.begin(), save_order.end(), rng);
+    shuffle(rest_order.begin(), rest_order.end(), rng);
+    const uint8_t frame_mode = (uint8_t)(rng() % 2u);
+    if (frame_mode == 0u) {
+        a.pushfq();
+        a.sub(x86::rsp, 128);
+        for (int i : save_order)
+            a.mov(x86::qword_ptr(x86::rsp, (int)outer.reg_perm[(size_t)i] * 8), host_regs[i]);
+    } else {
+        a.lea(x86::rsp, x86::ptr(x86::rsp, -136));
+        for (int i : save_order)
+            a.mov(x86::qword_ptr(x86::rsp, (int)outer.reg_perm[(size_t)i] * 8), host_regs[i]);
+        a.pushfq();
+        a.pop(x86::rax);
+        a.mov(x86::qword_ptr(x86::rsp, 128), x86::rax);
+    }
+
+    a.lea(x86::rax, x86::ptr(x86::rsp, 136));
+    a.mov(x86::qword_ptr(x86::rsp, (int)outer.reg_perm[4] * 8), x86::rax);
+    a.lea(x86::r14, x86::ptr(x86::rsp));
+
+    vector<pair<size_t, size_t>> bc_spans;
+    vector<const vector<uint8_t>*> bc_blobs;
+    vector<size_t> seal_lea_offs;
+    emit_vm_core(outer, use_nested ? &inner : nullptr, seal_bind, a, ch, loop_lbl, done_lbl, trap_lbl, bc_spans,
+                 bc_blobs, seal_lea_offs, rng);
+
     a.bind(done_lbl);
     if (frame_mode == 0u) {
         for (int i : rest_order)
-            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, (int)reg_perm[(size_t)i] * 8));
+            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, (int)outer.reg_perm[(size_t)i] * 8));
         a.add(x86::rsp, 128);
         a.popfq();
     } else {
@@ -2722,68 +2862,86 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         a.push(x86::rax);
         a.popfq();
         for (int i : rest_order)
-            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, (int)reg_perm[(size_t)i] * 8));
+            a.mov(host_regs[i], x86::qword_ptr(x86::rsp, (int)outer.reg_perm[(size_t)i] * 8));
         a.lea(x86::rsp, x86::ptr(x86::rsp, 136));
     }
 
     const uint8_t* bytes = ch.textSection()->buffer().data();
     size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0 || bc_end_off > sz) return false;
+    if (sz == 0 || bc_spans.empty()) return false;
 
-    auto jit1 = this->disassemble_blob(bytes, (uint32_t)bc_start_off);
-    auto jit2 = this->disassemble_blob(bytes + bc_end_off, (uint32_t)(sz - bc_end_off));
-    if (jit1.empty() || jit2.empty()) return false;
+    // Split emitted buffer around all raw encrypted bytecode spans while recording
+    // exact CodeHolder offsets so branches and seal LEA targets resolve across spans.
+    vector<obfuscator::instruction_t> combined;
+    vector<size_t> combined_ch_offs;
+    unordered_map<int64_t, int> ch_off_to_inst_id;
+    const uint64_t seal_va = seal_bind ? ((uint64_t)pe->buffer()->data() + ndata_seal_rva_) : 0ULL;
 
-    obfuscator::instruction_t bc_ins{};
-    bc_ins.load(func->func_id, {0x90});
-    bc_ins.block_id = seq_bid;
-    bc_ins.raw_bytes = enc_bc;
-    bc_ins.zyinstr->info.length = (ZyanU8)enc_bc.size();
-    bc_ins.zyinstr->info.mnemonic = ZYDIS_MNEMONIC_NOP;
-    bc_ins.runtime_address = 0;
-    bc_ins.has_relative = false;
-    bc_ins.isjmpcall = false;
-    bc_ins.relative.target_inst_id = -1;
-
-    jit1.back().relative.target_func_id = func->func_id;
-    jit1.back().relative.target_inst_id = jit2.front().inst_id;
-
-    vector<uint32_t> offs(jit2.size(), 0u);
-    uint32_t cur_off = 0u;
-    for (size_t i = 0; i < jit2.size(); ++i) {
-        offs[i] = cur_off;
-        cur_off += jit2[i].zyinstr->info.length;
-    }
-    unordered_map<int64_t, int> off_to_inst_id;
-    off_to_inst_id.reserve(jit2.size() * 2 + 1);
-    for (size_t i = 0; i < jit2.size(); ++i)
-        off_to_inst_id[(int64_t)offs[i]] = jit2[i].inst_id;
-
-    for (size_t i = 0; i < jit2.size(); ++i) {
-        if (!jit2[i].isjmpcall || !jit2[i].has_relative) continue;
-        int64_t rel = 0;
-        if (jit2[i].relative.size == 8)
-            rel = *(int8_t*)(&jit2[i].raw_bytes[jit2[i].relative.offset]);
-        else if (jit2[i].relative.size == 32)
-            rel = *(int32_t*)(&jit2[i].raw_bytes[jit2[i].relative.offset]);
-        int64_t target_off = (int64_t)offs[i] + jit2[i].zyinstr->info.length + rel;
-        auto tit = off_to_inst_id.find(target_off);
-        if (tit != off_to_inst_id.end()) {
-            jit2[i].relative.target_func_id = func->func_id;
-            jit2[i].relative.target_inst_id = tit->second;
+    size_t cursor = 0;
+    for (size_t si = 0; si <= bc_spans.size(); ++si) {
+        const size_t seg_end = (si < bc_spans.size()) ? bc_spans[si].first : sz;
+        if (seg_end < cursor || seg_end > sz) return false;
+        if (seg_end > cursor) {
+            auto seg = this->disassemble_blob(bytes + cursor, (uint32_t)(seg_end - cursor));
+            if (seg.empty()) return false;
+            size_t local_off = 0;
+            for (auto& ji : seg) {
+                const size_t abs_off = cursor + local_off;
+                ji.block_id = seq_bid;
+                ch_off_to_inst_id[(int64_t)abs_off] = ji.inst_id;
+                combined_ch_offs.push_back(abs_off);
+                combined.push_back(move(ji));
+                local_off += combined.back().zyinstr->info.length;
+            }
+        }
+        if (si < bc_spans.size()) {
+            obfuscator::instruction_t bc_ins{};
+            bc_ins.load(func->func_id, {0x90});
+            bc_ins.block_id = seq_bid;
+            bc_ins.raw_bytes = *bc_blobs[si];
+            bc_ins.zyinstr->info.length = (ZyanU8)bc_blobs[si]->size();
+            bc_ins.zyinstr->info.mnemonic = ZYDIS_MNEMONIC_NOP;
+            bc_ins.runtime_address = 0;
+            bc_ins.has_relative = false;
+            bc_ins.isjmpcall = false;
+            bc_ins.relative.target_inst_id = -1;
+            combined_ch_offs.push_back(bc_spans[si].first);
+            combined.push_back(move(bc_ins));
+            cursor = bc_spans[si].second;
         }
     }
+    if (combined.empty()) return false;
 
-    vector<obfuscator::instruction_t> combined;
-    combined.reserve(jit1.size() + 1 + jit2.size());
-    for (auto& ji : jit1) {
-        ji.block_id = seq_bid;
-        combined.push_back(move(ji));
-    }
-    combined.push_back(move(bc_ins));
-    for (auto& ji : jit2) {
-        ji.block_id = seq_bid;
-        combined.push_back(move(ji));
+    for (size_t i = 0; i < combined.size(); ++i) {
+        auto& ji = combined[i];
+        const size_t abs_off = combined_ch_offs[i];
+        if (seal_bind && ji.zyinstr->info.mnemonic == ZYDIS_MNEMONIC_LEA && ji.has_relative) {
+            bool is_seal_lea = false;
+            for (size_t sl : seal_lea_offs) {
+                if (abs_off == sl) {
+                    is_seal_lea = true;
+                    break;
+                }
+            }
+            if (is_seal_lea) {
+                ji.isjmpcall = false;
+                ji.location_of_data = seal_va;
+                ji.runtime_address = seal_va;
+                continue;
+            }
+        }
+        if (!ji.isjmpcall || !ji.has_relative) continue;
+        int64_t rel = 0;
+        if (ji.relative.size == 8)
+            rel = *(int8_t*)(&ji.raw_bytes[ji.relative.offset]);
+        else if (ji.relative.size == 32)
+            rel = *(int32_t*)(&ji.raw_bytes[ji.relative.offset]);
+        int64_t target_off = (int64_t)abs_off + ji.zyinstr->info.length + rel;
+        auto tit = ch_off_to_inst_id.find(target_off);
+        if (tit != ch_off_to_inst_id.end()) {
+            ji.relative.target_func_id = func->func_id;
+            ji.relative.target_inst_id = tit->second;
+        }
     }
 
     int preserved_id = func->instructions[start_idx].inst_id;

@@ -56,6 +56,7 @@ FetchContent_MakeAvailable(raw_pdb)
 set(SOURCES
     src/Driver/ent8_main.cpp
     src/Core/ent8_engine.cpp
+    src/Core/ent8_stub.cpp
     src/Analysis/bb_driver.cpp
     src/Analysis/semantic_bridge.cpp
     src/BinaryFormat/pe_parser.cpp

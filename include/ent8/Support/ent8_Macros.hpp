@@ -29,25 +29,12 @@
 #define MSG_WARN "[warn] "
 #define MSG_ERR_FATAL "[error] "
 #define MSG_DBG "[dbg] "
-#define MSG_ENT8 "[ent8] "
 #define MSG_EP_FOCUS "[EP-FOCUS] "
 #define MSG_EP_FALL "[EP-FALLBACK] "
 #define MSG_PATCH_VM "[patch_vmcode] "
-#define MSG_CFG "[CFG] "
-#define MSG_SSA "[SSA] "
-#define MSG_CRYPTO "  [CRYPTO]"
-#define MSG_SKIPPED "[SKIPPED] "
 
 // ── println (printf + newline) ─────────────────────────────────────
 #define println(fmt, ...) printf(fmt "\n", ##__VA_ARGS__)
-
-// ── Combined status macros (prefix + common one-liners) ─────────────
-#define LOG_INFO(fmt, ...) printf(MSG_INFO fmt, ##__VA_ARGS__)
-#define LOG_SUCCESS(fmt, ...) printf(MSG_SUCCESS fmt, ##__VA_ARGS__)
-#define LOG_WARN(fmt, ...) printf(MSG_WARN fmt, ##__VA_ARGS__)
-#define LOG_ERROR(fmt, ...) printf(MSG_ERROR fmt, ##__VA_ARGS__)
-#define LOG_FATAL(fmt, ...) fprintf(stderr, MSG_ERR_FATAL fmt, ##__VA_ARGS__)
-#define LOG_DBG(fmt, ...) ((void)0)
 
 #include <stdint.h>
 #include <intrin.h>
@@ -93,10 +80,7 @@ struct Ent8FastRng {
 //  OBF_GATE(n) → true with 1/n probability   (thread-local fast PRNG)
 #define OBF_GATE(n) ((ent8_rand32() % (uint32_t)(n)) == 0u)
 
-// ── CFG / SSA skip thresholds ──────────────────────────────────────
-#define CFG_MAX_FUNC_BYTES (32u * 1024) // 32 KB
-#define CFG_MAX_INSTRUCTIONS 30000
-#define SSA_MAX_BLOCKS 2000
+// ── Analysis / widening skip thresholds ────────────────────────────
 #define WIDEN_MAX_PASSES 8192
 #define FN_SIZE_SKIP_THRESHOLD 32768 // skip functions larger than this
 #define BB_COUNT_SKIP_THRESHOLD 2000 // skip CFGs with more blocks
@@ -104,7 +88,6 @@ struct Ent8FastRng {
 // ── PE layout constants ────────────────────────────────────────────
 #define PE_HEADER_CAP 0x1000u             // default header size cap
 #define PE_MIN_RAW_SIZE 512u              // minimum raw section size
-#define PE_TEXTX_SIZE 64'000'000u         // .textx section (64 MB)
 #define PE_NDATA_SIZE 65536u              // .ndata key, seal & descriptor store (64 KB)
 #define PE_NDATA_SEAL_OFFSET 256u         // Ent8SealHeader base offset in .ndata
 #define PE_NDATA_INIT_FLAG_OFF 352u       // atomic init state (0=uninit, 2=busy, 1=done)
@@ -115,10 +98,6 @@ struct Ent8FastRng {
 #define PE_RSDATA_INIT 65536u             // .rsdata initial size (64 KB)
 #define PE_RSDATA_ENTRY_SIZE 12u          // bytes per .pdata entry
 #define PE_RSDATA_OVERHEAD (64u + 8192u)  // entry stub + resolver + UNWIND_INFO margin
-
-// ── DllCharacteristics flags (for clearing during sanitisation) ─────
-#define DLLCHAR_CLEAR (0x0080u | 0x4000u | 0x0200u | 0x0040u | 0x0020u)
-//   HIGH_ENTROPY_VA  |  (reserved)   | DYNAMIC_BASE  | FORCE_INTEGRITY | NX_COMPAT
 
 // ── Unwind flags ───────────────────────────────────────────────────
 #ifndef UNW_FLAG_NHANDLER
@@ -138,11 +117,4 @@ struct Ent8FastRng {
 #define PROGRESS_LOG_INTERVAL 100
 
 // ── Misc helpers ───────────────────────────────────────────────────
-#define SAFE_DELETE(p)                                                                                                 \
-    do {                                                                                                               \
-        if (p) {                                                                                                       \
-            delete (p);                                                                                                \
-            (p) = nullptr;                                                                                             \
-        }                                                                                                              \
-    } while (0)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))

@@ -17,8 +17,6 @@
 
 #include "ent8/Core/ent8_engine.hpp"
 #include "ent8/Analysis/semantic_bridge.hpp"
-#include <cstdlib>
-#include <cstring>
 #include <algorithm>
 
 using namespace std;
@@ -100,7 +98,7 @@ static vector<uint8_t> gadget_jcc_overlap() {
         {0xC2, 0x10},       // ret 0x10 (fake function epilogue)
     };
     auto [c1, c2] = pick_jcc_pair();
-    const auto& r = rogues[ent8_rand32() % (sizeof(rogues) / sizeof(rogues[0]))];
+    const auto& r = rogues[ent8_rand32() % ARRAY_SIZE(rogues)];
     uint8_t L = (uint8_t)r.size();
     vector<uint8_t> out = {c1, (uint8_t)(2 + L), c2, L};
     out.insert(out.end(), r.begin(), r.end());
@@ -117,8 +115,8 @@ static vector<uint8_t> gadget_nested_pyramid() {
                                         {0x48, 0x8B}, {0x0F, 0x83}, {0xC2, 0x08}};
     auto [c1, nc1] = pick_jcc_pair();
     auto [c2, nc2] = pick_jcc_pair();
-    const auto& s1 = s1_tbl[ent8_rand32() % (sizeof(s1_tbl) / sizeof(s1_tbl[0]))];
-    const auto& s2 = s2_tbl[ent8_rand32() % (sizeof(s2_tbl) / sizeof(s2_tbl[0]))];
+    const auto& s1 = s1_tbl[ent8_rand32() % ARRAY_SIZE(s1_tbl)];
+    const auto& s2 = s2_tbl[ent8_rand32() % ARRAY_SIZE(s2_tbl)];
     return {c1, 0x04, nc1, 0x02, s1[0], s1[1], c2, 0x04, nc2, 0x02, s2[0], s2[1]};
 }
 
@@ -129,8 +127,8 @@ static vector<uint8_t> gadget_mid_insn_overlap() {
     static const uint8_t lead_tbl[][2] = {{0x48, 0xB8}, {0x48, 0xB9}, {0x49, 0xBA}, {0x49, 0xBB}};
     static const uint8_t tail_tbl[][2] = {{0x0F, 0x85}, {0x0F, 0x84}, {0xFF, 0x25}, {0xFF, 0x15}};
     auto [c1, nc1] = pick_jcc_pair();
-    const auto& lead = lead_tbl[ent8_rand32() % (sizeof(lead_tbl) / sizeof(lead_tbl[0]))];
-    const auto& tail = tail_tbl[ent8_rand32() % (sizeof(tail_tbl) / sizeof(tail_tbl[0]))];
+    const auto& lead = lead_tbl[ent8_rand32() % ARRAY_SIZE(lead_tbl)];
+    const auto& tail = tail_tbl[ent8_rand32() % ARRAY_SIZE(tail_tbl)];
     return {
         c1,      0x04,   nc1, 0x02, lead[0], lead[1], // fake mov reg64, imm64 prefix
         0xEB,    0x02,                                // real jump target (offset 6 -> offset 10)

@@ -7,10 +7,7 @@
             "description": "Release build — FetchContent downloads deps automatically",
             "generator": "Visual Studio 17 2022",
             "architecture": "x64",
-            "binaryDir": "${sourceDir}/build",
-            "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Release"
-            }
+            "binaryDir": "${sourceDir}/build"
         },
         {
             "name": "debug",
@@ -18,10 +15,7 @@
             "description": "Debug build — FetchContent downloads deps automatically",
             "generator": "Visual Studio 17 2022",
             "architecture": "x64",
-            "binaryDir": "${sourceDir}/build",
-            "cacheVariables": {
-                "CMAKE_BUILD_TYPE": "Debug"
-            }
+            "binaryDir": "${sourceDir}/build-debug"
         }
     ],
     "buildPresets": [

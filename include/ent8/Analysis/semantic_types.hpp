@@ -19,7 +19,6 @@
 #include "ent8/Analysis/ent8_types.hpp"
 #include <cstdint>
 #include <cstddef>
-#include <cassert>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -28,12 +27,10 @@
 #include <set>
 #include <optional>
 #include <algorithm>
-#include <functional>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <cstdio>
-#include <cstring>
 
 using namespace std;
 

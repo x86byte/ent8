@@ -18,7 +18,6 @@
 #include "ent8/Analysis/semantic_bridge.hpp"
 #include <algorithm>
 #include <functional>
-#include <cassert>
 
 using namespace std;
 

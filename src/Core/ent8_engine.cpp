@@ -18,7 +18,6 @@
 #include "ent8/Core/ent8_engine.hpp"
 #include "ent8/Support/ent8_Macros.hpp"
 #include "ent8/Analysis/semantic_bridge.hpp"
-#include <iostream>
 #include <bit>
 #include <set>
 #include <chrono>
@@ -2499,7 +2498,7 @@ void obfuscator::assign_vmoffsets(PIMAGE_SECTION_HEADER sec) {
         }
         uint32_t fn_bytes = fn.compacted_size;
         if ((uint64_t)consumed + fn_bytes > sec_limit) {
-            println("[warn] assign_vmoffsets: section full (%u/%u bytes), "
+            println(MSG_WARN "assign_vmoffsets: section full (%u/%u bytes), "
                     "skipping '%s' (%u bytes)",
                     consumed, sec_limit, fn.name.c_str(), fn_bytes);
             fn.has_jumptables = true;
@@ -2561,7 +2560,7 @@ bool obfuscator::widen_short_branches(function_t* fn) {
             } else {
                 uint16_t op = expand_cc_opcode(ins.zyinstr->info.mnemonic);
                 if (!op) {
-                    println("[warn] widen: cannot expand %s in '%s' — skipped",
+                    println(MSG_WARN "widen: cannot expand %s in '%s' — skipped",
                             ZydisMnemonicGetString(ins.zyinstr->info.mnemonic), fn->name.c_str());
                     continue;
                 }
@@ -2574,7 +2573,7 @@ bool obfuscator::widen_short_branches(function_t* fn) {
         return true;
     }
 
-    static constexpr int kMaxPasses = 8192;
+    static constexpr int kMaxPasses = WIDEN_MAX_PASSES;
     for (int pass = 0; pass < kMaxPasses; ++pass) {
         uint64_t tmp_off = 0;
         for (auto& ins : fn->instructions) {
@@ -2611,7 +2610,7 @@ bool obfuscator::widen_short_branches(function_t* fn) {
                 uint16_t op = expand_cc_opcode(it->zyinstr->info.mnemonic);
                 if (!op) {
                     if (!is_jcxz) {
-                        println("[warn] widen: cannot expand %s in '%s' dist=%lld — skipped",
+                        println(MSG_WARN "widen: cannot expand %s in '%s' dist=%lld — skipped",
                                 ZydisMnemonicGetString(it->zyinstr->info.mnemonic), fn->name.c_str(), (long long)dist);
                         continue;
                     }
@@ -2659,7 +2658,7 @@ bool obfuscator::widen_short_branches(function_t* fn) {
         }
         if (!any_widened) return true;
     }
-    println("[warn] widen: pass limit (%d) reached in '%s' — proceeding anyway", kMaxPasses, fn->name.c_str());
+    println(MSG_WARN "widen: pass limit (%d) reached in '%s' — proceeding anyway", kMaxPasses, fn->name.c_str());
     return true;
 }
 
@@ -2774,7 +2773,7 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
                     if (cr.rel_size == 32 && !tgt_is_first) {
                         uint64_t computed_target = ins_va + cr.len + new_disp;
                         if (computed_target < sec_start || computed_target >= sec_end) {
-                            println("[patch_vmcode] fn '%s': BAD DISP for non-first tgt: "
+                            println(MSG_PATCH_VM "fn '%s': BAD DISP for non-first tgt: "
                                     "ins_ra=0x%llX new_disp=%lld computed_target=0x%llX "
                                     "tgt_ra=0x%llX (fid=%d tid=%d)",
                                     fn.name.c_str(), (unsigned long long)ins_va, (long long)new_disp,
@@ -2960,7 +2959,7 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
     }
     auto* txt = pe->section(".text");
     if (!txt) {
-        println("[error] emit_trampolines: .text section not found!");
+        println(MSG_ERR_FATAL "emit_trampolines: .text section not found!");
         return;
     }
     auto* base = pe->buffer()->data();
@@ -2975,20 +2974,20 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
         }
         uint64_t first_reloc = fn.reloc_base_va;
         if (first_reloc < (uint64_t)base) {
-            println("[warn] emit_trampolines: '%s' invalid relocated_address — skipped", fn.name.c_str());
+            println(MSG_WARN "emit_trampolines: '%s' invalid relocated_address — skipped", fn.name.c_str());
             ++n_skipped;
             continue;
         }
         const uint64_t src_rva64 = (uint64_t)txt->VirtualAddress + fn.offset;
         const uint64_t dst_rva64 = first_reloc - (uint64_t)base;
         if (src_rva64 + 5ULL > buf_size) {
-            println("[warn] emit_trampolines: '%s' src_rva=0x%llX out of buffer — skipped", fn.name.c_str(),
+            println(MSG_WARN "emit_trampolines: '%s' src_rva=0x%llX out of buffer — skipped", fn.name.c_str(),
                     (unsigned long long)src_rva64);
             ++n_skipped;
             continue;
         }
         if (dst_rva64 >= buf_size) {
-            println("[warn] emit_trampolines: '%s' dst_rva=0x%llX out of buffer — skipped", fn.name.c_str(),
+            println(MSG_WARN "emit_trampolines: '%s' dst_rva=0x%llX out of buffer — skipped", fn.name.c_str(),
                     (unsigned long long)dst_rva64);
             ++n_skipped;
             continue;
@@ -3014,7 +3013,7 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             uint32_t pos = from;
             while (pos < to) {
                 const uint32_t rem = to - pos;
-                const auto& f = kDecoyFrags[ent8_rand32() % (sizeof(kDecoyFrags) / sizeof(kDecoyFrags[0]))];
+                const auto& f = kDecoyFrags[ent8_rand32() % ARRAY_SIZE(kDecoyFrags)];
                 if (f[0] == 4u && rem >= 4u) {
                     base[pos + 0] = f[1];
                     base[pos + 1] = f[2];
@@ -3085,7 +3084,7 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
     constexpr uint32_t kPdataOffset = 4104u;
     const uint64_t null_unwind_rva64 = (uint64_t)sec_stub->VirtualAddress + kNullUnwindOffset;
     if (kNullUnwindOffset + 4u > sec_stub->SizeOfRawData || null_unwind_rva64 + 4ULL > buf_size) {
-        println("[warn] emit_textx_pdata: no space for null UNWIND_INFO — skipped");
+        println(MSG_WARN "emit_textx_pdata: no space for null UNWIND_INFO — skipped");
         return;
     }
     uint32_t null_unwind_rva = (uint32_t)null_unwind_rva64;
@@ -3221,14 +3220,14 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
     const uint64_t buf_avail = (pdata_rva64 < buf_size) ? (buf_size - pdata_rva64) : 0ULL;
     uint32_t max_cap = (uint32_t)(min(stub_raw_avail, buf_avail) / 12ULL);
     if (max_cap == 0) {
-        println("[warn] emit_textx_pdata: no space in .rsdata — skipped");
+        println(MSG_WARN "emit_textx_pdata: no space in .rsdata — skipped");
         return;
     }
     uint32_t pdata_rva = (uint32_t)pdata_rva64;
     uint32_t count = 0;
     for (const auto& e : entries) {
         if (count >= max_cap) {
-            println("[warn] emit_textx_pdata: capacity exhausted at %u — increase .rsdata", count);
+            println(MSG_WARN "emit_textx_pdata: capacity exhausted at %u — increase .rsdata", count);
             break;
         }
         auto* p = reinterpret_cast<uint32_t*>(buf + pdata_rva + count * 12);
@@ -3238,7 +3237,7 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
         ++count;
     }
     if (count == 0) {
-        println("[warn] emit_textx_pdata: no entries written");
+        println(MSG_WARN "emit_textx_pdata: no entries written");
         return;
     }
     if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
@@ -3278,7 +3277,7 @@ void obfuscator::run_semantic_scan() {
     fn_stats.reserve(6);
     auto t_start = chrono::high_resolution_clock::now();
     for (auto& fn : functions) {
-        if (fn.size > 32768) {
+        if (fn.size > FN_SIZE_SKIP_THRESHOLD) {
             ++n_skip;
             ++n_cfg_large;
             continue;
@@ -3293,7 +3292,7 @@ void obfuscator::run_semantic_scan() {
             ++n_skip;
             continue;
         }
-        if ((int)fa.blocks.size() > 2000) {
+        if ((int)fa.blocks.size() > BB_COUNT_SKIP_THRESHOLD) {
             ++n_skip;
             continue;
         }
@@ -3377,7 +3376,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     const bool is_kernel = (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE);
     const size_t cff_instr_limit = is_kernel ? 400u : 600u;
     const size_t cff_block_limit = is_kernel ? 96u : 128u;
-    const int progress_interval = 100;
+    const int progress_interval = PROGRESS_LOG_INTERVAL;
     if (is_kernel) {
         dbg_log("[dbg] Kernel binary detected (NATIVE subsystem)\n");
     } else {
@@ -3592,10 +3591,10 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                 phase = "analysis_lookup";
                 FuncAnalysis local_fa;
                 const FuncAnalysis* fa = nullptr;
-                if (txt_base && text_sec && func->size >= 8 && func->size <= 32768) {
+                if (txt_base && text_sec && func->size >= 8 && func->size <= FN_SIZE_SKIP_THRESHOLD) {
                     uint64_t base_rva = (uint64_t)text_sec->VirtualAddress + func->offset;
                     local_fa = analyze_function_ent8(txt_base + func->offset, func->size, base_rva);
-                    if (local_fa.valid && (int)local_fa.blocks.size() <= 2000) {
+                    if (local_fa.valid && (int)local_fa.blocks.size() <= BB_COUNT_SKIP_THRESHOLD) {
                         fa = &local_fa;
                         for (auto& ins : func->instructions) {
                             if (ins.runtime_address >= buf_base) {
@@ -4101,7 +4100,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                     if (ep_found) {
                         ep_function_found = true;
                         if (!ep_focus_announced && ep_focus_cnt >= 0) {
-                            dbg_log("[EP-FOCUS] fn='%s' ep_rva=0x%08X block=%d focus_blocks=%d\n", func->name.c_str(),
+                            dbg_log(MSG_EP_FOCUS "fn='%s' ep_rva=0x%08X block=%d focus_blocks=%d\n", func->name.c_str(),
                                     original_ep_rva, ep_block_id, ep_focus_cnt);
                             ep_focus_announced = true;
                         }
@@ -4110,7 +4109,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                     total_stats.add_from(slot);
                 } else {
                     if (!fail_msg.empty()) {
-                        dbg_log("[warn] obfuscation exception in fn '%s' phase=%s: %s\n", func->name.c_str(),
+                        dbg_log(MSG_WARN "obfuscation exception in fn '%s' phase=%s: %s\n", func->name.c_str(),
                                 fail_phase.c_str(), fail_msg.c_str());
                     }
                     failed_or_skipped.push_back(fi);
@@ -4149,7 +4148,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     total_size_used = textx_consumed;
 
     dbg_log("[dbg] obfuscation loop: completed (%d processed)\n", cnt_fns_done);
-    dbg_log("[EP-FOCUS] ep_rva=0x%08X in_text=%d func_found=%d\n", original_ep_rva, ep_in_text ? 1 : 0,
+    dbg_log(MSG_EP_FOCUS "ep_rva=0x%08X in_text=%d func_found=%d\n", original_ep_rva, ep_in_text ? 1 : 0,
             ep_function_found ? 1 : 0);
     dbg_log("[dbg] shuffle_basic_blocks: %d functions shuffled\n", total_stats.shuffle);
 

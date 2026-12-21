@@ -351,7 +351,7 @@ bool obfuscator::insert_stack_canary(vector<obfuscator::function_t>::iterator& f
     a.cmp(x86::word_ptr(x86::r8), 0x5A4D);
     a.jne(fail_lbl);
     a.mov(x86::eax, x86::dword_ptr(x86::r8, 0x3C));
-    a.cmp(x86::eax, 0x1000);
+    a.cmp(x86::eax, (int32_t)PE_HEADER_CAP);
     a.jae(fail_lbl);
     a.cmp(x86::dword_ptr(x86::r8, x86::rax), 0x00004550);
     a.jne(fail_lbl);
@@ -531,7 +531,7 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     a.cmp(x86::word_ptr(x86::r8), 0x5A4D);
     a.jne(fail_lbl);
     a.mov(x86::edx, x86::dword_ptr(x86::r8, 0x3C));
-    a.cmp(x86::edx, 0x1000);
+    a.cmp(x86::edx, (int32_t)PE_HEADER_CAP);
     a.jae(fail_lbl);
     a.lea(x86::r9, x86::qword_ptr(x86::r8, x86::rdx));
     a.cmp(x86::dword_ptr(x86::r9), 0x00004550);

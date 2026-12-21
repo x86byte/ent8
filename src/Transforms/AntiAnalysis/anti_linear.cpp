@@ -81,8 +81,8 @@ static vector<uint8_t> gadget_linear_greedy_skip() {
         {0x48, 0x81, 0xC4}, // add rsp, imm32
         {0xC7, 0x05},       // mov dword [rip+disp32], imm32
     };
-    const auto& f = fillers[ent8_rand32() % (sizeof(fillers) / sizeof(fillers[0]))];
-    const auto& t = tails[ent8_rand32() % (sizeof(tails) / sizeof(tails[0]))];
+    const auto& f = fillers[ent8_rand32() % ARRAY_SIZE(fillers)];
+    const auto& t = tails[ent8_rand32() % ARRAY_SIZE(tails)];
     const uint8_t skip = (uint8_t)(f.size() + t.size());
     vector<uint8_t> out;
     out.reserve(2u + skip);
@@ -104,7 +104,7 @@ static vector<uint8_t> gadget_linear_ff_trap() {
         {0xCC, 0xFF, 0x15},       // int3 + call [rip+disp32]
         {0x90, 0xFF, 0x25},       // nop + jmp [rip+disp32]
     };
-    const auto& f = forms[ent8_rand32() % (sizeof(forms) / sizeof(forms[0]))];
+    const auto& f = forms[ent8_rand32() % ARRAY_SIZE(forms)];
     vector<uint8_t> out = {0xEB, (uint8_t)f.size()};
     out.insert(out.end(), f.begin(), f.end());
     return out;
@@ -123,9 +123,9 @@ static vector<uint8_t> gadget_linear_cascade() {
     static const uint8_t tail_tbl[][2] = {
         {0x48, 0xB8}, {0x49, 0xBB}, {0x0F, 0x84}, {0xFF, 0x25},
     };
-    const auto& lead = lead_tbl[ent8_rand32() % (sizeof(lead_tbl) / sizeof(lead_tbl[0]))];
-    const auto& mid = mid_tbl[ent8_rand32() % (sizeof(mid_tbl) / sizeof(mid_tbl[0]))];
-    const auto& tail = tail_tbl[ent8_rand32() % (sizeof(tail_tbl) / sizeof(tail_tbl[0]))];
+    const auto& lead = lead_tbl[ent8_rand32() % ARRAY_SIZE(lead_tbl)];
+    const auto& mid = mid_tbl[ent8_rand32() % ARRAY_SIZE(mid_tbl)];
+    const auto& tail = tail_tbl[ent8_rand32() % ARRAY_SIZE(tail_tbl)];
     return {0xEB, 0x04, lead[0], lead[1], mid[0], mid[1], 0xEB, 0x02, tail[0], tail[1]};
 }
 
@@ -140,7 +140,7 @@ static vector<uint8_t> gadget_linear_prefix_collision() {
         {0x66, 0x0F, 0x3A, 0x0F}, // palignr (consumes ModRM + disp + imm8)
         {0xF3, 0x0F, 0x38, 0xF0}, // crc32 prefix (consumes ModRM + disp)
     };
-    const auto& f = forms[ent8_rand32() % (sizeof(forms) / sizeof(forms[0]))];
+    const auto& f = forms[ent8_rand32() % ARRAY_SIZE(forms)];
     vector<uint8_t> out = {0xEB, (uint8_t)f.size()};
     out.insert(out.end(), f.begin(), f.end());
     return out;
@@ -154,7 +154,7 @@ static vector<uint8_t> gadget_linear_fake_boundary() {
         {0x48, 0x83, 0xC4, 0x28, 0xC3, 0xE8},
         {0xCC, 0xCC, 0xFF, 0x25},
     };
-    const auto& f = forms[ent8_rand32() % (sizeof(forms) / sizeof(forms[0]))];
+    const auto& f = forms[ent8_rand32() % ARRAY_SIZE(forms)];
     vector<uint8_t> out = {0xEB, (uint8_t)f.size()};
     out.insert(out.end(), f.begin(), f.end());
     return out;
@@ -187,7 +187,7 @@ bool obfuscator::obfuscate_ff(vector<obfuscator::function_t>::iterator& function
 // 64-bit LEA identity encodings: lea r64, [r64 + 0] (zero flags, zero reg delta, zero mem).
 static vector<uint8_t> junk_lea_zero_disp() {
     static const uint8_t regs[] = {0, 1, 2, 3, 6, 7}; // rax, rcx, rdx, rbx, rsi, rdi (or r8..r11, r14, r15)
-    const uint8_t r = regs[ent8_rand32() % (sizeof(regs) / sizeof(regs[0]))];
+    const uint8_t r = regs[ent8_rand32() % ARRAY_SIZE(regs)];
     const uint8_t rex = (ent8_rand32() & 1u) ? 0x4Du : 0x48u;
     if ((ent8_rand32() & 1u) == 0u) {
         return {rex, 0x8D, (uint8_t)(0x40u | (r << 3) | r), 0x00};
@@ -198,7 +198,7 @@ static vector<uint8_t> junk_lea_zero_disp() {
 // 64-bit self XCHG encodings: xchg r64, r64 (REX.W avoids 32-bit zero-extension; zero flags).
 static vector<uint8_t> junk_xchg_self64() {
     static const uint8_t regs[] = {0, 1, 2, 3, 6, 7};
-    const uint8_t r = regs[ent8_rand32() % (sizeof(regs) / sizeof(regs[0]))];
+    const uint8_t r = regs[ent8_rand32() % ARRAY_SIZE(regs)];
     const uint8_t rex = (ent8_rand32() & 1u) ? 0x4Du : 0x48u;
     return {rex, 0x87, (uint8_t)(0xC0u | (r << 3) | r)};
 }
@@ -206,7 +206,7 @@ static vector<uint8_t> junk_xchg_self64() {
 // 64-bit self CMOVcc encodings: cmovcc r64, r64 (zero flags, preserves full 64-bit reg).
 static vector<uint8_t> junk_cmov_self64() {
     static const uint8_t regs[] = {0, 1, 2, 3, 6, 7};
-    const uint8_t r = regs[ent8_rand32() % (sizeof(regs) / sizeof(regs[0]))];
+    const uint8_t r = regs[ent8_rand32() % ARRAY_SIZE(regs)];
     const uint8_t rex = (ent8_rand32() & 1u) ? 0x4Du : 0x48u;
     const uint8_t cc = (uint8_t)(0x40u + (ent8_rand32() % 16u));
     return {rex, 0x0F, cc, (uint8_t)(0xC0u | (r << 3) | r)};
@@ -235,7 +235,7 @@ static vector<uint8_t> junk_dead_data_island() {
     out.push_back(0xEB);
     out.push_back(n);
     for (uint8_t i = 0; i < n; ++i) {
-        out.push_back(dead_pool[ent8_rand32() % (sizeof(dead_pool) / sizeof(dead_pool[0]))]);
+        out.push_back(dead_pool[ent8_rand32() % ARRAY_SIZE(dead_pool)]);
     }
     return out;
 }

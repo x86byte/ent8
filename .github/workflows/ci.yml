@@ -144,6 +144,19 @@ jobs:
               echo [ERROR] Obfuscated Rust DLL output did not match baseline
               exit /b 1
             )
+            rustc -O -g tests\bench_realworld_rs.rs -o ci_work\realworld_rs.exe
+            if errorlevel 1 exit /b 1
+            ci_work\realworld_rs.exe > ci_work\rw_rs_base.txt 2>nul
+            if errorlevel 1 exit /b 1
+            build\bin\Release\ent8.exe ci_work\realworld_rs.exe
+            if errorlevel 1 exit /b 1
+            ci_work\realworld_rs.ent8.exe > ci_work\rw_rs_obf.txt 2>nul
+            if errorlevel 1 exit /b 1
+            fc /b ci_work\rw_rs_base.txt ci_work\rw_rs_obf.txt
+            if errorlevel 1 (
+              echo [ERROR] Obfuscated Rust Real-World benchmark output did not match baseline
+              exit /b 1
+            )
           )
           cl /nologo /O2 /GS- /EHs-c- /Gy tests\SysBins\driver_native.cpp /Fo:ci_work\driver_native.obj /Fe:ci_work\driver_native.sys /link /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /NODEFAULTLIB /DYNAMICBASE /NXCOMPAT /FIXED:NO /OPT:REF /OPT:ICF
           if errorlevel 1 exit /b 1

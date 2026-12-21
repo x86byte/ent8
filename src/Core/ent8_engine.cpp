@@ -667,6 +667,29 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     };
 
     vector<HiddenIatEntry> hidden_iats;
+    vector<pair<uint32_t, uint32_t>> ro_restore_ranges;
+    auto mark_section_rw_for_init = [&](PIMAGE_SECTION_HEADER sec_hdr) {
+        if (!sec_hdr)
+            return;
+        if ((sec_hdr->Characteristics & IMAGE_SCN_MEM_WRITE) == 0u) {
+            if ((sec_hdr->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0u) {
+                const uint32_t rva = sec_hdr->VirtualAddress;
+                const uint32_t sz = sec_hdr->Misc.VirtualSize ? sec_hdr->Misc.VirtualSize : sec_hdr->SizeOfRawData;
+                if (rva && sz) {
+                    bool seen = false;
+                    for (const auto& r : ro_restore_ranges) {
+                        if (r.first == rva) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen)
+                        ro_restore_ranges.emplace_back(rva, sz);
+                }
+            }
+            sec_hdr->Characteristics |= IMAGE_SCN_MEM_WRITE;
+        }
+    };
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT &&
         opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress != 0) {
         const uint32_t imp_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
@@ -787,7 +810,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 memset(buf + ibn_rva, 0, 2 + fn_len);
                 ilt[i] = dummy_ilt;
                 if (auto* sec_hdr = pe->section_at_rva(slot_rva)) {
-                    sec_hdr->Characteristics |= IMAGE_SCN_MEM_WRITE;
+                    mark_section_rw_for_init(sec_hdr);
                 }
             }
         }
@@ -1157,7 +1180,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             }
 
             if (!enc_strings.empty())
-                sec_rdata->Characteristics |= IMAGE_SCN_MEM_WRITE;
+                mark_section_rw_for_init(sec_rdata);
         }
     }
     last_enc_strings = (uint32_t)enc_strings.size();
@@ -1470,7 +1493,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.bind(common_body);
     }
 
-    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+    asmjit::Label nt_find = a.newLabel();
+    const bool has_nt_find = (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE);
+    if (has_nt_find) {
         asmjit::Label dbg_ok = a.newLabel();
         asmjit::x86::Mem peb_mem = x86::qword_ptr(0x60);
         peb_mem.setSegment(x86::gs);
@@ -1504,26 +1529,79 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         const int32_t off_dr2 = (int32_t)offsetof(CONTEXT, Dr2);
         const int32_t off_dr3 = (int32_t)offsetof(CONTEXT, Dr3);
 
-        // Helper inline walker over PEB -> Ldr -> InMemoryOrderModuleList -> ntdll.dll (2nd entry)
-        asmjit::Label nt_find = a.newLabel(), nt_after = a.newLabel();
+        // Helper inline walker over PEB -> Ldr -> InMemoryOrderModuleList matching ntdll.dll by hash
+        const uint32_t h_ntdll = keyed_hash_cstr("ntdll.dll");
+        asmjit::Label nt_after = a.newLabel();
         a.jmp(nt_after);
         a.bind(nt_find);
         {
+            asmjit::Label mod_loop = a.newLabel(), mod_hl = a.newLabel(), mod_lc = a.newLabel();
+            asmjit::Label mod_next = a.newLabel(), mod_found = a.newLabel(), mod_nf = a.newLabel();
+            asmjit::Label nl = a.newLabel(), nf = a.newLabel(), hl = a.newLabel(), hd = a.newLabel();
+            a.push(x86::rbx);
+            a.push(x86::r12);
+            a.mov(x86::r12d, x86::ecx);
             asmjit::x86::Mem peb_nt = x86::qword_ptr(0x60);
             peb_nt.setSegment(x86::gs);
             a.mov(x86::rax, peb_nt);
             a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18)); // Ldr
-            a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x20)); // InMemoryOrder.Flink (exe)
-            a.mov(x86::rax, x86::qword_ptr(x86::rax));       // ntdll.dll
-            a.mov(x86::r8, x86::qword_ptr(x86::rax, 0x20));  // DllBase
+            a.lea(x86::rdx, x86::qword_ptr(x86::rax, 0x20)); // &InMemoryOrderModuleList head
+            a.mov(x86::rbx, x86::qword_ptr(x86::rdx));       // first entry
+            a.mov(x86::r11d, 64);
+            a.bind(mod_loop);
+            a.cmp(x86::rbx, x86::rdx);
+            a.je(mod_nf);
+            a.test(x86::r11d, x86::r11d);
+            a.jz(mod_nf);
+            a.dec(x86::r11d);
+            a.movzx(x86::ecx, x86::word_ptr(x86::rbx, 0x48)); // BaseDllName.Length (bytes)
+            a.shr(x86::ecx, 1);
+            a.test(x86::ecx, x86::ecx);
+            a.jz(mod_next);
+            a.mov(x86::r10, x86::qword_ptr(x86::rbx, 0x50)); // BaseDllName.Buffer
+            a.test(x86::r10, x86::r10);
+            a.jz(mod_next);
+            a.mov(x86::eax, (int32_t)seal_hash_basis_);
+            a.bind(mod_hl);
+            a.movzx(x86::esi, x86::word_ptr(x86::r10));
+            a.cmp(x86::esi, 'A');
+            a.jb(mod_lc);
+            a.cmp(x86::esi, 'Z');
+            a.ja(mod_lc);
+            a.or_(x86::esi, 0x20);
+            a.bind(mod_lc);
+            a.xor_(x86::eax, x86::esi);
+            a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+            a.rol(x86::eax, seal_hash_rot_);
+            a.add(x86::r10, 2);
+            a.dec(x86::ecx);
+            a.jnz(mod_hl);
+            a.cmp(x86::eax, (int32_t)h_ntdll);
+            a.je(mod_found);
+            a.bind(mod_next);
+            a.mov(x86::rbx, x86::qword_ptr(x86::rbx));
+            a.jmp(mod_loop);
+            a.bind(mod_nf);
+            a.pop(x86::r12);
+            a.pop(x86::rbx);
+            a.xor_(x86::eax, x86::eax);
+            a.ret();
+            a.bind(mod_found);
+            a.mov(x86::r8, x86::qword_ptr(x86::rbx, 0x20)); // DllBase
+            a.mov(x86::ecx, x86::r12d);
+            a.pop(x86::r12);
+            a.pop(x86::rbx);
+            a.test(x86::r8, x86::r8);
+            a.jz(nf);
             a.mov(x86::edx, x86::dword_ptr(x86::r8, 0x3C));
             a.add(x86::rdx, x86::r8);
             a.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88));
+            a.test(x86::edx, x86::edx);
+            a.jz(nf);
             a.add(x86::rdx, x86::r8);
             a.mov(x86::r9d, x86::dword_ptr(x86::rdx, 0x18));
             a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20));
             a.add(x86::r10, x86::r8);
-            asmjit::Label nl = a.newLabel(), nf = a.newLabel(), hl = a.newLabel(), hd = a.newLabel();
             a.bind(nl);
             a.test(x86::r9d, x86::r9d);
             a.jz(nf);
@@ -2113,6 +2191,38 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.inc(x86::ebx);
             a.cmp(x86::ebx, iat_cnt);
             a.jb(iloop);
+        }
+
+        if (has_nt_find && !ro_restore_ranges.empty()) {
+            const uint32_t h_nt_prot = keyed_hash_cstr("NtProtectVirtualMemory");
+            asmjit::Label skip_prot = a.newLabel();
+            a.push(x86::r11);
+            a.push(x86::rbx);
+            a.mov(x86::rbx, x86::rsp);
+            a.and_(x86::rsp, -16);
+            a.sub(x86::rsp, 0x48);
+            a.mov(x86::ecx, (int32_t)h_nt_prot);
+            a.call(nt_find);
+            a.test(x86::rax, x86::rax);
+            a.jz(skip_prot);
+            a.mov(x86::r15, x86::rax);
+            for (const auto& rr : ro_restore_ranges) {
+                a.mov(x86::r11, x86::qword_ptr(x86::rbx, 8));
+                a.lea(x86::rax, x86::qword_ptr(x86::r11, (int32_t)rr.first));
+                a.mov(x86::qword_ptr(x86::rsp, 0x28), x86::rax);
+                a.mov(x86::qword_ptr(x86::rsp, 0x30), (int64_t)rr.second);
+                a.lea(x86::rax, x86::qword_ptr(x86::rsp, 0x38));
+                a.mov(x86::qword_ptr(x86::rsp, 0x20), x86::rax);
+                a.mov(x86::r9d, 2); // PAGE_READONLY
+                a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x30));
+                a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x28));
+                a.mov(x86::rcx, -1);
+                a.call(x86::r15);
+            }
+            a.bind(skip_prot);
+            a.mov(x86::rsp, x86::rbx);
+            a.pop(x86::rbx);
+            a.pop(x86::r11);
         }
 
         asmjit::Label arm_bad = a.newLabel();
@@ -4018,7 +4128,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                         if (!budget_light && !cap_heavy && !is_block_head && !fragile_point) {
                             if (!inserted_before && func->antidisassembly && !ins->isjmpcall &&
                                 ins->raw_bytes[0] == 0xFF) {
-                                if ((ent8_rand32() & 1u) == 0u && obfuscate_ff(func, ins, !is_kernel)) {
+                                if ((ent8_rand32() & 1u) == 0u &&
+                                    obfuscate_ff(func, ins, !is_kernel && !pe->cet_compat())) {
                                     ++cnt_anti_linear;
                                     inserted_before = true;
                                 } else if (mangle_ff(func, ins)) {
@@ -4027,7 +4138,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                 }
                             }
                             if (!inserted_before && func->antidisassembly && OBF_GATE(18) &&
-                                obfuscate_ff(func, ins, !is_kernel)) {
+                                obfuscate_ff(func, ins, !is_kernel && !pe->cet_compat())) {
                                 ++cnt_anti_linear;
                                 inserted_before = true;
                             }

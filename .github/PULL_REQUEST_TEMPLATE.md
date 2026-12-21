@@ -4,12 +4,14 @@ Describe the change and why it is needed.
 
 ## Scope
 
-- [ ] `_MAIN/` (CLI / entry point)
-- [ ] `Core/` (engine / orchestration)
-- [ ] `PE/` (PE parser / writer)
-- [ ] `Materialization/` (CFG / SSA / semantic analysis)
-- [ ] `Instrumentation/` (transform passes)
-- [ ] `Utils/` (PDB parser / helpers)
+- [ ] `src/Driver/` (CLI / entry point)
+- [ ] `src/Core/` / `include/ent8/Core/` (engine / orchestration)
+- [ ] `src/BinaryFormat/` / `include/ent8/BinaryFormat/` (PE parser / writer)
+- [ ] `src/Analysis/` / `include/ent8/Analysis/` (CFG / SSA / semantic analysis)
+- [ ] `src/Transforms/` (control-flow, mutation, anti-analysis passes)
+- [ ] `src/VMEngine/` (bytecode VM engine)
+- [ ] `src/Support/` / `include/ent8/Support/` (PDB parser / helpers)
+- [ ] `gui/` (GUI)
 - [ ] `tests/` (test cases)
 - [ ] Build / CI / documentation
 

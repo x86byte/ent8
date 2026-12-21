@@ -4,7 +4,7 @@ using namespace std;
 
 bool obfuscator::mangle_push(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
     if (ins->runtime_address == 0 || ins->is_first_instruction) return false;
-    const auto& op0 = ins->zyinstr.operands[0];
+    const auto& op0 = ins->zyinstr->operands[0];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op0.size != 64) return false;
     ZydisRegister r64 = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op0.reg.value);
     if (r64 == ZYDIS_REGISTER_RSP) return false;
@@ -38,7 +38,7 @@ bool obfuscator::mangle_push(vector<function_t>::iterator& func, vector<instruct
 
 bool obfuscator::mangle_pop(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
     if (ins->runtime_address == 0 || ins->is_first_instruction) return false;
-    const auto& op0 = ins->zyinstr.operands[0];
+    const auto& op0 = ins->zyinstr->operands[0];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op0.size != 64) return false;
     ZydisRegister r64 = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op0.reg.value);
     if (r64 == ZYDIS_REGISTER_RSP) return false;

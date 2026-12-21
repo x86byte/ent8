@@ -6,7 +6,7 @@ static bool next_is_jcc(const vector<obfuscator::instruction_t>& instrs,
                         vector<obfuscator::instruction_t>::const_iterator it) {
     ++it;
     for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
-        auto m = it->zyinstr.info.mnemonic;
+        auto m = it->zyinstr->info.mnemonic;
         if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
             m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND || m == ZYDIS_MNEMONIC_OR || m == ZYDIS_MNEMONIC_CALL ||
             m == ZYDIS_MNEMONIC_RET)
@@ -44,8 +44,8 @@ static bool splice_replacement(obfuscator* self, vector<obfuscator::function_t>:
 
 bool obfuscator::mangle_sub(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
     if (ins->is_first_instruction || ins->has_relative || next_is_jcc(func->instructions, ins)) return false;
-    const auto& op0 = ins->zyinstr.operands[0];
-    const auto& op1 = ins->zyinstr.operands[1];
+    const auto& op0 = ins->zyinstr->operands[0];
+    const auto& op1 = ins->zyinstr->operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || (op0.size != 32 && op0.size != 64)) return false;
 
     auto base0 = resolve_reg(op0.reg.value);
@@ -138,7 +138,7 @@ bool obfuscator::mangle_sub(vector<function_t>::iterator& func, vector<instructi
 
 bool obfuscator::mangle_neg(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
     if (ins->is_first_instruction || next_is_jcc(func->instructions, ins)) return false;
-    const auto& op0 = ins->zyinstr.operands[0];
+    const auto& op0 = ins->zyinstr->operands[0];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || (op0.size != 32 && op0.size != 64)) return false;
     auto base0 = resolve_reg(op0.reg.value);
     if (!base0.isValid() || base0.id() == x86::rsp.id()) return false;
@@ -175,7 +175,7 @@ bool obfuscator::mangle_neg(vector<function_t>::iterator& func, vector<instructi
 
 bool obfuscator::mangle_not(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
     if (ins->is_first_instruction) return false;
-    const auto& op0 = ins->zyinstr.operands[0];
+    const auto& op0 = ins->zyinstr->operands[0];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || (op0.size != 32 && op0.size != 64)) return false;
     auto base0 = resolve_reg(op0.reg.value);
     if (!base0.isValid() || base0.id() == x86::rsp.id()) return false;
@@ -214,12 +214,12 @@ bool obfuscator::mangle_not(vector<function_t>::iterator& func, vector<instructi
 
 bool obfuscator::mangle_incdec(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
     if (ins->is_first_instruction || next_is_jcc(func->instructions, ins)) return false;
-    const auto& op0 = ins->zyinstr.operands[0];
+    const auto& op0 = ins->zyinstr->operands[0];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || (op0.size != 32 && op0.size != 64)) return false;
     auto base0 = resolve_reg(op0.reg.value);
     if (!base0.isValid() || base0.id() == x86::rsp.id()) return false;
 
-    bool is_inc = (ins->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_INC);
+    bool is_inc = (ins->zyinstr->info.mnemonic == ZYDIS_MNEMONIC_INC);
     int32_t target = is_inc ? 1 : -1;
     int32_t k = (int32_t)(ent8_rand32() % 4095u + 17u);
     int32_t rest = target - k;

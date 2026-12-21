@@ -415,7 +415,7 @@ static bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uin
     };
     if (ins.is_first_instruction || ins.has_relative || ins.isjmpcall) return false;
 
-    const auto& zy = ins.zyinstr;
+    const auto& zy = *ins.zyinstr;
     auto mn = zy.info.mnemonic;
 
     // 0-operand implicit instructions
@@ -2119,8 +2119,8 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     bc_ins.load(func->func_id, {0x90});
     bc_ins.block_id = seq_bid;
     bc_ins.raw_bytes = enc_bc;
-    bc_ins.zyinstr.info.length = (ZyanU8)enc_bc.size();
-    bc_ins.zyinstr.info.mnemonic = ZYDIS_MNEMONIC_NOP;
+    bc_ins.zyinstr->info.length = (ZyanU8)enc_bc.size();
+    bc_ins.zyinstr->info.mnemonic = ZYDIS_MNEMONIC_NOP;
     bc_ins.runtime_address = 0;
     bc_ins.has_relative = false;
     bc_ins.isjmpcall = false;
@@ -2133,7 +2133,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     uint32_t cur_off = 0u;
     for (size_t i = 0; i < jit2.size(); ++i) {
         offs[i] = cur_off;
-        cur_off += jit2[i].zyinstr.info.length;
+        cur_off += jit2[i].zyinstr->info.length;
     }
     unordered_map<int64_t, int> off_to_inst_id;
     off_to_inst_id.reserve(jit2.size() * 2 + 1);
@@ -2147,7 +2147,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
             rel = *(int8_t*)(&jit2[i].raw_bytes[jit2[i].relative.offset]);
         else if (jit2[i].relative.size == 32)
             rel = *(int32_t*)(&jit2[i].raw_bytes[jit2[i].relative.offset]);
-        int64_t target_off = (int64_t)offs[i] + jit2[i].zyinstr.info.length + rel;
+        int64_t target_off = (int64_t)offs[i] + jit2[i].zyinstr->info.length + rel;
         auto tit = off_to_inst_id.find(target_off);
         if (tit != off_to_inst_id.end()) {
             jit2[i].relative.target_func_id = func->func_id;

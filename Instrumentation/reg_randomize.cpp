@@ -26,15 +26,15 @@ bool obfuscator::randomize_register_usage(vector<obfuscator::function_t>::iterat
             continue;
         if (!OBF_GATE(6)) continue;
 
-        auto mn = ins.zyinstr.info.mnemonic;
+        auto mn = ins.zyinstr->info.mnemonic;
         if (mn != ZYDIS_MNEMONIC_ADD && mn != ZYDIS_MNEMONIC_SUB && mn != ZYDIS_MNEMONIC_XOR &&
             mn != ZYDIS_MNEMONIC_AND && mn != ZYDIS_MNEMONIC_OR && mn != ZYDIS_MNEMONIC_CMP &&
             mn != ZYDIS_MNEMONIC_TEST)
             continue;
 
-        if (ins.zyinstr.info.operand_count_visible != 2) continue;
-        const auto& op0 = ins.zyinstr.operands[0];
-        const auto& op1 = ins.zyinstr.operands[1];
+        if (ins.zyinstr->info.operand_count_visible != 2) continue;
+        const auto& op0 = ins.zyinstr->operands[0];
+        const auto& op1 = ins.zyinstr->operands[1];
         if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_REGISTER) continue;
         if (op0.size != op1.size || (op0.size != 32 && op0.size != 64)) continue;
 

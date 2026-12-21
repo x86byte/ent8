@@ -8,7 +8,7 @@ static vector<ZydisRegister> get_function_dead_registers(vector<obfuscator::func
     vector<ZydisRegister> result;
     RegSet used_regs;
     for (auto& instr : func_iter->instructions) {
-        auto& zy = instr.zyinstr;
+        auto& zy = *instr.zyinstr;
         for (size_t i = 0; i < zy.info.operand_count; ++i) {
             auto& op = zy.operands[i];
             if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
@@ -83,7 +83,7 @@ bool obfuscator::polymorphic_instruction(vector<obfuscator::function_t>::iterato
 bool obfuscator::inject_garbage_junk(vector<obfuscator::function_t>::iterator& func_iter,
                                      vector<obfuscator::instruction_t>::iterator& instr_iter, const InstrInfo& info) {
     if (instr_iter->isjmpcall) return false;
-    if (instr_iter->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_RET) return false;
+    if (instr_iter->zyinstr->info.mnemonic == ZYDIS_MNEMONIC_RET) return false;
     static const ZydisRegister safe_regs[] = {ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_R10,
                                               ZYDIS_REGISTER_R11};
     int count = 1 + (int)(ent8_rand32() % 2u);
@@ -119,7 +119,7 @@ bool obfuscator::inject_garbage_junk(vector<obfuscator::function_t>::iterator& f
 bool obfuscator::inject_fake_call_graph(vector<obfuscator::function_t>::iterator& func_iter) {
     auto& instrs = func_iter->instructions;
     if (instrs.size() < 4) return false;
-    auto last_m = instrs.back().zyinstr.info.mnemonic;
+    auto last_m = instrs.back().zyinstr->info.mnemonic;
     if (last_m != ZYDIS_MNEMONIC_RET && last_m != ZYDIS_MNEMONIC_JMP && last_m != ZYDIS_MNEMONIC_UD2 &&
         last_m != ZYDIS_MNEMONIC_INT3)
         return false;
@@ -155,7 +155,7 @@ bool obfuscator::inject_fake_call_graph(vector<obfuscator::function_t>::iterator
     };
     for (auto& inst : jit) {
         inst.block_id = tail_bid;
-        if (inst.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_CALL) {
+        if (inst.zyinstr->info.mnemonic == ZYDIS_MNEMONIC_CALL) {
             inst.has_relative = false;
             inst.isjmpcall = false;
             uint32_t fake = fake_targets[ent8_rand32() % 8u];

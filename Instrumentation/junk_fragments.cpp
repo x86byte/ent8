@@ -10,7 +10,7 @@ static vector<ZydisRegister> get_function_dead_registers(vector<obfuscator::func
     vector<ZydisRegister> result;
     RegSet used_regs;
     for (auto& instr : func_iter->instructions) {
-        auto& zy = instr.zyinstr;
+        auto& zy = *instr.zyinstr;
         for (size_t i = 0; i < zy.info.operand_count; ++i) {
             auto& op = zy.operands[i];
             if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
@@ -97,13 +97,13 @@ static bool finalize_tamper_jit(obfuscator* self, asmjit::CodeHolder& ch,
     uint32_t cur_off = 0u;
     for (size_t i = 0; i < jit.size(); ++i) {
         offs[i] = cur_off;
-        cur_off += jit[i].zyinstr.info.length;
+        cur_off += jit[i].zyinstr->info.length;
     }
 
     for (size_t i = 0; i < jit.size(); ++i) {
         jit[i].runtime_address = 0;
         for (const auto& rp : rip_patches) {
-            if (offs[i] == rp.first && jit[i].zyinstr.info.mnemonic == ZYDIS_MNEMONIC_LEA && jit[i].has_relative) {
+            if (offs[i] == rp.first && jit[i].zyinstr->info.mnemonic == ZYDIS_MNEMONIC_LEA && jit[i].has_relative) {
                 jit[i].isjmpcall = false;
                 jit[i].location_of_data = rp.second;
                 jit[i].runtime_address = rp.second;
@@ -113,7 +113,7 @@ static bool finalize_tamper_jit(obfuscator* self, asmjit::CodeHolder& ch,
         if (!jit[i].isjmpcall || !jit[i].has_relative) continue;
         const int64_t rel = (jit[i].relative.size == 8) ? *(const int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset])
                                                         : *(const int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-        const int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
+        const int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr->info.length + rel;
         for (size_t j = 0; j < jit.size(); ++j) {
             if ((int64_t)offs[j] == target_off) {
                 jit[i].relative.target_func_id = func_iter->func_id;

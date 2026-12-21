@@ -5,10 +5,10 @@ using namespace std;
 
 bool obfuscator::interleave_instructions(vector<obfuscator::function_t>::iterator& func_iter,
                                          vector<obfuscator::instruction_t>::iterator& instr_iter) {
-    if (instr_iter->zyinstr.info.mnemonic != ZYDIS_MNEMONIC_MOV) return false;
-    if (instr_iter->zyinstr.info.operand_count < 2) return false;
-    const auto& op0 = instr_iter->zyinstr.operands[0];
-    const auto& op1 = instr_iter->zyinstr.operands[1];
+    if (instr_iter->zyinstr->info.mnemonic != ZYDIS_MNEMONIC_MOV) return false;
+    if (instr_iter->zyinstr->info.operand_count < 2) return false;
+    const auto& op0 = instr_iter->zyinstr->operands[0];
+    const auto& op1 = instr_iter->zyinstr->operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
     if (op1.type != ZYDIS_OPERAND_TYPE_REGISTER && op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE) return false;
     ZydisRegister dst = op0.reg.value;

@@ -7,8 +7,8 @@ using namespace std;
 bool obfuscator::mangle_lea(vector<obfuscator::function_t>::iterator& function,
                             vector<obfuscator::instruction_t>::iterator& instruction) {
     if (!instruction->has_relative || instruction->isjmpcall || instruction->relative.size != 32) return false;
-    if (instruction->zyinstr.operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
-    auto x86_reg = resolve_reg(instruction->zyinstr.operands[0].reg.value);
+    if (instruction->zyinstr->operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
+    auto x86_reg = resolve_reg(instruction->zyinstr->operands[0].reg.value);
     if (!x86_reg.isValid() || !x86_reg.isGpq() || x86_reg.id() == x86::rsp.id()) return false;
 
     auto rand_k = [](uint32_t max_v) -> int32_t {

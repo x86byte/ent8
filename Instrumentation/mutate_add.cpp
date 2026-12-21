@@ -6,7 +6,7 @@ static bool flags_may_be_read_after(const vector<obfuscator::instruction_t>& ins
                                     vector<obfuscator::instruction_t>::const_iterator it) {
     ++it;
     for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
-        auto m = it->zyinstr.info.mnemonic;
+        auto m = it->zyinstr->info.mnemonic;
         if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
             m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND || m == ZYDIS_MNEMONIC_OR || m == ZYDIS_MNEMONIC_CALL ||
             m == ZYDIS_MNEMONIC_RET)
@@ -25,8 +25,8 @@ bool obfuscator::mangle_add(vector<obfuscator::function_t>::iterator& function,
     if (instruction->is_first_instruction || instruction->has_relative) return false;
     if (flags_may_be_read_after(function->instructions, instruction)) return false;
 
-    const auto& op0 = instruction->zyinstr.operands[0];
-    const auto& op1 = instruction->zyinstr.operands[1];
+    const auto& op0 = instruction->zyinstr->operands[0];
+    const auto& op1 = instruction->zyinstr->operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
 
     auto first = resolve_reg(op0.reg.value);

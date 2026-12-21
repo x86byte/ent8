@@ -133,8 +133,8 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
         block_iterator = 0;
         vector<int> block_starts;
         for (const auto& ins : func->instructions) {
-            if (is_jmp_conditional(ins.zyinstr.info) ||
-                (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP && ins.zyinstr.info.raw.imm->size == 8)) {
+            if (is_jmp_conditional(ins.zyinstr->info) ||
+                (ins.zyinstr->info.mnemonic == ZYDIS_MNEMONIC_JMP && ins.zyinstr->info.raw.imm->size == 8)) {
                 if (ins.relative.target_func_id == func->func_id) block_starts.push_back(ins.relative.target_inst_id);
             }
         }
@@ -146,8 +146,8 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
                 if (find(block_starts.begin(), block_starts.end(), func->instructions[si + 1].inst_id) !=
                     block_starts.end()) {
                     split = true;
-                } else if (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_RET ||
-                           (ins.isjmpcall && ins.zyinstr.info.mnemonic != ZYDIS_MNEMONIC_CALL)) {
+                } else if (ins.zyinstr->info.mnemonic == ZYDIS_MNEMONIC_RET ||
+                           (ins.isjmpcall && ins.zyinstr->info.mnemonic != ZYDIS_MNEMONIC_CALL)) {
                     split = true;
                 }
             } else {
@@ -169,7 +169,7 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
     for (auto cur = blocks.begin(); cur != blocks.end(); ++cur) {
         const auto& last = func->instructions[cur->end_slot];
         cur->next_block = cur->block_id + 1;
-        if (last.isjmpcall && is_jmp_conditional(last.zyinstr.info)) {
+        if (last.isjmpcall && is_jmp_conditional(last.zyinstr->info)) {
             for (auto cur2 = blocks.begin(); cur2 != blocks.end(); ++cur2) {
                 if (cur2->first_inst_id == last.relative.target_inst_id) {
                     cur->dst_block = cur2->block_id;
@@ -280,8 +280,8 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
     disp_desync.load(func->func_id, {0x90});
     disp_desync.block_id = entry_bid;
     disp_desync.raw_bytes = {jc1, 0x04, jc2, 0x02, 0x48, 0xB8};
-    disp_desync.zyinstr.info.length = 6;
-    disp_desync.zyinstr.info.mnemonic = ZYDIS_MNEMONIC_NOP;
+    disp_desync.zyinstr->info.length = 6;
+    disp_desync.zyinstr->info.mnemonic = ZYDIS_MNEMONIC_NOP;
     disp_desync.runtime_address = 0;
     disp_desync.has_relative = false;
     disp_desync.isjmpcall = false;
@@ -338,7 +338,7 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
     // Patch dispatcher JNZs and wire decoy cases that target synthetic fake blocks.
     size_t entry_cursor = 0;
     for (size_t idx = cases_start_idx; idx < cases_end_idx; ++idx) {
-        auto mn = out[idx].zyinstr.info.mnemonic;
+        auto mn = out[idx].zyinstr->info.mnemonic;
         if (mn == ZYDIS_MNEMONIC_JNZ) {
             out[idx].relative.target_func_id = func->func_id;
             out[idx].relative.target_inst_id = out[idx + 4].inst_id;
@@ -370,7 +370,7 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
             out.push_back(move(func->instructions[s]));
 
         auto& last_ins = out.back();
-        auto last_mnem = last_ins.zyinstr.info.mnemonic;
+        auto last_mnem = last_ins.zyinstr->info.mnemonic;
         if (last_mnem == ZYDIS_MNEMONIC_RET || last_mnem == ZYDIS_MNEMONIC_JMP || last_mnem == ZYDIS_MNEMONIC_UD2 ||
             last_mnem == ZYDIS_MNEMONIC_INT3)
             continue;
@@ -378,7 +378,7 @@ bool obfuscator::flatten_control_flow(vector<obfuscator::function_t>::iterator& 
         if (cur.next_block < 0 || cur.next_block >= (int)blocks.size()) continue;
 
         const int cur_bid = last_ins.block_id;
-        if (is_jmp_conditional(last_ins.zyinstr.info) && cur.dst_block >= 0 && cur.dst_block < (int)blocks.size()) {
+        if (is_jmp_conditional(last_ins.zyinstr->info) && cur.dst_block >= 0 && cur.dst_block < (int)blocks.size()) {
             const size_t jcc_idx = out.size() - 1;
             emit_transition(cur_bid, state_tokens[cur.next_block]);
             int dst_pr_id = emit_transition(cur_bid, state_tokens[cur.dst_block]);

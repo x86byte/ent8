@@ -6,7 +6,7 @@ static bool mov_flags_may_be_live(const vector<obfuscator::instruction_t>& instr
                                   vector<obfuscator::instruction_t>::const_iterator it) {
     ++it;
     for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
-        auto m = it->zyinstr.info.mnemonic;
+        auto m = it->zyinstr->info.mnemonic;
         if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
             m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND || m == ZYDIS_MNEMONIC_OR || m == ZYDIS_MNEMONIC_CALL ||
             m == ZYDIS_MNEMONIC_RET)
@@ -23,18 +23,18 @@ static bool mov_flags_may_be_live(const vector<obfuscator::instruction_t>& instr
 
 bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function,
                             vector<obfuscator::instruction_t>::iterator& instruction) {
-    if (instruction->zyinstr.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
-        instruction->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-        auto x86_reg = resolve_reg(instruction->zyinstr.operands[0].reg.value);
+    if (instruction->zyinstr->operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+        instruction->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+        auto x86_reg = resolve_reg(instruction->zyinstr->operands[0].reg.value);
         if (x86_reg.isValid() && x86_reg.id() != x86::rsp.id()) {
-            int bit_of_value = instruction->zyinstr.info.raw.imm->size;
+            int bit_of_value = instruction->zyinstr->info.raw.imm->size;
             auto usingregister = x86_reg;
             if (bit_of_value == 8 && !usingregister.isGpb()) return false;
             if (bit_of_value == 16 && !usingregister.isGpw()) return false;
             if (bit_of_value == 32 && !usingregister.isGpd()) return false;
             if (bit_of_value == 64 && !usingregister.isGpq()) return false;
 
-            const size_t imm_off = instruction->zyinstr.info.raw.imm->offset;
+            const size_t imm_off = instruction->zyinstr->info.raw.imm->offset;
             uint8_t* imm_ptr = &instruction->raw_bytes.data()[imm_off];
             const bool keep_flags = mov_flags_may_be_live(function->instructions, instruction);
             auto& ch = acquire_code_holder();

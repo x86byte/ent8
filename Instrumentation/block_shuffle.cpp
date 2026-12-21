@@ -6,7 +6,7 @@
 using namespace std;
 
 static bool never_falls_through(const obfuscator::instruction_t& ins) {
-    auto m = ins.zyinstr.info.mnemonic;
+    auto m = ins.zyinstr->info.mnemonic;
     return m == ZYDIS_MNEMONIC_JMP || m == ZYDIS_MNEMONIC_RET || m == ZYDIS_MNEMONIC_UD2 || m == ZYDIS_MNEMONIC_INT3;
 }
 
@@ -14,19 +14,31 @@ static bool never_falls_through(const obfuscator::instruction_t& ins) {
 // unconditional JMP/RET/UD2 at the end of a shuffled chain, breaking linear
 // sweep and function-boundary heuristics between chains.
 static obfuscator::instruction_t make_inter_chain_barrier(int fid, int bid, const Ent8FastRng& rng) {
-    static const vector<uint8_t> barriers[] = {
-        {0x0F, 0x0B, 0x48, 0xB8},                                     // ud2 + rogue mov rax, imm64
-        {0xCC, 0xE8, 0x11, 0x22, 0x33, 0x00, 0x48, 0x81},             // int3 + fake call + rogue prefix
-        {0x0F, 0x0B, 0x81, 0xEC, 0x88, 0x13, 0x00, 0x00, 0x0F, 0x85}, // ud2 + fake sub esp + rogue jnz
-        {0xCC, 0x5D, 0xC3, 0xFF, 0x25},                               // int3 + fake pop rbp; ret + rogue jmp [rip+]
+    static constexpr uint8_t kB0[] = {0x0F, 0x0B, 0x48, 0xB8};
+    static constexpr uint8_t kB1[] = {0xCC, 0xE8, 0x11, 0x22, 0x33, 0x00, 0x48, 0x81};
+    static constexpr uint8_t kB2[] = {0x0F, 0x0B, 0x81, 0xEC, 0x88, 0x13, 0x00, 0x00, 0x0F, 0x85};
+    static constexpr uint8_t kB3[] = {0xCC, 0x5D, 0xC3, 0xFF, 0x25};
+
+    static constexpr struct {
+        const uint8_t* data;
+        uint8_t len;
+    } kBarriers[] = {
+        {kB0, (uint8_t)sizeof(kB0)},
+        {kB1, (uint8_t)sizeof(kB1)},
+        {kB2, (uint8_t)sizeof(kB2)},
+        {kB3, (uint8_t)sizeof(kB3)},
     };
-    const auto& blob = barriers[rng() % 4];
+
+    const auto& b = kBarriers[rng() % 4u];
     obfuscator::instruction_t ni{};
-    ni.load(fid, {0x90});
+    ni.inst_id = obfuscator::alloc_inst_id();
+    ni.func_id = fid;
     ni.block_id = bid;
-    ni.raw_bytes = blob;
-    ni.zyinstr.info.length = (ZyanU8)blob.size();
-    ni.zyinstr.info.mnemonic = ZYDIS_MNEMONIC_NOP;
+    ni.raw_bytes.assign(b.data, b.data + b.len);
+    ni.zyinstr = obfuscator::alloc_decoded();
+    ni.zyinstr->info = {};
+    ni.zyinstr->info.length = b.len;
+    ni.zyinstr->info.mnemonic = ZYDIS_MNEMONIC_NOP;
     ni.runtime_address = 0;
     ni.has_relative = false;
     ni.isjmpcall = false;
@@ -71,28 +83,23 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
         }
     }
 
-    vector<vector<instruction_t>> block_instrs(n_blocks);
-    vector<int> last_slot_of_block(n_blocks, -1);
-    for (size_t i = 0; i < func_iter->instructions.size(); ++i) {
+    auto& old_instrs = func_iter->instructions;
+    vector<pair<uint32_t, uint32_t>> block_span(n_blocks, {UINT32_MAX, 0u});
+    for (size_t i = 0; i < old_instrs.size(); ++i) {
         int bid = instr_block[i];
-        last_slot_of_block[bid] = (int)i;
+        if (block_span[bid].first == UINT32_MAX) block_span[bid].first = (uint32_t)i;
+        block_span[bid].second = (uint32_t)i + 1u;
     }
 
     vector<int> fallthrough(n_blocks, -1);
     for (int bid = 0; bid < n_blocks; ++bid) {
-        int lslot = last_slot_of_block[bid];
-        if (lslot < 0) continue;
-        const auto& actual_last = func_iter->instructions[lslot];
-        if (never_falls_through(actual_last)) continue;
-        if (lslot + 1 < (int)func_iter->instructions.size()) {
-            int next_bid = instr_block[lslot + 1];
+        if (block_span[bid].first == UINT32_MAX) continue;
+        uint32_t lslot = block_span[bid].second - 1u;
+        if (never_falls_through(old_instrs[lslot])) continue;
+        if (lslot + 1u < (uint32_t)old_instrs.size()) {
+            int next_bid = instr_block[lslot + 1u];
             if (next_bid != bid) fallthrough[bid] = next_bid;
         }
-    }
-
-    for (size_t i = 0; i < func_iter->instructions.size(); ++i) {
-        int bid = instr_block[i];
-        block_instrs[bid].push_back(move(func_iter->instructions[i]));
     }
 
     vector<bool> is_ft_succ(n_blocks, false);
@@ -122,7 +129,7 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
 
     vector<int> roots;
     for (int bid = 0; bid < n_blocks; ++bid) {
-        if (!placed[bid] && !is_ft_succ[bid] && !block_instrs[bid].empty()) roots.push_back(bid);
+        if (!placed[bid] && !is_ft_succ[bid] && block_span[bid].first != UINT32_MAX) roots.push_back(bid);
     }
     shuffle(roots.begin(), roots.end(), rng);
     for (int root : roots) {
@@ -131,7 +138,7 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
 
     vector<int> leftover;
     for (int bid = 0; bid < n_blocks; ++bid) {
-        if (!placed[bid] && !block_instrs[bid].empty()) leftover.push_back(bid);
+        if (!placed[bid] && block_span[bid].first != UINT32_MAX) leftover.push_back(bid);
     }
     shuffle(leftover.begin(), leftover.end(), rng);
     for (int bid : leftover) {
@@ -144,7 +151,8 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
     int pinned_tail_idx = -1;
     for (size_t ci = 1; ci < chains.size(); ++ci) {
         int tail_bid = chains[ci].back();
-        if (!block_instrs[tail_bid].empty() && !never_falls_through(block_instrs[tail_bid].back())) {
+        if (block_span[tail_bid].first != UINT32_MAX &&
+            !never_falls_through(old_instrs[block_span[tail_bid].second - 1u])) {
             if (pinned_tail_idx != -1) return false;
             pinned_tail_idx = (int)ci;
         }
@@ -157,19 +165,23 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
     size_t shuf_end = (pinned_tail_idx != -1) ? (chains.size() - 1) : chains.size();
     if (shuf_end > 2) shuffle(chains.begin() + 1, chains.begin() + shuf_end, rng);
 
+    if (chains.size() <= 1) return false;
+
     vector<instruction_t> new_instrs;
-    new_instrs.reserve(func_iter->instructions.size() + chains.size());
+    new_instrs.reserve(old_instrs.size() + chains.size());
     for (size_t ci = 0; ci < chains.size(); ++ci) {
         int tail_bid = chains[ci].back();
         for (int bid : chains[ci]) {
-            for (auto& ins : block_instrs[bid])
-                new_instrs.push_back(move(ins));
+            const auto sp = block_span[bid];
+            if (sp.first == UINT32_MAX) continue;
+            for (uint32_t p = sp.first; p < sp.second; ++p)
+                new_instrs.push_back(move(old_instrs[p]));
         }
         if (ci + 1 < chains.size() && !new_instrs.empty() && never_falls_through(new_instrs.back())) {
             new_instrs.push_back(make_inter_chain_barrier(func_iter->func_id, tail_bid, rng));
         }
     }
-    func_iter->instructions = move(new_instrs);
+    old_instrs = move(new_instrs);
 
-    return chains.size() > 1;
+    return true;
 }

@@ -6,7 +6,7 @@ static bool next_is_jcc(const vector<obfuscator::instruction_t>& instrs,
                         vector<obfuscator::instruction_t>::const_iterator it) {
     ++it;
     for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
-        auto m = it->zyinstr.info.mnemonic;
+        auto m = it->zyinstr->info.mnemonic;
         if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
             m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND || m == ZYDIS_MNEMONIC_OR || m == ZYDIS_MNEMONIC_CALL ||
             m == ZYDIS_MNEMONIC_RET)
@@ -44,8 +44,8 @@ static bool splice_logic_replacement(obfuscator* self, vector<obfuscator::functi
 
 bool obfuscator::mangle_xor(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
     if (ins->is_first_instruction || ins->has_relative) return false;
-    const auto& op0 = ins->zyinstr.operands[0];
-    const auto& op1 = ins->zyinstr.operands[1];
+    const auto& op0 = ins->zyinstr->operands[0];
+    const auto& op1 = ins->zyinstr->operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
         (op0.size != 32 && op0.size != 64))
         return false;
@@ -95,8 +95,8 @@ bool obfuscator::mangle_xor(vector<function_t>::iterator& func, vector<instructi
 
 bool obfuscator::mangle_and(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
     if (ins->is_first_instruction || ins->has_relative || next_is_jcc(func->instructions, ins)) return false;
-    const auto& op0 = ins->zyinstr.operands[0];
-    const auto& op1 = ins->zyinstr.operands[1];
+    const auto& op0 = ins->zyinstr->operands[0];
+    const auto& op1 = ins->zyinstr->operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || op0.size != 32)
         return false;
 
@@ -131,8 +131,8 @@ bool obfuscator::mangle_and(vector<function_t>::iterator& func, vector<instructi
 
 bool obfuscator::mangle_or(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
     if (ins->is_first_instruction || ins->has_relative || next_is_jcc(func->instructions, ins)) return false;
-    const auto& op0 = ins->zyinstr.operands[0];
-    const auto& op1 = ins->zyinstr.operands[1];
+    const auto& op0 = ins->zyinstr->operands[0];
+    const auto& op1 = ins->zyinstr->operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE || op0.size != 32)
         return false;
 

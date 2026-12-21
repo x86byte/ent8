@@ -88,6 +88,39 @@ int obfuscator::alloc_inst_id() {
     return tl_next++;
 }
 
+struct DecodedArena {
+    static constexpr size_t kSlabCap = 1024u;
+    vector<unique_ptr<obfuscator::DecodedInsn[]>> slabs;
+    size_t slab_idx = 0;
+    size_t slot_idx = 0;
+
+    obfuscator::DecodedInsn* alloc() {
+        if (slab_idx >= slabs.size()) slabs.push_back(make_unique<obfuscator::DecodedInsn[]>(kSlabCap));
+        auto* p = &slabs[slab_idx][slot_idx++];
+        if (slot_idx == kSlabCap) {
+            ++slab_idx;
+            slot_idx = 0;
+        }
+        return p;
+    }
+
+    void reset() {
+        slab_idx = 0;
+        slot_idx = 0;
+        if (slabs.size() > 1u) slabs.resize(1u);
+    }
+};
+
+static thread_local DecodedArena g_tl_decoded_arena;
+
+obfuscator::DecodedInsn* obfuscator::alloc_decoded() {
+    return g_tl_decoded_arena.alloc();
+}
+
+void obfuscator::reset_decoded_arena() {
+    g_tl_decoded_arena.reset();
+}
+
 void obfuscator::set_active_fa(const FuncAnalysis* fa, int fid) {
     g_tl_active_fa = fa;
     g_tl_active_fa_fid = fid;
@@ -176,7 +209,7 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
         }
         fn.first_runtime_va = tmp.front().runtime_address;
         fn.first_inst_id = tmp.front().inst_id;
-        const auto last_m = tmp.back().zyinstr.info.mnemonic;
+        const auto last_m = tmp.back().zyinstr->info.mnemonic;
         fn.ends_terminating = last_m == ZYDIS_MNEMONIC_RET || last_m == ZYDIS_MNEMONIC_JMP ||
                               last_m == ZYDIS_MNEMONIC_IRET || last_m == ZYDIS_MNEMONIC_UD2 ||
                               last_m == ZYDIS_MNEMONIC_HLT;
@@ -184,12 +217,12 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
         if (sec_rdata && rd_end > rd_start && cached_str_cands.size() < 12288u) {
             for (size_t ii = 0; ii < tmp.size() && cached_str_cands.size() < 12288u; ++ii) {
                 const auto& ins = tmp[ii];
-                if (ins.zyinstr.info.mnemonic != ZYDIS_MNEMONIC_LEA) continue;
-                if (ins.zyinstr.operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
-                if (ins.zyinstr.operands[1].mem.base != ZYDIS_REGISTER_RIP) continue;
+                if (ins.zyinstr->info.mnemonic != ZYDIS_MNEMONIC_LEA) continue;
+                if (ins.zyinstr->operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY) continue;
+                if (ins.zyinstr->operands[1].mem.base != ZYDIS_REGISTER_RIP) continue;
                 if (ins.runtime_address == 0) continue;
-                int64_t trva = (int64_t)(ins.runtime_address - fb) + ins.zyinstr.info.length +
-                               ins.zyinstr.operands[1].mem.disp.value;
+                int64_t trva = (int64_t)(ins.runtime_address - fb) + ins.zyinstr->info.length +
+                               ins.zyinstr->operands[1].mem.disp.value;
                 if (trva < (int64_t)rd_start || trva >= (int64_t)rd_end) continue;
                 uint32_t rva = (uint32_t)trva;
                 if (seen_str_starts.count(rva)) continue;
@@ -291,11 +324,11 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                 for (size_t wi = w_lo; wi < w_hi; ++wi) {
                     if (wi == ii) continue;
                     const auto& adj = tmp[wi];
-                    if (adj.zyinstr.info.mnemonic != ZYDIS_MNEMONIC_MOV) continue;
-                    if (adj.zyinstr.operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
-                        adj.zyinstr.operands[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                    if (adj.zyinstr->info.mnemonic != ZYDIS_MNEMONIC_MOV) continue;
+                    if (adj.zyinstr->operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER ||
+                        adj.zyinstr->operands[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
                         continue;
-                    uint64_t ilen = adj.zyinstr.operands[1].imm.value.u;
+                    uint64_t ilen = adj.zyinstr->operands[1].imm.value.u;
                     if (ilen < 4 || ilen > 220 || rva + ilen > rd_end) continue;
                     bool slice_ok = true;
                     int s_alpha = 0;
@@ -322,8 +355,8 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
             va_table.push_back({(uint32_t)(ins.runtime_address - fb), fn.func_id, ins.inst_id,
                                 ins.is_first_instruction ? (uint8_t)1u : (uint8_t)0u});
 
-            if (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP && ins.zyinstr.info.operand_count_visible >= 1) {
-                const auto& op0 = ins.zyinstr.operands[0];
+            if (ins.zyinstr->info.mnemonic == ZYDIS_MNEMONIC_JMP && ins.zyinstr->info.operand_count_visible >= 1) {
+                const auto& op0 = ins.zyinstr->operands[0];
                 if (op0.type == ZYDIS_OPERAND_TYPE_REGISTER ||
                     (op0.type == ZYDIS_OPERAND_TYPE_MEMORY && op0.mem.base != ZYDIS_REGISTER_RIP)) {
                     fn.has_jumptables = true;
@@ -333,26 +366,26 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
                 ins.relative.offset + 4 <= ins.raw_bytes.size()) {
                 uint64_t ea = ins.runtime_address +
                               (uint64_t)(int64_t)*(const int32_t*)(&ins.raw_bytes[ins.relative.offset]) +
-                              ins.zyinstr.info.length;
+                              ins.zyinstr->info.length;
                 if (ea == image_base) fn.has_jumptables = true;
             }
 
             pre_insn_t pi{};
             pi.off_in_fn = (uint32_t)(ins.runtime_address - fn_va_start);
             pi.inst_id = ins.inst_id;
-            pi.len = ins.zyinstr.info.length;
+            pi.len = ins.zyinstr->info.length;
             pi.rel_off = (uint8_t)ins.relative.offset;
             pi.rel_size = (uint8_t)ins.relative.size;
             pi.flags = (ins.is_first_instruction ? 1u : 0u) | (ins.has_relative ? 2u : 0u) | (ins.isjmpcall ? 4u : 0u);
             if (ins.has_relative) {
                 if (ins.isjmpcall) {
                     ZyanU64 abs = 0;
-                    if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins.zyinstr.info, &ins.zyinstr.operands[0],
+                    if (ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(&ins.zyinstr->info, &ins.zyinstr->operands[0],
                                                               ins.runtime_address, &abs))) {
                         pi.location_of_data = abs;
                     }
                 } else {
-                    uint64_t ea = ins.runtime_address + ins.zyinstr.info.length;
+                    uint64_t ea = ins.runtime_address + ins.zyinstr->info.length;
                     switch (ins.relative.size) {
                     case 8:
                         ea += (int64_t)*(const int8_t*)(&ins.raw_bytes[ins.relative.offset]);
@@ -392,19 +425,21 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
         has_prev_sym = true;
         const uint8_t* fn_base = buf + sec->VirtualAddress + sym.offset;
         function_t fn(function_iterator++, sym.name, sym.offset, sym.code_size);
+        reset_decoded_arena();
         tmp_insns.clear();
-        DecodedInsn z{};
+        DecodedInsn* z = alloc_decoded();
         uint32_t cursor = 0;
         bool first = true;
         while (cursor < sym.code_size &&
-               fast_decode_insn(fn_base + cursor, sym.code_size - cursor, (uint64_t)(fn_base + cursor), z)) {
+               fast_decode_insn(fn_base + cursor, sym.code_size - cursor, (uint64_t)(fn_base + cursor), *z)) {
             instruction_t ins;
             ins.runtime_address = (uint64_t)(fn_base + cursor);
             ins.is_first_instruction = first;
             first = false;
-            ins.load(fn.func_id, z, ins.runtime_address);
+            ins.load_owned(fn.func_id, z, ins.runtime_address);
             tmp_insns.push_back(move(ins));
-            cursor += tmp_insns.back().zyinstr.info.length;
+            cursor += tmp_insns.back().zyinstr->info.length;
+            if (cursor < sym.code_size) z = alloc_decoded();
         }
         process_decoded_fn(fn, tmp_insns);
         functions.push_back(move(fn));
@@ -426,21 +461,23 @@ void obfuscator::register_function_table(vector<PdbReader::FuncInfo> syms) {
             fn.mutateobf = false;
             fn.leaobf = true;
             fn.antidisassembly = true;
+            reset_decoded_arena();
             tmp_insns.clear();
-            DecodedInsn z{};
+            DecodedInsn* z = alloc_decoded();
             uint32_t cursor = 0;
             bool first = true;
             while (cursor < max_len &&
-                   fast_decode_insn(fn_base + cursor, max_len - cursor, (uint64_t)(fn_base + cursor), z)) {
+                   fast_decode_insn(fn_base + cursor, max_len - cursor, (uint64_t)(fn_base + cursor), *z)) {
                 instruction_t ins;
                 ins.runtime_address = (uint64_t)(fn_base + cursor);
                 ins.is_first_instruction = first;
                 first = false;
-                ins.load(fn.func_id, z, ins.runtime_address);
-                const auto m = ins.zyinstr.info.mnemonic;
+                ins.load_owned(fn.func_id, z, ins.runtime_address);
+                const auto m = ins.zyinstr->info.mnemonic;
                 tmp_insns.push_back(move(ins));
-                cursor += tmp_insns.back().zyinstr.info.length;
+                cursor += tmp_insns.back().zyinstr->info.length;
                 if (m == ZYDIS_MNEMONIC_RET || m == ZYDIS_MNEMONIC_JMP) break;
+                if (cursor < max_len) z = alloc_decoded();
             }
             if (!tmp_insns.empty()) {
                 fn.size = cursor;
@@ -2363,7 +2400,7 @@ bool obfuscator::rehydrate_function(function_t& fn) {
     const uint8_t* fn_base = buf + fn_rva;
 
     fn.instructions.clear();
-    fn.instructions.reserve(fn.pre_insns.size());
+    fn.instructions.reserve(min<size_t>(fn.pre_insns.size() * 3u + 32u, fn.pre_insns.size() + 4096u));
     for (const auto& pi : fn.pre_insns) {
         if (pi.len == 0 || fn_rva + pi.off_in_fn + pi.len > buf_size) {
             vector<instruction_t>().swap(fn.instructions);
@@ -2379,7 +2416,8 @@ bool obfuscator::rehydrate_function(function_t& fn) {
         ins.is_first_instruction = (pi.flags & 1u) != 0;
         ins.runtime_address = va;
         ins.relocated_address = 0;
-        if (!fast_decode_insn(ptr, pi.len, va, ins.zyinstr)) {
+        ins.zyinstr = alloc_decoded();
+        if (!fast_decode_insn(ptr, pi.len, va, *ins.zyinstr)) {
             vector<instruction_t>().swap(fn.instructions);
             vector<pre_insn_t>().swap(fn.pre_insns);
             return false;
@@ -2412,7 +2450,7 @@ void obfuscator::compact_function(function_t& fn, vector<pair<int, cross_target_
     for (size_t i = 0; i < n; ++i) {
         slot_off[i] = total_bytes;
         const auto& ins = fn.instructions[i];
-        total_bytes += (uint32_t)ins.zyinstr.info.length;
+        total_bytes += (uint32_t)ins.zyinstr->info.length;
         if (!cross_target_iids.empty() &&
             binary_search(cross_target_iids.begin(), cross_target_iids.end(), ins.inst_id)) {
             local_cross.push_back({ins.inst_id, {fn.func_id, slot_off[i], ins.is_first_instruction}});
@@ -2423,7 +2461,7 @@ void obfuscator::compact_function(function_t& fn, vector<pair<int, cross_target_
     fn.compacted_relocs.clear();
     for (size_t i = 0; i < n; ++i) {
         const auto& ins = fn.instructions[i];
-        const uint32_t len = (uint32_t)ins.zyinstr.info.length;
+        const uint32_t len = (uint32_t)ins.zyinstr->info.length;
         if (len == 0) continue;
         const size_t copy_len = min<size_t>(len, ins.raw_bytes.size());
         if (copy_len > 0) memcpy(fn.compacted_code.data() + slot_off[i], ins.raw_bytes.data(), copy_len);
@@ -2542,7 +2580,7 @@ bool obfuscator::widen_short_branches(function_t* fn) {
     // Only recompute linear relocated_address if a rare J*CXZ instruction exists.
     bool has_jcxz = false;
     for (const auto& ins : fn->instructions) {
-        const auto mn = ins.zyinstr.info.mnemonic;
+        const auto mn = ins.zyinstr->info.mnemonic;
         if (mn == ZYDIS_MNEMONIC_JRCXZ || mn == ZYDIS_MNEMONIC_JCXZ || mn == ZYDIS_MNEMONIC_JECXZ) {
             has_jcxz = true;
             break;
@@ -2559,14 +2597,14 @@ bool obfuscator::widen_short_branches(function_t* fn) {
                 const size_t fidx = find_func_idx(ins.relative.target_func_id);
                 if (fidx >= functions.size() || functions[fidx].has_jumptables) continue;
             }
-            if (ins.zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
+            if (ins.zyinstr->info.mnemonic == ZYDIS_MNEMONIC_JMP) {
                 ins.raw_bytes = {0xE9, 0, 0, 0, 0};
                 ins.reload();
             } else {
-                uint16_t op = expand_cc_opcode(ins.zyinstr.info.mnemonic);
+                uint16_t op = expand_cc_opcode(ins.zyinstr->info.mnemonic);
                 if (!op) {
                     println("[warn] widen: cannot expand %s in '%s' — skipped",
-                            ZydisMnemonicGetString(ins.zyinstr.info.mnemonic), fn->name.c_str());
+                            ZydisMnemonicGetString(ins.zyinstr->info.mnemonic), fn->name.c_str());
                     continue;
                 }
                 ins.raw_bytes.resize(6);
@@ -2583,44 +2621,44 @@ bool obfuscator::widen_short_branches(function_t* fn) {
         uint64_t tmp_off = 0;
         for (auto& ins : fn->instructions) {
             ins.relocated_address = 0x10000000ULL + tmp_off;
-            tmp_off += ins.zyinstr.info.length;
+            tmp_off += ins.zyinstr->info.length;
         }
         bool any_widened = false;
         for (auto it = fn->instructions.begin(); it != fn->instructions.end(); ++it) {
             if (!it->isjmpcall || it->relative.target_inst_id == -1) continue;
             if (it->relative.size != 8) continue;
             int64_t dist = 0;
-            bool is_jcxz =
-                (it->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JRCXZ ||
-                 it->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JCXZ || it->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JECXZ);
+            bool is_jcxz = (it->zyinstr->info.mnemonic == ZYDIS_MNEMONIC_JRCXZ ||
+                            it->zyinstr->info.mnemonic == ZYDIS_MNEMONIC_JCXZ ||
+                            it->zyinstr->info.mnemonic == ZYDIS_MNEMONIC_JECXZ);
             bool must_widen = true;
             if (it->relative.target_func_id == fn->func_id) {
                 const int32_t slot = lookup_fast_slot(*fn, it->relative.target_inst_id);
                 if (slot < 0 || (size_t)slot >= fn->instructions.size()) continue;
                 const auto& tgt = fn->instructions[(size_t)slot];
                 dist =
-                    (int64_t)tgt.relocated_address - (int64_t)it->relocated_address - (int64_t)it->zyinstr.info.length;
+                    (int64_t)tgt.relocated_address - (int64_t)it->relocated_address - (int64_t)it->zyinstr->info.length;
                 if (is_jcxz && dist >= -128 && dist <= 127) must_widen = false;
             } else {
                 const size_t fidx = find_func_idx(it->relative.target_func_id);
                 if (fidx >= functions.size() || functions[fidx].has_jumptables) continue;
             }
             if (!must_widen) continue;
-            if (it->zyinstr.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
+            if (it->zyinstr->info.mnemonic == ZYDIS_MNEMONIC_JMP) {
                 it->raw_bytes = {0xE9, 0, 0, 0, 0};
                 *(int32_t*)(&it->raw_bytes[1]) = (int32_t)dist;
                 it->reload();
                 any_widened = true;
             } else {
-                uint16_t op = expand_cc_opcode(it->zyinstr.info.mnemonic);
+                uint16_t op = expand_cc_opcode(it->zyinstr->info.mnemonic);
                 if (!op) {
                     if (!is_jcxz) {
                         println("[warn] widen: cannot expand %s in '%s' dist=%lld — skipped",
-                                ZydisMnemonicGetString(it->zyinstr.info.mnemonic), fn->name.c_str(), (long long)dist);
+                                ZydisMnemonicGetString(it->zyinstr->info.mnemonic), fn->name.c_str(), (long long)dist);
                         continue;
                     }
                     vector<uint8_t> short_bytes;
-                    uint32_t orig_len = it->zyinstr.info.length;
+                    uint32_t orig_len = it->zyinstr->info.length;
                     for (uint32_t p = 0; p + 2 < orig_len; ++p)
                         short_bytes.push_back(it->raw_bytes[p]);
                     short_bytes.push_back(0xE3);
@@ -3512,6 +3550,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
         local_cross.reserve(16);
 
         while (true) {
+            reset_decoded_arena();
             const size_t k = next_k.fetch_add(1u, memory_order_relaxed);
             if (k >= total_work) break;
 
@@ -3677,7 +3716,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                         if (func->prolog_size > 0 && (ins->runtime_address - fn_va_start) < func->prolog_size) continue;
 
                         const bool cap_heavy = !targeted_fn && func->instructions.size() > 6000u;
-                        const auto mnem = ins->zyinstr.info.mnemonic;
+                        const auto mnem = ins->zyinstr->info.mnemonic;
                         const bool fragile_point = mnem == ZYDIS_MNEMONIC_CALL || mnem == ZYDIS_MNEMONIC_JMP ||
                                                    mnem == ZYDIS_MNEMONIC_RET || mnem == ZYDIS_MNEMONIC_PUSH ||
                                                    mnem == ZYDIS_MNEMONIC_POP || mnem == ZYDIS_MNEMONIC_LEAVE ||
@@ -3859,7 +3898,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             }
                         }
                         if (func->mutateobf && mnem == ZYDIS_MNEMONIC_ADD) {
-                            if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
                                 if (mba_mutate_add(func, ins)) {
                                     ++cnt_mba_ops;
                                     continue;
@@ -3871,7 +3910,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             }
                         }
                         if (func->mutateobf && mnem == ZYDIS_MNEMONIC_SUB) {
-                            if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
                                 if (mba_mutate_sub(func, ins)) {
                                     ++cnt_mba_ops;
                                     continue;
@@ -3883,7 +3922,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             }
                         }
                         if (func->mutateobf && mnem == ZYDIS_MNEMONIC_XOR) {
-                            if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
                                 if (mba_mutate_xor(func, ins)) {
                                     ++cnt_mba_ops;
                                     continue;
@@ -3895,7 +3934,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             }
                         }
                         if (func->mutateobf && mnem == ZYDIS_MNEMONIC_AND) {
-                            if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
                                 if (mba_mutate_and(func, ins)) {
                                     ++cnt_mba_ops;
                                     continue;
@@ -3907,7 +3946,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             }
                         }
                         if (func->mutateobf && mnem == ZYDIS_MNEMONIC_OR) {
-                            if (ins->zyinstr.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
                                 if (mba_mutate_or(func, ins)) {
                                     ++cnt_mba_ops;
                                     continue;
@@ -3976,14 +4015,14 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                 // obfuscation-induced stack-frame deltas cannot fault on 8-mod-16 frames.
                 phase = "simd_normalize";
                 for (auto& ins : func->instructions) {
-                    if (ins.zyinstr.info.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY) continue;
-                    const auto mn = ins.zyinstr.info.mnemonic;
+                    if (ins.zyinstr->info.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY) continue;
+                    const auto mn = ins.zyinstr->info.mnemonic;
                     const bool is_simd_align = mn == ZYDIS_MNEMONIC_MOVAPS || mn == ZYDIS_MNEMONIC_MOVAPD ||
                                                mn == ZYDIS_MNEMONIC_MOVDQA || mn == ZYDIS_MNEMONIC_MOVNTPS ||
                                                mn == ZYDIS_MNEMONIC_MOVNTPD || mn == ZYDIS_MNEMONIC_MOVNTDQ;
                     if (!is_simd_align) continue;
-                    if (ins.zyinstr.operands[0].type != ZYDIS_OPERAND_TYPE_MEMORY &&
-                        ins.zyinstr.operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY)
+                    if (ins.zyinstr->operands[0].type != ZYDIS_OPERAND_TYPE_MEMORY &&
+                        ins.zyinstr->operands[1].type != ZYDIS_OPERAND_TYPE_MEMORY)
                         continue;
                     size_t pos = 0;
                     int pos_66 = -1;
@@ -4247,13 +4286,16 @@ uint32_t obfuscator::get_added_size() {
 
 vector<obfuscator::instruction_t> obfuscator::disassemble_blob(const uint8_t* buf, uint32_t len) {
     vector<instruction_t> out;
+    if (len == 0) return out;
+    out.reserve(len / 3u + 4u);
     uint32_t off = 0;
-    DecodedInsn z{};
-    while (off < len && fast_decode_insn(buf + off, len - off, (uint64_t)(buf + off), z)) {
+    DecodedInsn* z = alloc_decoded();
+    while (off < len && fast_decode_insn(buf + off, len - off, (uint64_t)(buf + off), *z)) {
         instruction_t ins;
-        ins.load(-1, z, (uint64_t)(buf + off));
+        ins.load_owned(-1, z, (uint64_t)(buf + off));
         out.push_back(move(ins));
-        off += out.back().zyinstr.info.length;
+        off += out.back().zyinstr->info.length;
+        if (off < len) z = alloc_decoded();
     }
     return out;
 }
@@ -4265,23 +4307,23 @@ static bool is_branch_or_call(ZydisDecodedInstruction instr) {
 }
 
 void obfuscator::instruction_t::parse_reloc_field() {
-    if (!(zyinstr.info.attributes & ZYDIS_ATTRIB_IS_RELATIVE)) {
+    if (!zyinstr || !(zyinstr->info.attributes & ZYDIS_ATTRIB_IS_RELATIVE)) {
         has_relative = false;
         relative.offset = 0;
         relative.size = 0;
         return;
     }
     has_relative = true;
-    isjmpcall = is_branch_or_call(zyinstr.info);
+    isjmpcall = is_branch_or_call(zyinstr->info);
     ZydisInstructionSegments segs{};
-    ZydisGetInstructionSegments(&zyinstr.info, &segs);
-    for (uint8_t o = 0; o < zyinstr.info.operand_count; ++o) {
-        const auto& op = zyinstr.operands[o];
+    ZydisGetInstructionSegments(&zyinstr->info, &segs);
+    for (uint8_t o = 0; o < zyinstr->info.operand_count; ++o) {
+        const auto& op = zyinstr->operands[o];
         if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.imm.is_relative) {
             for (uint8_t s = 0; s < segs.count; ++s) {
                 if (segs.segments[s].type == ZYDIS_INSTR_SEGMENT_IMMEDIATE) {
-                    relative.offset = zyinstr.info.raw.imm->offset;
-                    relative.size = zyinstr.info.raw.imm->size;
+                    relative.offset = zyinstr->info.raw.imm->offset;
+                    relative.size = zyinstr->info.raw.imm->size;
                     return;
                 }
             }
@@ -4289,8 +4331,8 @@ void obfuscator::instruction_t::parse_reloc_field() {
         if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base == ZYDIS_REGISTER_RIP) {
             for (uint8_t s = 0; s < segs.count; ++s) {
                 if (segs.segments[s].type == ZYDIS_INSTR_SEGMENT_DISPLACEMENT) {
-                    relative.offset = zyinstr.info.raw.disp.offset;
-                    relative.size = zyinstr.info.raw.disp.size;
+                    relative.offset = zyinstr->info.raw.disp.offset;
+                    relative.size = zyinstr->info.raw.disp.size;
                     return;
                 }
             }
@@ -4310,41 +4352,54 @@ void obfuscator::instruction_t::load(int fid, const uint8_t* ptr, size_t len) {
     inst_id = alloc_inst_id();
     func_id = fid;
     raw_bytes.assign(ptr, len);
-    fast_decode_insn(raw_bytes.data(), raw_bytes.size(), (uint64_t)raw_bytes.data(), zyinstr);
+    if (!zyinstr) zyinstr = alloc_decoded();
+    fast_decode_insn(raw_bytes.data(), raw_bytes.size(), (uint64_t)raw_bytes.data(), *zyinstr);
     parse_reloc_field();
 }
 
 void obfuscator::instruction_t::load(int fid, const DecodedInsn& z, uint64_t va) {
     inst_id = alloc_inst_id();
     func_id = fid;
+    if (!zyinstr) zyinstr = alloc_decoded();
+    *zyinstr = z;
+    raw_bytes.resize(zyinstr->info.length);
+    memcpy(raw_bytes.data(), (const void*)va, zyinstr->info.length);
+    parse_reloc_field();
+}
+
+void obfuscator::instruction_t::load_owned(int fid, DecodedInsn* z, uint64_t va) {
+    inst_id = alloc_inst_id();
+    func_id = fid;
     zyinstr = z;
-    raw_bytes.resize(zyinstr.info.length);
-    memcpy(raw_bytes.data(), (const void*)va, zyinstr.info.length);
+    raw_bytes.resize(zyinstr->info.length);
+    memcpy(raw_bytes.data(), (const void*)va, zyinstr->info.length);
     parse_reloc_field();
 }
 
 void obfuscator::instruction_t::reload() {
-    fast_decode_insn(raw_bytes.data(), raw_bytes.size(), (uint64_t)raw_bytes.data(), zyinstr);
+    if (!zyinstr) zyinstr = alloc_decoded();
+    fast_decode_insn(raw_bytes.data(), raw_bytes.size(), (uint64_t)raw_bytes.data(), *zyinstr);
     parse_reloc_field();
 }
 
 void obfuscator::instruction_t::print() {
+    if (!zyinstr) return;
     char buf[256];
-    ZydisFormatterFormatInstruction(&zy_formatter, &zyinstr.info, zyinstr.operands, zyinstr.info.operand_count, buf,
+    ZydisFormatterFormatInstruction(&zy_formatter, &zyinstr->info, zyinstr->operands, zyinstr->info.operand_count, buf,
                                     sizeof(buf), runtime_address, ZYAN_NULL);
     puts(buf);
 }
 
 bool obfuscator::transform_to_cmov(vector<obfuscator::function_t>::iterator& func_iter,
                                    vector<obfuscator::instruction_t>::iterator& instr_iter) {
-    auto mn = instr_iter->zyinstr.info.mnemonic;
+    auto mn = instr_iter->zyinstr->info.mnemonic;
     if (mn == ZYDIS_MNEMONIC_RET || mn == ZYDIS_MNEMONIC_CALL || mn == ZYDIS_MNEMONIC_JMP || instr_iter->isjmpcall)
         return false;
     if (!OBF_GATE(10)) return false;
     auto dead_list = RegSet();
     bool instr_uses_r11 = false, instr_uses_r10 = false;
-    for (uint32_t i = 0; i < instr_iter->zyinstr.info.operand_count; ++i) {
-        auto& op = instr_iter->zyinstr.operands[i];
+    for (uint32_t i = 0; i < instr_iter->zyinstr->info.operand_count; ++i) {
+        auto& op = instr_iter->zyinstr->operands[i];
         if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
             auto big = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op.reg.value);
             if (big == ZYDIS_REGISTER_R11) instr_uses_r11 = true;

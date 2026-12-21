@@ -16,8 +16,8 @@ static int inject_raw_gadget(int fid, vector<obfuscator::instruction_t>& instrs,
     ni.load(fid, {0x90}); // allocates inst_id and initializes Zydis fields safely
     ni.block_id = it->block_id;
     ni.raw_bytes = blob;
-    ni.zyinstr.info.length = (ZyanU8)blob.size();
-    ni.zyinstr.info.mnemonic = ZYDIS_MNEMONIC_NOP;
+    ni.zyinstr->info.length = (ZyanU8)blob.size();
+    ni.zyinstr->info.mnemonic = ZYDIS_MNEMONIC_NOP;
     ni.runtime_address = 0;
     ni.has_relative = false;
     ni.isjmpcall = false;
@@ -94,10 +94,10 @@ static vector<uint8_t> gadget_jcc_overlap() {
 //    Spawns two bogus CFG fall-through blocks and desynchronizes both the
 //    internal transition and the real instruction stream that follows.
 static vector<uint8_t> gadget_nested_pyramid() {
-    static const uint8_t s1_tbl[][2] = {
-        {0xE8, 0x00}, {0x0F, 0x84}, {0xFF, 0x15}, {0x68, 0xCC}, {0x48, 0x89}, {0x0F, 0x82}, {0xE9, 0x01}};
-    static const uint8_t s2_tbl[][2] = {
-        {0x48, 0xB8}, {0x81, 0xEC}, {0x0F, 0x85}, {0xFF, 0x25}, {0x48, 0x8B}, {0x0F, 0x83}, {0xC2, 0x08}};
+    static const uint8_t s1_tbl[][2] = {{0xE8, 0x00}, {0x0F, 0x84}, {0xFF, 0x15}, {0x68, 0xCC},
+                                        {0x48, 0x89}, {0x0F, 0x82}, {0xE9, 0x01}};
+    static const uint8_t s2_tbl[][2] = {{0x48, 0xB8}, {0x81, 0xEC}, {0x0F, 0x85}, {0xFF, 0x25},
+                                        {0x48, 0x8B}, {0x0F, 0x83}, {0xC2, 0x08}};
     auto [c1, nc1] = pick_jcc_pair();
     auto [c2, nc2] = pick_jcc_pair();
     const auto& s1 = s1_tbl[ent8_rand32() % (sizeof(s1_tbl) / sizeof(s1_tbl[0]))];
@@ -115,9 +115,9 @@ static vector<uint8_t> gadget_mid_insn_overlap() {
     const auto& lead = lead_tbl[ent8_rand32() % (sizeof(lead_tbl) / sizeof(lead_tbl[0]))];
     const auto& tail = tail_tbl[ent8_rand32() % (sizeof(tail_tbl) / sizeof(tail_tbl[0]))];
     return {
-        c1,      0x04,    nc1,     0x02, lead[0], lead[1], // fake mov reg64, imm64 prefix
-        0xEB,    0x02,                                     // real jump target (offset 6 -> offset 10)
-        tail[0], tail[1]                                   // trailing rogue branch/call prefix
+        c1,      0x04,   nc1, 0x02, lead[0], lead[1], // fake mov reg64, imm64 prefix
+        0xEB,    0x02,                                // real jump target (offset 6 -> offset 10)
+        tail[0], tail[1]                              // trailing rogue branch/call prefix
     };
 }
 
@@ -224,7 +224,7 @@ static vector<uint8_t> pick_nop() {
 
 static bool safe_to_inject(const vector<obfuscator::instruction_t>::iterator& it) {
     if (it->isjmpcall) return false;
-    auto mn = it->zyinstr.info.mnemonic;
+    auto mn = it->zyinstr->info.mnemonic;
     if (mn == ZYDIS_MNEMONIC_RET) return false;
     if (mn == ZYDIS_MNEMONIC_PUSH) return false;
     if (mn == ZYDIS_MNEMONIC_POP) return false;

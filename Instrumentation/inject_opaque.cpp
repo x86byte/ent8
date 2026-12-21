@@ -8,7 +8,7 @@ static void resolve_internal_branches(vector<obfuscator::instruction_t>& jit, in
     uint32_t cur_off = 0u;
     for (size_t i = 0; i < jit.size(); ++i) {
         offs[i] = cur_off;
-        cur_off += jit[i].zyinstr.info.length;
+        cur_off += jit[i].zyinstr->info.length;
     }
     for (size_t i = 0; i < jit.size(); ++i) {
         if (!jit[i].isjmpcall || !jit[i].has_relative) continue;
@@ -17,7 +17,7 @@ static void resolve_internal_branches(vector<obfuscator::instruction_t>& jit, in
             rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
         else if (jit[i].relative.size == 32)
             rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-        int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr.info.length + rel;
+        int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr->info.length + rel;
         for (size_t j = 0; j < jit.size(); ++j) {
             if ((int64_t)offs[j] == target_off) {
                 jit[i].relative.target_func_id = func_id;

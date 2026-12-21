@@ -12,7 +12,6 @@ static inline void dbg_log(const char* fmt, ...) {
     va_list args;
     va_start(args, fmt);
     vfprintf(g_logfile, fmt, args);
-    fflush(g_logfile);
     va_end(args);
 }
 
@@ -28,6 +27,7 @@ static inline void dbg_log(const char* fmt, ...) {
 #include <atomic>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <asmjit/asmjit.h>
@@ -51,32 +51,34 @@ static inline x86::Gp resolve_reg(ZydisRegister zy) {
 }
 
 struct PolyFrameState {
+    static constexpr size_t kMaxRegs = 16u;
     uint8_t mode = 0;
+    uint8_t count = 0;
     int32_t flags_off = 0;
     int32_t frame_bytes = 0;
-    size_t mid = 0;
-    vector<x86::Gp> order;
-    vector<int32_t> slot_offs;
+    uint8_t mid = 0;
+    x86::Gp order[kMaxRegs]{};
+    int32_t slot_offs[kMaxRegs]{};
 };
 
 static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer_list<x86::Gp> regs) {
     PolyFrameState st;
-    st.order.reserve(regs.size());
     for (const auto& r : regs) {
+        if (st.count >= PolyFrameState::kMaxRegs) break;
         if (!r.isValid() || !r.isGpq() || r.id() == x86::rsp.id()) continue;
         bool dup = false;
-        for (const auto& prev : st.order) {
-            if (prev.id() == r.id()) {
+        for (uint8_t k = 0; k < st.count; ++k) {
+            if (st.order[k].id() == r.id()) {
                 dup = true;
                 break;
             }
         }
-        if (!dup) st.order.push_back(r);
+        if (!dup) st.order[st.count++] = r;
     }
 
-    const size_t n = st.order.size();
-    for (size_t i = n; i > 1; --i) {
-        const size_t j = (size_t)(ent8_rand32() % (uint32_t)i);
+    const uint8_t n = st.count;
+    for (uint8_t i = n; i > 1; --i) {
+        const uint8_t j = (uint8_t)(ent8_rand32() % (uint32_t)i);
         swap(st.order[i - 1], st.order[j]);
     }
 
@@ -91,7 +93,7 @@ static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer
 
     st.mode = (uint8_t)(ent8_rand32() % ((n >= 2) ? 3u : 2u));
     if (st.mode == 0u) {
-        for (size_t i = 0; i < n; ++i)
+        for (uint8_t i = 0; i < n; ++i)
             a.push(st.order[i]);
         a.pushfq();
         a.push(x86::qword_ptr(x86::rsp));
@@ -99,18 +101,19 @@ static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer
         st.flags_off = 0;
     } else if (st.mode == 1u) {
         st.frame_bytes = (int32_t)((n + 1u) * 8u);
-        vector<int32_t> slots(n + 1u);
-        for (size_t i = 0; i <= n; ++i)
+        int32_t slots[PolyFrameState::kMaxRegs + 1u];
+        for (uint8_t i = 0; i <= n; ++i)
             slots[i] = (int32_t)(i * 8u);
-        for (size_t i = n + 1u; i > 1; --i) {
-            const size_t j = (size_t)(ent8_rand32() % (uint32_t)i);
+        for (uint8_t i = (uint8_t)(n + 1u); i > 1; --i) {
+            const uint8_t j = (uint8_t)(ent8_rand32() % (uint32_t)i);
             swap(slots[i - 1], slots[j]);
         }
 
-        st.slot_offs.assign(slots.begin(), slots.begin() + (ptrdiff_t)n);
+        for (uint8_t i = 0; i < n; ++i)
+            st.slot_offs[i] = slots[i];
         st.flags_off = slots[n];
         a.lea(x86::rsp, x86::ptr(x86::rsp, -st.frame_bytes));
-        for (size_t i = 0; i < n; ++i)
+        for (uint8_t i = 0; i < n; ++i)
             a.mov(x86::qword_ptr(x86::rsp, st.slot_offs[i]), st.order[i]);
         a.pushfq();
         a.pop(st.order[0]);
@@ -118,13 +121,13 @@ static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer
         a.push(st.order[0]);
         a.popfq();
     } else {
-        st.mid = 1u + (size_t)(ent8_rand32() % (uint32_t)(n - 1u));
-        for (size_t i = 0; i < st.mid; ++i)
+        st.mid = (uint8_t)(1u + (ent8_rand32() % (uint32_t)(n - 1u)));
+        for (uint8_t i = 0; i < st.mid; ++i)
             a.push(st.order[i]);
         a.pushfq();
         a.push(x86::qword_ptr(x86::rsp));
         a.popfq();
-        for (size_t i = st.mid; i < n; ++i)
+        for (uint8_t i = st.mid; i < n; ++i)
             a.push(st.order[i]);
         st.flags_off = (int32_t)((n - st.mid) * 8u);
     }
@@ -133,7 +136,7 @@ static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer
 }
 
 static inline void emit_poly_frame_restore(x86::Assembler& a, const PolyFrameState& st) {
-    const size_t n = st.order.size();
+    const uint8_t n = st.count;
     if (n == 0) {
         a.popfq();
         return;
@@ -141,20 +144,20 @@ static inline void emit_poly_frame_restore(x86::Assembler& a, const PolyFrameSta
 
     if (st.mode == 0u) {
         a.popfq();
-        for (size_t i = n; i > 0; --i)
+        for (uint8_t i = n; i > 0; --i)
             a.pop(st.order[i - 1]);
     } else if (st.mode == 1u) {
         a.mov(st.order[0], x86::qword_ptr(x86::rsp, st.flags_off));
         a.push(st.order[0]);
         a.popfq();
-        for (size_t i = n; i > 0; --i)
+        for (uint8_t i = n; i > 0; --i)
             a.mov(st.order[i - 1], x86::qword_ptr(x86::rsp, st.slot_offs[i - 1]));
         a.lea(x86::rsp, x86::ptr(x86::rsp, st.frame_bytes));
     } else {
-        for (size_t i = n; i > st.mid; --i)
+        for (uint8_t i = n; i > st.mid; --i)
             a.pop(st.order[i - 1]);
         a.popfq();
-        for (size_t i = st.mid; i > 0; --i)
+        for (uint8_t i = st.mid; i > 0; --i)
             a.pop(st.order[i - 1]);
     }
 }
@@ -290,7 +293,7 @@ class obfuscator {
         SmallBytes raw_bytes;
         uint64_t runtime_address = 0;
         uint64_t relocated_address = 0;
-        DecodedInsn zyinstr = {};
+        DecodedInsn* zyinstr = nullptr;
         bool has_relative = false;
         bool isjmpcall = false;
 
@@ -307,6 +310,7 @@ class obfuscator {
         void load(int funcid, initializer_list<uint8_t> raw_data);
         void load(int funcid, const uint8_t* ptr, size_t len);
         void load(int funcid, const DecodedInsn& zyinstruction, uint64_t runtime_address);
+        void load_owned(int funcid, DecodedInsn* zyinstruction, uint64_t runtime_address);
         void reload();
         void print();
         void parse_reloc_field();
@@ -431,6 +435,8 @@ class obfuscator {
     bool resolve_va_to_instr(uint64_t va, instruction_t** out_instr, function_t** out_func);
     bool query_instr_by_id(int fid, int iid, instruction_t* out);
     static int alloc_inst_id();
+    static DecodedInsn* alloc_decoded();
+    static void reset_decoded_arena();
     static bool fast_decode(const uint8_t* ptr, size_t len, uint64_t va, DecodedInsn& out);
     static atomic<int> instruction_id;
     static int function_iterator;

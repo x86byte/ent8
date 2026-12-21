@@ -29,7 +29,7 @@ inline uint32_t mba_modinv32(uint32_t a) {
 // Breaks linear-only MBA simplifiers because XOR sits between two odd multiplications.
 inline void emit_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
     const uint32_t b1 = (mba_rng() & 0x3FFFFFFFu) | 0x13579u;
-    const uint32_t k  = (mba_rng() & 0x7FFFFFFFu) | 0x2468Au;
+    const uint32_t k = (mba_rng() & 0x7FFFFFFFu) | 0x2468Au;
     if (is64) {
         const uint64_t m1 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
         const uint64_t m2 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
@@ -70,10 +70,10 @@ inline void emit_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& 
 //   f^-1(z) = (ror(z ^ k, r) - b1) * m1_inv
 inline void emit_rot_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
     const uint32_t b1 = (mba_rng() & 0x3FFFFFFFu) | 0x05A5Au;
-    const uint32_t k  = (mba_rng() & 0x7FFFFFFFu) | 0x3C3C3u;
-    const uint8_t  r  = static_cast<uint8_t>((mba_rng() % (is64 ? 31u : 15u)) + 1u);
+    const uint32_t k = (mba_rng() & 0x7FFFFFFFu) | 0x3C3C3u;
+    const uint8_t r = static_cast<uint8_t>((mba_rng() % (is64 ? 31u : 15u)) + 1u);
     if (is64) {
-        const uint64_t m1  = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+        const uint64_t m1 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
         const uint64_t m1i = mba_modinv64(m1);
         a.mov(t, static_cast<int64_t>(m1));
         a.imul(dst, t);
@@ -86,7 +86,7 @@ inline void emit_rot_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::
         a.mov(t, static_cast<int64_t>(m1i));
         a.imul(dst, t);
     } else {
-        const uint32_t m1  = (mba_rng() | 1u);
+        const uint32_t m1 = (mba_rng() | 1u);
         const uint32_t m1i = mba_modinv32(m1);
         a.imul(dst, dst, static_cast<int32_t>(m1));
         a.add(dst, static_cast<int32_t>(b1));
@@ -128,7 +128,7 @@ bool flags_may_be_read_after(const vector<obfuscator::instruction_t>& instrs,
                              vector<obfuscator::instruction_t>::const_iterator it) {
     ++it;
     for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
-        auto m = it->zyinstr.info.mnemonic;
+        auto m = it->zyinstr->info.mnemonic;
         if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
             m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND || m == ZYDIS_MNEMONIC_OR || m == ZYDIS_MNEMONIC_CALL ||
             m == ZYDIS_MNEMONIC_RET)
@@ -160,8 +160,8 @@ x86::Gp as_width(const x86::Gp& r, bool is64) {
 }
 
 bool extract_reg_reg(const obfuscator::instruction_t& ins, x86::Gp& out_dst, x86::Gp& out_src, bool& out_is64) {
-    const auto& op0 = ins.zyinstr.operands[0];
-    const auto& op1 = ins.zyinstr.operands[1];
+    const auto& op0 = ins.zyinstr->operands[0];
+    const auto& op1 = ins.zyinstr->operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
     if (op0.size != op1.size || (op0.size != 32 && op0.size != 64)) return false;
 
@@ -460,7 +460,7 @@ bool obfuscator::mba_mutate_or(vector<function_t>::iterator& func, vector<instru
 //   v1: x * y = ((x ^ k) + 2*(x & k)) * y - (k * y)
 bool obfuscator::mba_mutate_imul(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
     if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins)) return false;
-    if (ins->zyinstr.info.operand_count_visible != 2) return false;
+    if (ins->zyinstr->info.operand_count_visible != 2) return false;
     x86::Gp x, y;
     bool is64 = false;
     if (!extract_reg_reg(*ins, x, y, is64)) return false;

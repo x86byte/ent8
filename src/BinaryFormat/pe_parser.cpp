@@ -16,6 +16,7 @@
  */
 
 #include "ent8/BinaryFormat/pe_parser.hpp"
+#include "ent8/Support/ent8_Macros.hpp"
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -289,7 +290,7 @@ PIMAGE_SECTION_HEADER PeFile::append_section(const string& name, uint32_t size, 
 }
 
 PIMAGE_SECTION_HEADER PeFile::compact_section(const string& name, uint32_t size, uint32_t chars) {
-    const uint32_t MIN_RAW = 512u;
+    const uint32_t MIN_RAW = PE_MIN_RAW_SIZE;
     uint32_t sec_align = opt_hdr()->SectionAlignment;
     uint32_t file_align = opt_hdr()->FileAlignment;
     int n = nt()->FileHeader.NumberOfSections;

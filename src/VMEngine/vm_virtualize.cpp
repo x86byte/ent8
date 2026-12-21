@@ -1398,7 +1398,7 @@ static void finalize_vm_site(VmSite& s, Ent8FastRng& rng) {
                                               VM_INC_R,      VM_NEG_R,   VM_BSWAP64,  VM_NOP_JUNK,  VM_KEY_RATCHET,
                                               VM_LOAD8_SX64, VM_STORE8,  VM_ROL_CL};
     for (int dc = 0; dc < 3; ++dc)
-        s.used_ops[kCompactDecoys[rng() % (sizeof(kCompactDecoys) / sizeof(kCompactDecoys[0]))]] = true;
+        s.used_ops[kCompactDecoys[rng() % ARRAY_SIZE(kCompactDecoys)]] = true;
 
     uint8_t key = s.key0;
     size_t rp_cursor = 0;

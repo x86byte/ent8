@@ -322,14 +322,12 @@ class obfuscator {
         } relative;
 
         uint64_t location_of_data = 0;
-        void load_relative_info();
         void load(int funcid, const vector<uint8_t>& raw_data);
         void load(int funcid, initializer_list<uint8_t> raw_data);
         void load(int funcid, const uint8_t* ptr, size_t len);
         void load(int funcid, const DecodedInsn& zyinstruction, uint64_t runtime_address);
         void load_owned(int funcid, DecodedInsn* zyinstruction, uint64_t runtime_address);
         void reload();
-        void print();
         void parse_reloc_field();
 
         bool operator==(const instruction_t& other) const {
@@ -449,8 +447,6 @@ class obfuscator {
              bool patch_ep);
     uint32_t get_added_size();
     vector<instruction_t> disassemble_blob(const uint8_t* buf, uint32_t len);
-    bool resolve_va_to_instr(uint64_t va, instruction_t** out_instr, function_t** out_func);
-    bool query_instr_by_id(int fid, int iid, instruction_t* out);
     static int alloc_inst_id();
     static DecodedInsn* alloc_decoded();
     static void reset_decoded_arena();
@@ -489,7 +485,6 @@ class obfuscator {
     const FuncAnalysis* get_active_fa(int fid) const;
     asmjit::CodeHolder& acquire_code_holder();
     void rebuild_fast_lookup(function_t& fn);
-    void rebuild_all_fast_lookups();
     bool rehydrate_function(function_t& fn);
     void compact_function(function_t& fn, vector<pair<int, cross_target_t>>& local_cross);
     void inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub);
@@ -544,7 +539,8 @@ class obfuscator {
     bool widen_cf_noise(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction);
     bool splice_junk(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction);
     bool transform_to_cmov(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool insert_fake_induction(vector<function_t>::iterator& func_iter, const InstrInfo& ii);
+    bool insert_fake_induction(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+                               const InstrInfo& ii);
     bool inject_fake_control_dependence(vector<function_t>::iterator& func_iter,
                                         vector<instruction_t>::iterator& instr_iter, const InstrInfo& ii);
     bool manipulate_register_pressure(vector<function_t>::iterator& func_iter,

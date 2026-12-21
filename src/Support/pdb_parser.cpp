@@ -93,7 +93,6 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
     string pdb_path = find_pdb_path(pe_);
     if (pdb_path.empty()) {
         if (!pdata_fns.empty()) {
-            // printf("  [ent8] No PDB found — recovered %zu functions from PE .pdata\n", pdata_fns.size());
             return pdata_fns;
         }
         throw runtime_error("Couldn't find PDB file and no .pdata functions available.");

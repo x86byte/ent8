@@ -82,6 +82,17 @@ static const char* pe_type_str(PeType t) {
     }
 }
 
+static const char* pe_arch_str(PeArch a) {
+    switch (a) {
+    case PeArch::X64:
+        return "x64";
+    case PeArch::X86:
+        return "x86";
+    default:
+        return "UNKNOWN";
+    }
+}
+
 int main(int argc, char* argv[]) {
     println("=================================================================");
     println("  ent8 - Bin2Bin Windows Software Protection v1.0.0");
@@ -95,17 +106,19 @@ int main(int argc, char* argv[]) {
         return 0;
     }
     string binary_path = argv[argc - 1];
-    println(MSG_INFO "Target : %s", binary_path.c_str());
     const auto t0 = chrono::high_resolution_clock::now();
     try {
         srand((unsigned)time(nullptr));
         log_open(binary_path.c_str());
+        log_printf(MSG_INFO "Target : %s\n", binary_path.c_str());
         PeFile pe(binary_path);
-        println(MSG_INFO "Type   : %s  (EP RVA = 0x%08X)", pe_type_str(pe.type()), pe.entry_rva());
+        if (pe.arch() != PeArch::X64) throw runtime_error("Only x64 PE targets are supported");
+        log_printf(MSG_INFO "Type   : %s (%s)  (EP RVA = 0x%08X)\n", pe_type_str(pe.type()), pe_arch_str(pe.arch()),
+                   pe.entry_rva());
         PdbReader pdb(&pe);
         auto functions = pdb.enumerate_functions();
         pe.release_raw();
-        println(MSG_INFO "PDB    : %d function(s) found\n", (int)functions.size());
+        log_printf(MSG_INFO "PDB    : %d function(s) found\n\n", (int)functions.size());
         const uint64_t n_fns64 = functions.size();
         const uint64_t pdata_mul = (pe.type() == PeType::SYS) ? 1u : 2u;
         const uint64_t raw_rs64 = PE_RSDATA_OVERHEAD + (n_fns64 * pdata_mul + 64u) * PE_RSDATA_ENTRY_SIZE;
@@ -124,7 +137,7 @@ int main(int argc, char* argv[]) {
         const uint64_t total_reserve = (uint64_t)pe.buffer()->size() + PE_NDATA_SIZE + rsdata_sz + textx_sz + 0x10000u;
         if (total_reserve <= 0x7FFFFFFFULL) pe.reserve_buffer((uint32_t)total_reserve);
 
-        println(MSG_INFO ".rsdata size: %u KB  (%u functions × 12 bytes for .pdata)\n", rsdata_sz / 1024, n_fns);
+        log_printf(MSG_INFO ".rsdata size: %u KB  (%u functions × 12 bytes for .pdata)\n\n", rsdata_sz / 1024, n_fns);
         pe.compact_section(".ndata", PE_NDATA_SIZE,
                            IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA);
         if (pe.section(".ndata") == nullptr) throw runtime_error("Failed to create .ndata section");
@@ -141,13 +154,13 @@ int main(int argc, char* argv[]) {
 
         if (functions.empty())
             throw runtime_error("No functions available to protect (PDB missing and no .pdata entries)");
-        println(MSG_INFO "Sections created:");
-        println("    .ndata  RVA=0x%08X  size=%uKB      (compact, key store)", sec_keys->VirtualAddress,
-                (unsigned)(PE_NDATA_SIZE / 1024u));
-        println("    .rsdata RVA=0x%08X  size=%uKB  (stub + .pdata for %u fns)", sec_stub->VirtualAddress,
-                rsdata_sz / 1024, n_fns);
-        println("    .textx  RVA=0x%08X  size=%uMB      (append, code body)\n", sec_code->VirtualAddress,
-                textx_sz / (1024u * 1024u));
+        log_printf(MSG_INFO "Sections created:\n");
+        log_printf("    .ndata  RVA=0x%08X  size=%uKB      (compact, key store)\n", sec_keys->VirtualAddress,
+                   (unsigned)(PE_NDATA_SIZE / 1024u));
+        log_printf("    .rsdata RVA=0x%08X  size=%uKB  (stub + .pdata for %u fns)\n", sec_stub->VirtualAddress,
+                   rsdata_sz / 1024, n_fns);
+        log_printf("    .textx  RVA=0x%08X  size=%uMB      (append, code body)\n\n", sec_code->VirtualAddress,
+                   textx_sz / (1024u * 1024u));
         obfuscator obf(&pe);
         obf.register_function_table(move(functions));
         obf.run(sec_code, sec_keys, sec_stub, true);
@@ -235,13 +248,13 @@ int main(int argc, char* argv[]) {
                 fin.close();
             }
         }
-        println(MSG_SUCCESS "Output : %s", out_path.c_str());
+        log_printf(MSG_SUCCESS "Output : %s\n", out_path.c_str());
     } catch (const exception& e) {
-        println(MSG_ERROR "Error  : %s", e.what());
+        log_printf(MSG_ERROR "Error  : %s\n", e.what());
     }
     const auto t1 = chrono::high_resolution_clock::now();
     const double s = chrono::duration<double>(t1 - t0).count();
-    println("\nFinished in %.3f seconds", s);
+    log_printf("\nFinished in %.3f seconds\n", s);
     log_close();
     return 0;
 }

@@ -61,8 +61,6 @@ struct SsaVal {
         if (reg != o.reg) return reg < o.reg;
         return version < o.version;
     }
-
-    string str() const { return string(RegName(reg)) + "_v" + to_string(version); }
 };
 
 template <typename... Args> string fmt(const char* format, Args&&... args) {

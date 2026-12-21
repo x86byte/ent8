@@ -31,7 +31,6 @@ class PeFile {
   public:
     explicit PeFile(const string& path);
     vector<uint8_t>* buffer();
-    vector<uint8_t>* raw_buffer();
     void release_raw();
     PIMAGE_DOS_HEADER dos();
     PIMAGE_NT_HEADERS64 nt();
@@ -45,8 +44,6 @@ class PeFile {
     PIMAGE_SECTION_HEADER section(const string& name);
     PIMAGE_SECTION_HEADER section_at_rva(uint32_t rva);
     int section_count();
-    uint32_t find_export(const string& name);
-    vector<pair<string, uint32_t>> exports();
     uint32_t entry_rva();
     void set_entry_rva(uint32_t rva);
     PIMAGE_SECTION_HEADER append_section(const string& name, uint32_t size, uint32_t chars);

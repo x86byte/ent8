@@ -61,6 +61,16 @@ jobs:
         run: |
           cmake --build build --config ${{ matrix.config }} --parallel
 
+      - name: Run unit & hardening self-tests (${{ matrix.config }})
+        shell: pwsh
+        run: |
+          $t = "build\bin\${{ matrix.config }}\ent8_tests.exe"
+          if (-not (Test-Path $t)) { throw "Missing unit test binary: $t" }
+          & $t
+          if ($LASTEXITCODE -ne 0) { throw "ent8_tests failed" }
+          python tests/verify_hardening.py --self-test
+          if ($LASTEXITCODE -ne 0) { throw "verify_hardening.py --self-test failed" }
+
       - name: Verify ent8 CLI banner
         shell: pwsh
         run: |

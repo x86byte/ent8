@@ -144,10 +144,6 @@ vector<uint8_t>* PeFile::buffer() {
     return &buf_;
 }
 
-vector<uint8_t>* PeFile::raw_buffer() {
-    return &raw_;
-}
-
 void PeFile::release_raw() {
     vector<uint8_t>().swap(raw_);
 }
@@ -223,75 +219,6 @@ PIMAGE_SECTION_HEADER PeFile::section_at_rva(uint32_t rva) {
 
 int PeFile::section_count() {
     return static_cast<int>(nt()->FileHeader.NumberOfSections);
-}
-
-struct ExportTables {
-    const uint32_t* names = nullptr;
-    const uint16_t* ordinals = nullptr;
-    const uint32_t* funcs = nullptr;
-    uint32_t num_names = 0;
-    uint32_t num_funcs = 0;
-};
-
-static bool parse_export_tables(const vector<uint8_t>& buf, PIMAGE_OPTIONAL_HEADER64 opt, ExportTables& out) {
-    if (!opt || opt->NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) return false;
-    const auto& exp_dir = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-    if (exp_dir.VirtualAddress == 0 || exp_dir.Size < sizeof(IMAGE_EXPORT_DIRECTORY)) return false;
-    const uint64_t buf_sz = buf.size();
-    if (static_cast<uint64_t>(exp_dir.VirtualAddress) + sizeof(IMAGE_EXPORT_DIRECTORY) > buf_sz) return false;
-    const auto* dir = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(buf.data() + exp_dir.VirtualAddress);
-    if (dir->NumberOfNames == 0 || dir->NumberOfFunctions == 0) return false;
-    const uint64_t names_end =
-        static_cast<uint64_t>(dir->AddressOfNames) + static_cast<uint64_t>(dir->NumberOfNames) * sizeof(uint32_t);
-    const uint64_t ords_end = static_cast<uint64_t>(dir->AddressOfNameOrdinals) +
-                              static_cast<uint64_t>(dir->NumberOfNames) * sizeof(uint16_t);
-    const uint64_t funcs_end = static_cast<uint64_t>(dir->AddressOfFunctions) +
-                               static_cast<uint64_t>(dir->NumberOfFunctions) * sizeof(uint32_t);
-    if (names_end > buf_sz || ords_end > buf_sz || funcs_end > buf_sz) return false;
-    out.names = reinterpret_cast<const uint32_t*>(buf.data() + dir->AddressOfNames);
-    out.ordinals = reinterpret_cast<const uint16_t*>(buf.data() + dir->AddressOfNameOrdinals);
-    out.funcs = reinterpret_cast<const uint32_t*>(buf.data() + dir->AddressOfFunctions);
-    out.num_names = dir->NumberOfNames;
-    out.num_funcs = dir->NumberOfFunctions;
-    return true;
-}
-
-uint32_t PeFile::find_export(const string& name) {
-    ExportTables tbl;
-    if (!parse_export_tables(buf_, opt_hdr(), tbl)) return 0;
-    for (uint32_t i = 0; i < tbl.num_names; ++i) {
-        const uint32_t name_rva = tbl.names[i];
-        if (name_rva >= buf_.size()) continue;
-        const char* export_name = reinterpret_cast<const char*>(buf_.data() + name_rva);
-        const size_t max_len = buf_.size() - name_rva;
-        const size_t slen = strnlen(export_name, max_len);
-        if (slen == max_len) continue;
-        if (name == export_name) {
-            const uint16_t ord = tbl.ordinals[i];
-            if (ord >= tbl.num_funcs) return 0;
-            return tbl.funcs[ord];
-        }
-    }
-    return 0;
-}
-
-vector<pair<string, uint32_t>> PeFile::exports() {
-    vector<pair<string, uint32_t>> out;
-    ExportTables tbl;
-    if (!parse_export_tables(buf_, opt_hdr(), tbl)) return out;
-    out.reserve(tbl.num_names);
-    for (uint32_t i = 0; i < tbl.num_names; ++i) {
-        const uint32_t name_rva = tbl.names[i];
-        if (name_rva >= buf_.size()) continue;
-        const char* n = reinterpret_cast<const char*>(buf_.data() + name_rva);
-        const size_t max_len = buf_.size() - name_rva;
-        const size_t slen = strnlen(n, max_len);
-        if (slen == max_len) continue;
-        const uint16_t ord = tbl.ordinals[i];
-        if (ord >= tbl.num_funcs) continue;
-        out.push_back({string(n, slen), tbl.funcs[ord]});
-    }
-    return out;
 }
 
 uint32_t PeFile::entry_rva() {

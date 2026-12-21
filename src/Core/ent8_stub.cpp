@@ -522,12 +522,13 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             });
 
             const uint32_t iat_tbl_bytes = (uint32_t)hidden_iats.size() * (uint32_t)sizeof(HiddenIatEntry);
-            const uint32_t max_str_cap = (sec_keys->SizeOfRawData > PE_NDATA_TABLES_OFFSET + iat_tbl_bytes)
-                                             ? ((sec_keys->SizeOfRawData - PE_NDATA_TABLES_OFFSET - iat_tbl_bytes) /
-                                                (uint32_t)sizeof(EncStrEntry))
-                                             : 0u;
+            const uint32_t keys_limit = (lazy_pool_start_ > 0) ? lazy_pool_start_ : sec_keys->SizeOfRawData;
+            const uint32_t max_str_cap =
+                (keys_limit > PE_NDATA_TABLES_OFFSET + iat_tbl_bytes)
+                    ? ((keys_limit - PE_NDATA_TABLES_OFFSET - iat_tbl_bytes) / (uint32_t)sizeof(EncStrEntry))
+                    : 0u;
 
-            vector<pair<uint32_t, uint32_t>> chosen_spans;
+            vector<pair<uint32_t, uint32_t>> chosen_spans = lazy_str_spans_;
             for (const auto& cand : candidates) {
                 if (enc_strings.size() >= max_str_cap)
                     break;
@@ -811,7 +812,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     uint32_t str_tbl_rva = 0, str_cnt = (uint32_t)enc_strings.size();
     memset(buf + ndata_seal_rva, 0, PE_NDATA_TABLES_OFFSET - PE_NDATA_SEAL_OFFSET);
     uint32_t nd_off = PE_NDATA_TABLES_OFFSET;
-    if (iat_cnt > 0 && nd_off + iat_cnt * sizeof(HiddenIatEntry) <= sec_keys->SizeOfRawData) {
+    const uint32_t nd_limit = (lazy_pool_start_ > 0) ? lazy_pool_start_ : sec_keys->SizeOfRawData;
+    if (iat_cnt > 0 && nd_off + iat_cnt * sizeof(HiddenIatEntry) <= nd_limit) {
         iat_tbl_rva = ndata_rva + nd_off;
         for (uint32_t idx = 0; idx < iat_cnt; ++idx) {
             HiddenIatEntry e = hidden_iats[idx];
@@ -824,7 +826,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     } else {
         iat_cnt = 0;
     }
-    if (str_cnt > 0 && nd_off + str_cnt * sizeof(EncStrEntry) <= sec_keys->SizeOfRawData) {
+    if (str_cnt > 0 && nd_off + str_cnt * sizeof(EncStrEntry) <= nd_limit) {
         str_tbl_rva = ndata_rva + nd_off;
         for (uint32_t idx = 0; idx < str_cnt; ++idx) {
             EncStrEntry e = enc_strings[idx];

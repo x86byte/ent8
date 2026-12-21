@@ -922,7 +922,7 @@ void obfuscator::compact_function(function_t& fn, vector<pair<int, cross_target_
         if (copy_len > 0)
             memcpy(fn.compacted_code.data() + slot_off[i], ins.raw_bytes.data(), copy_len);
 
-        if (ins.runtime_address == 0 && ins.relative.target_inst_id == -1)
+        if (ins.runtime_address == 0 && ins.relative.target_inst_id == -1 && ins.location_of_data == 0)
             continue;
         if (!ins.has_relative)
             continue;
@@ -2093,6 +2093,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     uint32_t textx_consumed = 0;
     uint8_t* const textx_base =
         (sec_code && pe->buffer()) ? (pe->buffer()->data() + sec_code->VirtualAddress) : nullptr;
+    prepare_lazy_strings(sec_keys, sec_code, textx_consumed, work_indices);
+    approx_consumed.store(textx_consumed, memory_order_relaxed);
     mutex commit_mtx;
 
     auto worker_main = [&]() {
@@ -2245,6 +2247,10 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                     if (flatten_control_flow(func))
                         ++cnt_cff;
                 }
+
+                // 1.5. On-demand lazy / ephemeral string reference rewriting (marks thunk insns runtime_address=0).
+                phase = "lazy_strings";
+                rewrite_lazy_strings_in_func(func);
 
                 // 2. Targeted function virtualization for C/C++ and Rust main/entry routines.
                 phase = "vm_function";
@@ -2762,6 +2768,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
 
     for (size_t fi : failed_or_skipped) {
         auto& fn = functions[fi];
+        rollback_lazy_strings_for_func(fn);
         fn.has_jumptables = true;
         fn.compacted_size = 0;
         fn.reloc_base_va = 0;
@@ -2869,6 +2876,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     dbg_log("  CMOV transforms:          %d\n", total_stats.cmov);
     dbg_log("  Branch poison:            %d\n", total_stats.branch_poison);
     dbg_log("  Encrypted strings:        %u\n", last_enc_strings);
+    dbg_log("  Lazy strings (.rdata):    %u (%u ephemeral call-scoped)\n", last_lazy_strings, last_ephemeral_strings);
     dbg_log("  Hidden IAT imports:       %u\n", last_hidden_imports);
 
     // Release function/reloc metadata immediately before image writeout.

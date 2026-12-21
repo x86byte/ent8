@@ -2742,7 +2742,6 @@ bool obfuscator::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
         if (fn.reloc_base_va < sec_start || fn.reloc_base_va + fn.compacted_size > sec_end) continue;
         if (patch_fn_idx % 200 == 0) {
             dbg_log("[dbg] patch_vmcode: fn %d '%s' (%u bytes)\n", patch_fn_idx, fn.name.c_str(), fn.compacted_size);
-            fflush(stdout);
         }
         ++patch_fn_idx;
 
@@ -3000,7 +2999,6 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
         dbg_log("       DllCharacteristics now:         0x%04X (GUARD_CF cleared, ASLR preserved)\n",
                 opt->DllCharacteristics);
         dbg_log("       SizeOfHeaders:                  0x%08X\n", opt->SizeOfHeaders);
-        fflush(stdout);
     }
     auto* txt = pe->section(".text");
     if (!txt) {
@@ -3292,7 +3290,6 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
     dbg_log("[dbg] emit_textx_pdata: wrote %u merged entries (null_unwind=0x%08X "
             "pdata=0x%08X cap=%u)\n",
             count, null_unwind_rva, pdata_rva, max_cap);
-    fflush(stdout);
 }
 
 void obfuscator::run_semantic_scan() {
@@ -3431,7 +3428,6 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     }
     dbg_log("[dbg] CFF guard: max %zu instrs, %zu blocks\n", cff_instr_limit, cff_block_limit);
     run_semantic_scan();
-    println("OBFUSCATING: %i\n", (int)functions.size());
     auto* text_sec = pe->section(".text");
     const uint8_t* txt_base = text_sec ? (pe->buffer()->data() + text_sec->VirtualAddress) : nullptr;
     const size_t textx_cap = sec_code ? (size_t)sec_code->SizeOfRawData : 0u;
@@ -4173,37 +4169,25 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     total_size_used = textx_consumed;
 
     dbg_log("[dbg] obfuscation loop: completed (%d processed)\n", cnt_fns_done);
-    fflush(stdout);
     dbg_log("[EP-FOCUS] ep_rva=0x%08X in_text=%d func_found=%d\n", original_ep_rva, ep_in_text ? 1 : 0,
             ep_function_found ? 1 : 0);
     dbg_log("[dbg] shuffle_basic_blocks: %d functions shuffled\n", total_stats.shuffle);
 
-    println("\njoined");
     if (!fixup_all_branches()) throw runtime_error("couldn't convert relative jmps");
-    println("\npassed");
-    fflush(stdout);
 
     dbg_log("[dbg] patch_vmcode: starting...\n");
-    fflush(stdout);
     if (!patch_vmcode(sec_code)) throw runtime_error("couldn't apply relocs");
     dbg_log("[dbg] patch_vmcode: done. total_size_used=%u\n", total_size_used);
-    fflush(stdout);
     dbg_log("[dbg] emit_trampolines: starting...\n");
-    fflush(stdout);
     emit_trampolines(sec_code);
     dbg_log("[dbg] emit_trampolines: done.\n");
-    fflush(stdout);
     dbg_log("[dbg] emit_textx_pdata: starting...\n");
-    fflush(stdout);
     emit_textx_pdata(sec_code, sec_stub);
     dbg_log("[dbg] emit_textx_pdata: done.\n");
-    fflush(stdout);
     if (patch_ep) {
         dbg_log("[dbg] inject_entry_trampoline: starting...\n");
-        fflush(stdout);
         inject_entry_trampoline(sec_keys, sec_stub);
         dbg_log("[dbg] inject_entry_trampoline: done.\n");
-        fflush(stdout);
     }
     {
         auto* nt = pe->nt();

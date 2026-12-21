@@ -2275,6 +2275,21 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.jb(iloop);
         }
 
+        // Erase decrypted string descriptor keys and hidden-IAT hash table from .ndata post-init
+        // so post-OEP memory dumps cannot recover per-string keys, RVAs, or API hashes.
+        if (str_cnt > 0 && str_tbl_rva != 0) {
+            a.lea(x86::rdi, x86::qword_ptr(x86::r11, (int32_t)str_tbl_rva));
+            a.mov(x86::ecx, (int32_t)(str_cnt * 16u));
+            a.xor_(x86::eax, x86::eax);
+            a.rep().stosb();
+        }
+        if (iat_cnt > 0 && iat_tbl_rva != 0) {
+            a.lea(x86::rdi, x86::qword_ptr(x86::r11, (int32_t)iat_tbl_rva));
+            a.mov(x86::ecx, (int32_t)(iat_cnt * 8u));
+            a.xor_(x86::eax, x86::eax);
+            a.rep().stosb();
+        }
+
         if (has_nt_find && !ro_restore_ranges.empty()) {
             const uint32_t h_nt_prot = keyed_hash_cstr("NtProtectVirtualMemory");
             asmjit::Label skip_prot = a.newLabel();

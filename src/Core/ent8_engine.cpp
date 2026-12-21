@@ -4773,7 +4773,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     };
 
     const unsigned n_hw = thread::hardware_concurrency();
-    const unsigned n_workers = (total_work >= 16u) ? min<unsigned>(max<unsigned>(1u, n_hw), 16u) : 1u;
+    const unsigned n_workers =
+        (ent8_is_deterministic() || total_work < 16u) ? 1u : min<unsigned>(max<unsigned>(1u, n_hw), 16u);
     dbg_log("[dbg] parallel obfuscation workers=%u (queued=%zu)\n", n_workers, total_work);
     if (n_workers <= 1u) {
         worker_main();

@@ -101,14 +101,68 @@ int main(int argc, char* argv[]) {
     println("  License: GNU AGPLv3");
     println("=================================================================\n");
     if (argc < 2) {
-        println("Usage: ent8.exe <target.exe|target.dll|target.sys>");
-        println("       A matching .pdb must exist alongside the target.\n");
+        println("Usage: ent8.exe [options] <target.exe|target.dll|target.sys>");
+        println("Options:");
+        println("  -o, --output <path>   Write protected PE to <path>");
+        println("      --seed <u64>      Deterministic PRNG seed (decimal or 0x hex, single-worker)");
+        println("  -h, --help            Show this help message\n");
         return 0;
     }
-    string binary_path = argv[argc - 1];
+    string binary_path;
+    string output_path_override;
+    bool has_seed = false;
+    uint64_t cli_seed = 0;
+    for (int i = 1; i < argc; ++i) {
+        const string arg = argv[i];
+        if (arg == "-h" || arg == "--help") {
+            println("Usage: ent8.exe [options] <target.exe|target.dll|target.sys>");
+            println("Options:");
+            println("  -o, --output <path>   Write protected PE to <path>");
+            println("      --seed <u64>      Deterministic PRNG seed (decimal or 0x hex, single-worker)");
+            println("  -h, --help            Show this help message\n");
+            return 0;
+        }
+        if (arg == "-o" || arg == "--output") {
+            if (i + 1 >= argc) {
+                println(MSG_ERR_FATAL "Missing path after %s", arg.c_str());
+                return 1;
+            }
+            output_path_override = argv[++i];
+            continue;
+        }
+        if (arg == "--seed") {
+            if (i + 1 >= argc) {
+                println(MSG_ERR_FATAL "Missing value after --seed");
+                return 1;
+            }
+            const char* raw_s = argv[++i];
+            char* endp = nullptr;
+            cli_seed = strtoull(raw_s, &endp, 0);
+            if (!endp || *endp != '\0') {
+                println(MSG_ERR_FATAL "Invalid --seed value: %s", raw_s);
+                return 1;
+            }
+            has_seed = true;
+            continue;
+        }
+        if (!arg.empty() && arg[0] == '-') {
+            println(MSG_ERR_FATAL "Unknown option: %s", arg.c_str());
+            return 1;
+        }
+        binary_path = arg;
+    }
+    if (binary_path.empty()) {
+        println(MSG_ERR_FATAL "No target binary specified");
+        return 1;
+    }
     const auto t0 = chrono::high_resolution_clock::now();
     try {
-        srand((unsigned)time(nullptr));
+        if (has_seed) {
+            ent8_set_global_seed(cli_seed);
+            srand((unsigned)cli_seed);
+        } else {
+            srand((unsigned)time(nullptr));
+        }
         log_open(binary_path.c_str());
         log_printf(MSG_INFO "Target : %s\n", binary_path.c_str());
         PeFile pe(binary_path);
@@ -205,7 +259,7 @@ int main(int argc, char* argv[]) {
         obf.run(sec_code, sec_keys, sec_stub, true);
         auto ext = filesystem::path(binary_path).extension().string();
         auto stem = filesystem::path(binary_path).replace_extension().string();
-        auto out_path = stem + ".ent8" + ext;
+        auto out_path = output_path_override.empty() ? (stem + ".ent8" + ext) : output_path_override;
         dbg_log(MSG_DBG "saving output PE to '%s' (obfuscated_size=%u bytes)...\n", out_path.c_str(),
                 obf.get_added_size());
         pe.save(out_path, sec_code, obf.get_added_size());

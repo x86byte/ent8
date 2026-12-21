@@ -2,12 +2,9 @@
 * @x86byte
 
 # Core and binary transformation components
-/_MAIN/ @x86byte
-/Core/ @x86byte
-/PE/ @x86byte
-/Materialization/ @x86byte
-/Instrumentation/ @x86byte
-/Utils/ @x86byte
+/include/ @x86byte
+/src/ @x86byte
+/gui/ @x86byte
 
 # Build, CI, security, and repository governance
 /CMakeLists.txt @x86byte

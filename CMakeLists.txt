@@ -54,43 +54,37 @@ FetchContent_MakeAvailable(raw_pdb)
 
 # ---- Sources ----
 set(SOURCES
-    _MAIN/ent8_main.cpp
-    Core/ent8_engine.cpp
-    PE/pe_parser.cpp
-    Utils/pdb_parser.cpp
-    Instrumentation/ctrl_flatten.cpp
-    Instrumentation/anti_disasm.cpp
-    Instrumentation/anti_linear.cpp
-    Instrumentation/mutate_add.cpp
-    Instrumentation/mutate_mov.cpp
-    Instrumentation/mutate_lea.cpp
-    Instrumentation/mutate_sub.cpp
-    Instrumentation/mutate_logic.cpp
-    Instrumentation/mutate_stack.cpp
-      Instrumentation/bb_driver.cpp
-     Instrumentation/inject_opaque.cpp
-     Instrumentation/inject_dead.cpp
-     Instrumentation/inject_loop.cpp
-     Instrumentation/reg_randomize.cpp
-     Instrumentation/block_shuffle.cpp
-     Instrumentation/instr_interleave.cpp
-     Instrumentation/junk_fragments.cpp
-     Instrumentation/anti_analysis.cpp
-     Instrumentation/mba_obfuscate.cpp
-     Instrumentation/vm_virtualize.cpp
-    Materialization/semantic_bridge.cpp
+    src/Driver/ent8_main.cpp
+    src/Core/ent8_engine.cpp
+    src/Analysis/bb_driver.cpp
+    src/Analysis/semantic_bridge.cpp
+    src/BinaryFormat/pe_parser.cpp
+    src/Support/pdb_parser.cpp
+    src/Transforms/AntiAnalysis/anti_analysis.cpp
+    src/Transforms/AntiAnalysis/anti_disasm.cpp
+    src/Transforms/AntiAnalysis/anti_linear.cpp
+    src/Transforms/AntiAnalysis/junk_fragments.cpp
+    src/Transforms/ControlFlow/block_shuffle.cpp
+    src/Transforms/ControlFlow/ctrl_flatten.cpp
+    src/Transforms/ControlFlow/inject_loop.cpp
+    src/Transforms/ControlFlow/inject_opaque.cpp
+    src/Transforms/Mutation/inject_dead.cpp
+    src/Transforms/Mutation/instr_interleave.cpp
+    src/Transforms/Mutation/mba_obfuscate.cpp
+    src/Transforms/Mutation/mutate_add.cpp
+    src/Transforms/Mutation/mutate_lea.cpp
+    src/Transforms/Mutation/mutate_logic.cpp
+    src/Transforms/Mutation/mutate_mov.cpp
+    src/Transforms/Mutation/mutate_stack.cpp
+    src/Transforms/Mutation/mutate_sub.cpp
+    src/Transforms/Mutation/reg_randomize.cpp
+    src/VMEngine/vm_virtualize.cpp
 )
 
 add_executable(ent8 ${SOURCES})
 
 target_include_directories(ent8 PRIVATE
-    ${CMAKE_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/Core
-    ${CMAKE_SOURCE_DIR}/Instrumentation
-    ${CMAKE_SOURCE_DIR}/Materialization
-    ${CMAKE_SOURCE_DIR}/PE
-    ${CMAKE_SOURCE_DIR}/Utils
-    ${CMAKE_SOURCE_DIR}/_MAIN
+    ${CMAKE_SOURCE_DIR}/include
 )
 
 target_compile_definitions(ent8 PRIVATE

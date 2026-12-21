@@ -77,4 +77,4 @@ jobs:
             --suppress=unmatchedSuppression \
             --inline-suppr \
             --error-exitcode=0 \
-            _MAIN Core PE Materialization Instrumentation Utils
+            src include

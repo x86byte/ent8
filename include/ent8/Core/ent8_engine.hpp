@@ -486,6 +486,9 @@ class obfuscator {
     uint32_t last_enc_strings = 0;
     uint32_t last_hidden_imports = 0;
     uint32_t ndata_seal_rva_ = 0;
+    PIMAGE_SECTION_HEADER sec_code_ = nullptr;
+    uint8_t stub_prologue_mode_ = 0;
+    vector<uint8_t> stub_prologue_bytes_;
     uint32_t seal_hash_basis_ = 0;
     uint32_t seal_hash_prime_ = 0;
     uint32_t seal_mask_mul_ = 0;

@@ -416,15 +416,29 @@ bool obfuscator::insert_control_flow_guard(vector<obfuscator::function_t>::itera
     a.cmp(x86::eax, 4);
     a.ja(fail_lbl);
 
-    // Verify .rsdata EP stub prologue is intact (E8 00 00 00 00 41 5B)
+    // Verify EP stub prologue matches the per-build emitted sequence
     a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
     a.add(x86::r9, x86::r8);
-    a.cmp(x86::byte_ptr(x86::r9, 0), (int8_t)0xE8);
-    a.jne(fail_lbl);
-    a.cmp(x86::dword_ptr(x86::r9, 1), 0);
-    a.jne(fail_lbl);
-    a.cmp(x86::word_ptr(x86::r9, 5), 0x5B41);
-    a.jne(fail_lbl);
+    if (stub_prologue_bytes_.size() >= 7u) {
+        uint32_t sig0 = 0;
+        uint16_t sig1 = 0;
+        memcpy(&sig0, stub_prologue_bytes_.data(), 4);
+        memcpy(&sig1, stub_prologue_bytes_.data() + 4, 2);
+        a.cmp(x86::dword_ptr(x86::r9, 0), (int32_t)sig0);
+        a.jne(fail_lbl);
+        a.cmp(x86::word_ptr(x86::r9, 4), (int16_t)sig1);
+        a.jne(fail_lbl);
+        a.cmp(x86::byte_ptr(x86::r9, 6), (int8_t)stub_prologue_bytes_[6]);
+        a.jne(fail_lbl);
+    } else if (stub_prologue_bytes_.size() >= 4u) {
+        uint32_t sig0 = 0;
+        memcpy(&sig0, stub_prologue_bytes_.data(), 4);
+        a.cmp(x86::dword_ptr(x86::r9, 0), (int32_t)sig0);
+        a.jne(fail_lbl);
+    } else {
+        a.cmp(x86::byte_ptr(x86::r9, 0), (int8_t)0xE8);
+        a.jne(fail_lbl);
+    }
 
     a.jmp(ok_lbl);
     emit_tamper_fail(a, fail_lbl, x86::r10, is_kernel);
@@ -482,7 +496,8 @@ bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator
 
     a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
     a.add(x86::r9, x86::r8);
-    a.cmp(x86::byte_ptr(x86::r9, 0), (int8_t)0xE8);
+    const uint8_t ep0 = stub_prologue_bytes_.empty() ? 0xE8u : stub_prologue_bytes_[0];
+    a.cmp(x86::byte_ptr(x86::r9, 0), (int8_t)ep0);
     a.jne(fail_lbl);
 
     a.mov(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, win_count)));

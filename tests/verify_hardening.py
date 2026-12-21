@@ -45,22 +45,43 @@ def check_debug_stripped(data: bytes, pe: dict, label: str) -> list[str]:
     return errs
 
 
+def check_no_default_sections(pe: dict, label: str) -> list[str]:
+    banned = {".ndata", ".rsdata", ".textx"}
+    found = [name for name, *_ in pe["sections"] if name in banned]
+    if found:
+        return [f"{label}: default static section name(s) present: {found}"]
+    return []
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 2:
-        print("usage: verify_hardening.py <protected.exe> [...]", file=sys.stderr)
+        print("usage: verify_hardening.py [--forbid-default-sections] <protected.exe> [...]", file=sys.stderr)
+        return 2
+    forbid_default = False
+    paths = []
+    for arg in argv[1:]:
+        if arg == "--forbid-default-sections":
+            forbid_default = True
+        else:
+            paths.append(arg)
+    if not paths:
+        print("usage: verify_hardening.py [--forbid-default-sections] <protected.exe> [...]", file=sys.stderr)
         return 2
     all_errs: list[str] = []
-    for raw_path in argv[1:]:
+    for raw_path in paths:
         p = Path(raw_path)
         data = p.read_bytes()
         pe = parse_pe(data)
         errs = check_debug_stripped(data, pe, p.name)
+        if forbid_default:
+            errs.extend(check_no_default_sections(pe, p.name))
         if errs:
             all_errs.extend(errs)
             for e in errs:
                 print(f"FAIL: {e}")
         else:
-            print(f"PASS: {p.name} (debug dir zeroed, 0 RSDS/NB10 PDB leaks)")
+            extra = ", no default section names" if forbid_default else ""
+            print(f"PASS: {p.name} (debug dir zeroed, 0 RSDS/NB10 PDB leaks{extra})")
     return 1 if all_errs else 0
 
 

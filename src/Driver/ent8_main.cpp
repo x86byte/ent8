@@ -139,33 +139,67 @@ int main(int argc, char* argv[]) {
         if (total_reserve <= 0x7FFFFFFFULL)
             pe.reserve_buffer((uint32_t)total_reserve);
 
-        log_printf(MSG_INFO ".rsdata size: %u KB  (%u functions × 12 bytes for .pdata)\n\n", rsdata_sz / 1024, n_fns);
-        pe.compact_section(".ndata", PE_NDATA_SIZE,
+        auto make_unique_sec_name = [&](const vector<string>& taken) -> string {
+            static constexpr char kAlpha[] = "abcdefghijklmnopqrstuvwxyz0123456789";
+            for (int attempt = 0; attempt < 256; ++attempt) {
+                const int n = 4 + (int)(ent8_rand32() % 4u); // 4..7 chars -> ".xxxx".." .xxxxxxx" (<= 8 bytes)
+                string nm = ".";
+                nm.push_back((char)('a' + (ent8_rand32() % 26u)));
+                for (int i = 1; i < n; ++i)
+                    nm.push_back(kAlpha[ent8_rand32() % (sizeof(kAlpha) - 1u)]);
+                if (nm == ".text" || nm == ".data" || nm == ".rdata" || nm == ".idata" || nm == ".pdata" ||
+                    nm == ".reloc" || nm == ".rsrc" || nm == ".bss" || nm == ".tls" || nm == ".xdata" ||
+                    nm == ".ndata" || nm == ".rsdata" || nm == ".textx")
+                    continue;
+                bool dup = false;
+                for (const auto& t : taken) {
+                    if (t == nm) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && pe.section(nm) == nullptr)
+                    return nm;
+            }
+            throw runtime_error("Failed to allocate unique section name");
+        };
+
+        vector<string> used_sec_names;
+        const string keys_name = make_unique_sec_name(used_sec_names);
+        used_sec_names.push_back(keys_name);
+        const string stub_name = make_unique_sec_name(used_sec_names);
+        used_sec_names.push_back(stub_name);
+        const string code_name = make_unique_sec_name(used_sec_names);
+        used_sec_names.push_back(code_name);
+
+        log_printf(MSG_INFO "%s size: %u KB  (%u functions × 12 bytes for .pdata)\n\n", stub_name.c_str(),
+                   rsdata_sz / 1024, n_fns);
+        pe.compact_section(keys_name, PE_NDATA_SIZE,
                            IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA);
-        if (pe.section(".ndata") == nullptr)
-            throw runtime_error("Failed to create .ndata section");
-        pe.adjacent_section(".rsdata", rsdata_sz, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE,
-                            pe.section(".ndata"));
-        if (pe.section(".rsdata") == nullptr)
-            throw runtime_error("Failed to create .rsdata section");
-        pe.append_section(".textx", textx_sz, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE);
-        if (pe.section(".textx") == nullptr)
-            throw runtime_error("Failed to create .textx section");
-        auto* sec_keys = pe.section(".ndata");
-        auto* sec_stub = pe.section(".rsdata");
-        auto* sec_code = pe.section(".textx");
+        if (pe.section(keys_name) == nullptr)
+            throw runtime_error("Failed to create key-store section");
+        pe.adjacent_section(stub_name, rsdata_sz, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE,
+                            pe.section(keys_name));
+        if (pe.section(stub_name) == nullptr)
+            throw runtime_error("Failed to create stub section");
+        pe.append_section(code_name, textx_sz, IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE);
+        if (pe.section(code_name) == nullptr)
+            throw runtime_error("Failed to create code section");
+        auto* sec_keys = pe.section(keys_name);
+        auto* sec_stub = pe.section(stub_name);
+        auto* sec_code = pe.section(code_name);
         if (sec_keys == nullptr || sec_stub == nullptr || sec_code == nullptr)
             throw runtime_error("One or more required sections are missing");
 
         if (functions.empty())
             throw runtime_error("No functions available to protect (PDB missing and no .pdata entries)");
         log_printf(MSG_INFO "Sections created:\n");
-        log_printf("    .ndata  RVA=0x%08X  size=%uKB      (compact, key store)\n", sec_keys->VirtualAddress,
-                   (unsigned)(PE_NDATA_SIZE / 1024u));
-        log_printf("    .rsdata RVA=0x%08X  size=%uKB  (stub + .pdata for %u fns)\n", sec_stub->VirtualAddress,
-                   rsdata_sz / 1024, n_fns);
-        log_printf("    .textx  RVA=0x%08X  size=%uMB      (append, code body)\n\n", sec_code->VirtualAddress,
-                   textx_sz / (1024u * 1024u));
+        log_printf("    %-8s RVA=0x%08X  size=%uKB      (compact, key store)\n", keys_name.c_str(),
+                   sec_keys->VirtualAddress, (unsigned)(PE_NDATA_SIZE / 1024u));
+        log_printf("    %-8s RVA=0x%08X  size=%uKB  (stub + .pdata for %u fns)\n", stub_name.c_str(),
+                   sec_stub->VirtualAddress, rsdata_sz / 1024, n_fns);
+        log_printf("    %-8s RVA=0x%08X  size=%uMB      (append, code body)\n\n", code_name.c_str(),
+                   sec_code->VirtualAddress, textx_sz / (1024u * 1024u));
         obfuscator obf(&pe);
         obf.register_function_table(move(functions));
         obf.run(sec_code, sec_keys, sec_stub, true);

@@ -1403,6 +1403,7 @@ struct VmSite {
     uint8_t disp_mul = 1u;
     uint8_t disp_rot = 0u;
     uint8_t disp_mask2 = 0u;
+    uint8_t disp_tbl_xor = 0u;
     uint8_t opaque_variant = 0u;
     uint32_t opaque_mul = 1u;
     uint32_t opaque_mul_inv = 1u;
@@ -1462,13 +1463,14 @@ static void init_vm_site_keys(VmSite& s, Ent8FastRng& rng) {
     s.ratchet_rot = (uint8_t)(1u + (rng() % 7u));
     s.ratchet_xor = (uint8_t)((rng() & 0xFEu) | 1u);
     s.nop_junk_mul = (uint32_t)(rng() | 0x01000001u);
-    s.dispatch_mode = (uint8_t)(rng() % 5u);
+    s.dispatch_mode = (uint8_t)(rng() % 6u);
     s.disp_mask = (s.dispatch_mode == 0u) ? 0u : (uint8_t)((rng() & 0xFEu) | 1u);
     s.disp_mul = (s.dispatch_mode >= 3u) ? (uint8_t)((rng() & 0xFEu) | 1u) : 1u;
     if (s.dispatch_mode >= 3u && s.disp_mul == 1u)
         s.disp_mul = 0xB3u;
-    s.disp_rot = (s.dispatch_mode == 4u) ? (uint8_t)(1u + (rng() % 7u)) : 0u;
-    s.disp_mask2 = (s.dispatch_mode == 4u) ? (uint8_t)((rng() & 0xFEu) | 1u) : 0u;
+    s.disp_rot = (s.dispatch_mode >= 4u) ? (uint8_t)(1u + (rng() % 7u)) : 0u;
+    s.disp_mask2 = (s.dispatch_mode >= 4u) ? (uint8_t)((rng() & 0xFEu) | 1u) : 0u;
+    s.disp_tbl_xor = (s.dispatch_mode == 5u) ? (uint8_t)((rng() & 0x7Fu) | 1u) : 0u;
     s.opaque_variant = (uint8_t)(rng() % 8u);
     s.opaque_mul = rng() | 1u;
     if (s.opaque_mul == 1u)
@@ -1615,6 +1617,7 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
     const uint8_t disp_mul = site.disp_mul;
     const uint8_t disp_rot = site.disp_rot;
     const uint8_t disp_mask2 = site.disp_mask2;
+    const uint8_t disp_tbl_xor = site.disp_tbl_xor;
     const uint8_t opaque_variant = site.opaque_variant;
     const uint32_t opaque_mul = site.opaque_mul;
     const uint32_t opaque_mul_inv = site.opaque_mul_inv;
@@ -1813,7 +1816,7 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
         uint8_t x = (uint8_t)(op ^ disp_mask);
         if (dispatch_mode >= 3u)
             x = (uint8_t)(x * disp_mul);
-        if (dispatch_mode == 4u) {
+        if (dispatch_mode >= 4u) {
             x = (uint8_t)((x << disp_rot) | (x >> (8u - disp_rot)));
             x = (uint8_t)(x ^ disp_mask2);
         }
@@ -1826,11 +1829,66 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
         a.xor_(x86::al, (int32_t)disp_mask);
     if (dispatch_mode >= 3u)
         a.imul(x86::eax, x86::eax, (int32_t)disp_mul);
-    if (dispatch_mode == 4u) {
+    if (dispatch_mode >= 4u) {
         a.rol(x86::al, disp_rot);
         a.xor_(x86::al, (int32_t)disp_mask2);
     }
-    if (dispatch_mode >= 2u) {
+    if (dispatch_mode == 5u) {
+        a.movzx(x86::eax, x86::al);
+        vector<pair<uint8_t, asmjit::Label>> entries;
+        entries.reserve(VM_OP_COUNT);
+        entries.push_back({hash_op(op_map[VM_HALT]), done_lbl});
+        for (size_t idx = 0; idx < VM_OP_COUNT - 1; ++idx) {
+            if (used_ops[idx])
+                entries.push_back({hash_op(op_map[idx]), h_lbl[idx]});
+        }
+        array<uint8_t, 256> lut{};
+        lut.fill(disp_tbl_xor);
+        for (size_t k = 0; k < entries.size() && k < 254u; ++k)
+            lut[entries[k].first] = (uint8_t)((uint8_t)(k + 1u) ^ disp_tbl_xor);
+
+        asmjit::Label next_lbl = a.newLabel();
+        a.call(next_lbl);
+        a.bind(next_lbl);
+        const size_t next_off = ch.textSection()->buffer().size();
+        a.pop(x86::rcx);
+        const size_t lut_mov_start = ch.textSection()->buffer().size();
+        a.mov(x86::edx, (int32_t)0x11111111);
+        const size_t lut_imm_off = lut_mov_start + 1u;
+        a.add(x86::rdx, x86::rcx);
+        a.movzx(x86::eax, x86::byte_ptr(x86::rdx, x86::rax));
+        if (disp_tbl_xor != 0u)
+            a.xor_(x86::al, (int32_t)disp_tbl_xor);
+        const size_t tramp_mov_start = ch.textSection()->buffer().size();
+        a.mov(x86::edx, (int32_t)0x22222222);
+        const size_t tramp_imm_off = tramp_mov_start + 1u;
+        a.add(x86::rcx, x86::rdx);
+        a.lea(x86::rdx, x86::qword_ptr(x86::rax, x86::rax, 2)); // slot * 5
+        a.add(x86::rcx, x86::rdx);
+        a.jmp(x86::rcx);
+
+        const size_t lut_off = ch.textSection()->buffer().size();
+        for (size_t half = 0; half < 2u; ++half) {
+            raw_storage.emplace_back(lut.begin() + (ptrdiff_t)(half * 128u),
+                                     lut.begin() + (ptrdiff_t)((half + 1u) * 128u));
+            const auto& g = raw_storage.back();
+            const size_t gs = ch.textSection()->buffer().size();
+            a.embed(g.data(), (uint32_t)g.size());
+            bc_spans.push_back({gs, ch.textSection()->buffer().size()});
+            bc_blobs.push_back(&g);
+        }
+
+        const size_t tramp_off = ch.textSection()->buffer().size();
+        a.long_().jmp(trap_lbl);
+        for (size_t k = 0; k < entries.size() && k < 254u; ++k)
+            a.long_().jmp(entries[k].second);
+
+        auto& raw_buf = ch.textSection()->buffer();
+        const int32_t lut_delta = (int32_t)(lut_off - next_off);
+        const int32_t tramp_delta = (int32_t)(tramp_off - next_off);
+        memcpy(raw_buf.data() + lut_imm_off, &lut_delta, sizeof(lut_delta));
+        memcpy(raw_buf.data() + tramp_imm_off, &tramp_delta, sizeof(tramp_delta));
+    } else if (dispatch_mode >= 2u) {
         vector<pair<uint8_t, asmjit::Label>> entries;
         entries.reserve(VM_OP_COUNT);
         entries.push_back({hash_op(op_map[VM_HALT]), done_lbl});

@@ -257,15 +257,10 @@ int wmain(int argc, wchar_t* argv[]) {
         auto make_unique_sec_name = [&](const vector<string>& taken) -> string {
             static constexpr char kAlpha[] = "abcdefghijklmnopqrstuvwxyz0123456789";
             for (int attempt = 0; attempt < 256; ++attempt) {
-                const int n = 4 + static_cast<int>(ent8_rand32() % 4u);
-                string nm = ".";
-                nm.push_back(static_cast<char>('a' + (ent8_rand32() % 26u)));
-                for (int i = 1; i < n; ++i)
+                // PE section names are capped at 8 bytes: "ent8_" (5) + 3 random chars.
+                string nm = "ent8_";
+                for (int i = 0; i < 3; ++i)
                     nm.push_back(kAlpha[ent8_rand32() % (sizeof(kAlpha) - 1u)]);
-                if (nm == ".text" || nm == ".data" || nm == ".rdata" || nm == ".idata" || nm == ".pdata" ||
-                    nm == ".reloc" || nm == ".rsrc" || nm == ".bss" || nm == ".tls" || nm == ".xdata" ||
-                    nm == ".ndata" || nm == ".rsdata" || nm == ".textx")
-                    continue;
                 bool dup = false;
                 for (const auto& t : taken) {
                     if (t == nm) {

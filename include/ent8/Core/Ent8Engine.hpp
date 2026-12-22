@@ -563,6 +563,7 @@ class obfuscator {
     unordered_set<uint32_t> lazy_rewritten_rvas_;
     mutex lazy_mtx_;
     PIMAGE_SECTION_HEADER sec_code_ = nullptr;
+    PIMAGE_SECTION_HEADER sec_stub_ = nullptr;
     uint8_t stub_prologue_mode_ = 0;
     vector<uint8_t> stub_prologue_bytes_;
     uint32_t seal_hash_basis_ = 0;

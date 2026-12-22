@@ -108,6 +108,42 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             sec_hdr->Characteristics |= IMAGE_SCN_MEM_WRITE;
         }
     };
+    // Helper: confirm an API exists as a non-forwarded export in kernel32/kernelbase/ntdll
+    // so the runtime PEB export walker can always resolve it safely without forwarder parsing.
+    auto is_non_forwarded_core_export = [](const char* api_name) -> bool {
+        static const char* const kCoreMods[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll"};
+        for (const char* mname : kCoreMods) {
+            HMODULE hm = GetModuleHandleA(mname);
+            if (!hm)
+                continue;
+            auto* base = reinterpret_cast<const uint8_t*>(hm);
+            auto* dos_h = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+            if (dos_h->e_magic != IMAGE_DOS_SIGNATURE || dos_h->e_lfanew <= 0)
+                continue;
+            auto* nt_h = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos_h->e_lfanew);
+            if (nt_h->Signature != IMAGE_NT_SIGNATURE ||
+                nt_h->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT)
+                continue;
+            const auto& exp_dd = nt_h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+            if (!exp_dd.VirtualAddress || !exp_dd.Size)
+                continue;
+            auto* ed = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + exp_dd.VirtualAddress);
+            const auto* names = reinterpret_cast<const uint32_t*>(base + ed->AddressOfNames);
+            const auto* ords = reinterpret_cast<const uint16_t*>(base + ed->AddressOfNameOrdinals);
+            const auto* funcs = reinterpret_cast<const uint32_t*>(base + ed->AddressOfFunctions);
+            for (DWORD ni = 0; ni < ed->NumberOfNames; ++ni) {
+                const char* en = reinterpret_cast<const char*>(base + names[ni]);
+                if (strcmp(en, api_name) == 0) {
+                    const uint32_t frva = funcs[ords[ni]];
+                    if (frva >= exp_dd.VirtualAddress && frva < exp_dd.VirtualAddress + exp_dd.Size)
+                        return false; // forwarded export string
+                    return frva != 0u;
+                }
+            }
+        }
+        return false;
+    };
+    uint32_t total_imp_count = 0u;
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT &&
         opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress != 0) {
         const uint32_t imp_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
@@ -124,11 +160,6 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             const size_t dll_max = (size_t)(buf_sz64 - desc->Name);
             if (strnlen(dll_name, dll_max) == dll_max)
                 continue;
-            const bool is_target_dll =
-                (_stricmp(dll_name, "KERNEL32.dll") == 0) || (_stricmp(dll_name, "KERNELBASE.dll") == 0) ||
-                (_stricmp(dll_name, "ntdll.dll") == 0) || (_strnicmp(dll_name, "api-ms-win-core-", 16) == 0);
-            if (!is_target_dll)
-                continue;
             uint32_t ilt_rva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
             uint32_t iat_rva = desc->FirstThunk;
             if (!ilt_rva || !iat_rva || (uint64_t)ilt_rva >= buf_sz64 || (uint64_t)iat_rva >= buf_sz64)
@@ -136,6 +167,13 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             auto* ilt = reinterpret_cast<uint64_t*>(buf + ilt_rva);
             const size_t max_thunks = min<size_t>((size_t)((buf_sz64 - ilt_rva) / sizeof(uint64_t)),
                                                   (size_t)((buf_sz64 - iat_rva) / sizeof(uint64_t)));
+            for (size_t ti = 0; ti < max_thunks && ilt[ti] != 0; ++ti)
+                ++total_imp_count;
+            const bool is_target_dll =
+                (_stricmp(dll_name, "KERNEL32.dll") == 0) || (_stricmp(dll_name, "KERNELBASE.dll") == 0) ||
+                (_stricmp(dll_name, "ntdll.dll") == 0) || (_strnicmp(dll_name, "api-ms-win-core-", 16) == 0);
+            if (!is_target_dll)
+                continue;
             static const char* const kSensitiveApis[] = {"IsDebuggerPresent",
                                                          "CheckRemoteDebuggerPresent",
                                                          "GetProcAddress",
@@ -146,8 +184,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                                                          "VirtualProtect",
                                                          "VirtualAlloc",
                                                          "VirtualFree",
+                                                         "VirtualQuery",
+                                                         "ReadProcessMemory",
+                                                         "WriteProcessMemory",
                                                          "OutputDebugStringA",
                                                          "OutputDebugStringW",
+                                                         "DebugBreak",
                                                          "GetModuleHandleA",
                                                          "GetModuleHandleW",
                                                          "GetModuleFileNameA",
@@ -156,34 +198,104 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                                                          "CreateFileW",
                                                          "ReadFile",
                                                          "WriteFile",
+                                                         "CopyFileW",
+                                                         "MoveFileExW",
+                                                         "DeleteFileW",
+                                                         "FindFirstFileW",
+                                                         "FindFirstFileExW",
+                                                         "FindNextFileW",
+                                                         "FindClose",
+                                                         "GetFullPathNameW",
+                                                         "GetFileAttributesW",
+                                                         "GetFileInformationByHandleEx",
+                                                         "GetDiskFreeSpaceExW",
+                                                         "CreateHardLinkW",
+                                                         "CreateSymbolicLinkW",
+                                                         "DeviceIoControl",
                                                          "CloseHandle",
+                                                         "DuplicateHandle",
                                                          "GetCommandLineA",
                                                          "GetCommandLineW",
                                                          "GetEnvironmentVariableA",
                                                          "GetEnvironmentVariableW",
+                                                         "GetWindowsDirectoryW",
+                                                         "GetSystemDirectoryW",
+                                                         "GetLocalTime",
+                                                         "GetSystemTime",
+                                                         "SetLocalTime",
+                                                         "FileTimeToSystemTime",
+                                                         "SystemTimeToFileTime",
+                                                         "GetDateFormatW",
+                                                         "GetTimeFormatW",
                                                          "QueryPerformanceCounter",
                                                          "GetTickCount64",
                                                          "GetTickCount",
                                                          "GetCurrentProcessId",
                                                          "GetCurrentThreadId",
                                                          "GetCurrentProcess",
+                                                         "OpenThread",
+                                                         "OpenProcess",
                                                          "GetSystemInfo",
                                                          "GetSystemTimeAsFileTime",
                                                          "IsProcessorFeaturePresent",
                                                          "MultiByteToWideChar",
                                                          "WideCharToMultiByte",
+                                                         "CompareStringOrdinal",
                                                          "GetStdHandle",
                                                          "GetFileType",
                                                          "GetModuleHandleExW",
                                                          "GetModuleHandleExA",
                                                          "GetProcessHeap",
+                                                         "HeapAlloc",
+                                                         "HeapReAlloc",
+                                                         "HeapFree",
+                                                         "HeapSize",
+                                                         "HeapSetInformation",
+                                                         "GlobalAlloc",
+                                                         "GlobalFree",
+                                                         "LocalFree",
                                                          "SetLastError",
+                                                         "GetLastError",
+                                                         "SetErrorMode",
+                                                         "SetUnhandledExceptionFilter",
+                                                         "UnhandledExceptionFilter",
                                                          "GetEnvironmentStringsW",
                                                          "FreeEnvironmentStringsW",
                                                          "GetConsoleMode",
                                                          "GetConsoleOutputCP",
+                                                         "GetConsoleWindow",
+                                                         "GetConsoleTitleW",
+                                                         "SetConsoleTitleW",
+                                                         "SetConsoleCursorPosition",
+                                                         "SetConsoleTextAttribute",
+                                                         "ScrollConsoleScreenBufferW",
+                                                         "FillConsoleOutputAttribute",
+                                                         "ReadConsoleW",
+                                                         "WriteConsoleW",
                                                          "GetACP",
                                                          "GetCPInfo",
+                                                         "GetLocaleInfoW",
+                                                         "FormatMessageW",
+                                                         "GetThreadLocale",
+                                                         "RegOpenKeyExW",
+                                                         "RegQueryValueExW",
+                                                         "RegGetValueW",
+                                                         "RegEnumKeyExW",
+                                                         "RegDeleteKeyExW",
+                                                         "RegCloseKey",
+                                                         "InitializeCriticalSection",
+                                                         "EnterCriticalSection",
+                                                         "LeaveCriticalSection",
+                                                         "DeleteCriticalSection",
+                                                         "CreateSemaphoreExW",
+                                                         "ReleaseSemaphore",
+                                                         "InitOnceBeginInitialize",
+                                                         "InitOnceComplete",
+                                                         "InitializeSListHead",
+                                                         "RtlLookupFunctionEntry",
+                                                         "RtlVirtualUnwind",
+                                                         "NtOpenProcessToken",
+                                                         "RtlReleaseRelativeName",
                                                          "Sleep",
                                                          "TerminateProcess"};
             auto is_sensitive = [&](const char* name) -> bool {
@@ -217,7 +329,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 dummy_ilt = fallback_dummy_ilt;
             if (dummy_ilt == 0)
                 continue;
-            for (size_t i = 0; i < max_thunks && ilt[i] != 0 && hidden_iats.size() < 96; ++i) {
+            for (size_t i = 0; i < max_thunks && ilt[i] != 0 && hidden_iats.size() < 256; ++i) {
                 if (ilt[i] & IMAGE_ORDINAL_FLAG64)
                     continue;
                 if (ilt[i] == dummy_ilt)
@@ -230,14 +342,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 const size_t fn_len = strnlen(fn, fn_max);
                 if (fn_len == fn_max)
                     continue;
-                bool match = false;
-                for (const char* s : kSensitiveApis) {
-                    if (strcmp(fn, s) == 0) {
-                        match = true;
-                        break;
-                    }
-                }
-                if (!match)
+                if (!is_sensitive(fn))
+                    continue;
+                if (!is_non_forwarded_core_export(fn))
                     continue;
                 uint32_t h = keyed_hash_cstr(fn);
                 uint32_t slot_rva = iat_rva + (uint32_t)(i * sizeof(uint64_t));
@@ -251,6 +358,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         }
     }
     last_hidden_imports = (uint32_t)hidden_iats.size();
+    summary_.total_imports = total_imp_count;
 
     // ---- 2. Multi-cipher polymorphic .rdata string encryption (ASCII, UTF-16LE, Rust &str) ----
     uint8_t str_rot = (uint8_t)(5 + (ent8_rand32() % 11));
@@ -637,6 +745,17 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     auto mix32_hdr = [&](uint32_t& h, uint32_t v) { keyed_mix32(h, v); };
 
     uint32_t real_hdr_hash = seal_hash_basis_;
+    // Hash DOS stub bytes [0x40..e_lfanew) so static DOS stub patches break integrity.
+    {
+        const uint32_t lfanew = static_cast<uint32_t>(pe->dos()->e_lfanew);
+        if (lfanew > 0x40u && lfanew < PE_HEADER_CAP && lfanew <= buf_sz64) {
+            for (uint32_t di = 0x40u; di + 4u <= lfanew; di += 4u) {
+                uint32_t dw = 0;
+                memcpy(&dw, buf + di, 4);
+                mix32_hdr(real_hdr_hash, dw);
+            }
+        }
+    }
     mix32_hdr(real_hdr_hash, (uint32_t)fh->NumberOfSections);
     mix32_hdr(real_hdr_hash, opt->AddressOfEntryPoint);
     if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT) {
@@ -722,7 +841,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
 
     auto* sec_textx = sec_code_;
     if (sec_textx && total_size_used >= 64u) {
-        const uint32_t max_w0 = (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE) ? (256u * 1024u) : (4u * 1024u * 1024u);
+        const uint32_t max_w0 = (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE) ? (256u * 1024u) : (16u * 1024u * 1024u);
         const uint32_t raw_end = (uint32_t)min<uint64_t>(buf_sz64, (uint64_t)sec_textx->VirtualAddress +
                                                                        min<uint32_t>(total_size_used, max_w0));
         const uint32_t safe_end = clip_reloc_end(sec_textx->VirtualAddress, raw_end);
@@ -756,6 +875,140 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             }
         }
     }
+
+    // Build extended seal table at PE_NDATA_EXT_SEAL_OFF (keeps base seal header 256..360 unchanged).
+    struct ExtSealTable {
+        uint32_t win_count;
+        uint32_t meta_digest;
+        Ent8WindowSeal windows[ENT8_EXT_SEAL_MAX_WINS];
+    } ext_seal{};
+
+    static_assert(sizeof(ExtSealTable) == 8u + ENT8_EXT_SEAL_MAX_WINS * 16u, "ExtSealTable layout");
+    static_assert(PE_NDATA_EXT_SEAL_OFF + sizeof(ExtSealTable) <= PE_NDATA_TABLES_OFFSET,
+                  "ExtSealTable must fit before PE_NDATA_TABLES_OFFSET");
+
+    auto add_ext_window = [&](uint32_t rva, uint32_t len, uint32_t flags) {
+        if (ext_seal.win_count >= ENT8_EXT_SEAL_MAX_WINS || rva == 0u || len < 16u ||
+            static_cast<uint64_t>(rva) + len > buf_sz64)
+            return;
+        for (uint32_t w = 0; w < ext_seal.win_count; ++w) {
+            if (rva < ext_seal.windows[w].rva + ext_seal.windows[w].len && (rva + len) > ext_seal.windows[w].rva)
+                return;
+        }
+        auto& dst = ext_seal.windows[ext_seal.win_count++];
+        dst.rva = rva;
+        dst.len = len;
+        dst.masked_fnv = 0u;
+        dst.flags = flags;
+    };
+    // Exclude loader-mutated tables (IAT, import/delay-import thunks, TLS) alongside active_relocs
+    // when choosing reloc-free/immutable seal spans for .rdata.
+    vector<pair<uint32_t, uint32_t>> rdata_excl = active_relocs;
+    auto push_excl = [&](uint32_t s, uint32_t sz) {
+        if (s == 0u || sz == 0u)
+            return;
+        const uint32_t e = static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(s) + sz));
+        if (e > s)
+            rdata_excl.emplace_back(s, e);
+    };
+    for (uint32_t di :
+         {static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IAT), static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IMPORT),
+          static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT), static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_TLS),
+          static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT)}) {
+        if (opt->NumberOfRvaAndSizes > di)
+            push_excl(opt->DataDirectory[di].VirtualAddress, opt->DataDirectory[di].Size);
+    }
+    if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT &&
+        opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress != 0) {
+        const uint32_t ir = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+        const uint32_t isz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
+        const uint64_t iend = isz ? min<uint64_t>(buf_sz64, static_cast<uint64_t>(ir) + isz) : buf_sz64;
+        for (uint64_t off = ir; off + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= iend; off += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+            const auto* dsc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(buf + off);
+            if (!dsc->Name && !dsc->FirstThunk)
+                break;
+            if (dsc->FirstThunk && dsc->FirstThunk < buf_sz64) {
+                uint32_t n = 0;
+                while (static_cast<uint64_t>(dsc->FirstThunk) + (static_cast<uint64_t>(n) + 1u) * 8u <= buf_sz64) {
+                    uint64_t tv = 0;
+                    memcpy(&tv, buf + dsc->FirstThunk + static_cast<size_t>(n) * 8u, 8);
+                    ++n;
+                    if (tv == 0)
+                        break;
+                }
+                push_excl(dsc->FirstThunk, n * 8u);
+            }
+        }
+    }
+    sort(rdata_excl.begin(), rdata_excl.end());
+
+    auto add_reloc_free_span = [&](uint32_t start, uint32_t end, uint32_t max_len, uint32_t flags,
+                                   const vector<pair<uint32_t, uint32_t>>& excl_list) {
+        if (end <= start + 16u)
+            return;
+        uint32_t cur = start;
+        uint32_t added_bytes = 0u;
+        while (cur + 16u < end && added_bytes < max_len && ext_seal.win_count < ENT8_EXT_SEAL_MAX_WINS) {
+            auto it = upper_bound(excl_list.begin(), excl_list.end(), cur,
+                                  [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+            if (it != excl_list.begin() && (it - 1)->second > cur) {
+                cur = (it - 1)->second;
+                continue;
+            }
+            const uint32_t seg_end = (it != excl_list.end() && it->first < end) ? it->first : end;
+            if (seg_end > cur + 16u) {
+                const uint32_t take = min<uint32_t>(seg_end - cur, max_len - added_bytes);
+                add_ext_window(cur, take, flags);
+                added_bytes += take;
+            }
+            cur = (seg_end < end) ? seg_end : end;
+        }
+    };
+
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+        // 1. Seal .textx tail (including trailing section alignment pad against code-cave injection).
+        if (sec_textx && total_size_used >= 64u) {
+            const uint32_t aligned_used = PeFile::align_up(total_size_used, opt->SectionAlignment);
+            const uint32_t tx_end = static_cast<uint32_t>(
+                min<uint64_t>(buf_sz64, static_cast<uint64_t>(sec_textx->VirtualAddress) + aligned_used));
+            const uint32_t tx_tail_start = (aligned_used > 4096u) ? (tx_end - 4096u) : sec_textx->VirtualAddress;
+            const uint32_t tx_safe_end = clip_reloc_end(tx_tail_start, tx_end);
+            if (tx_safe_end > tx_tail_start + 16u)
+                add_ext_window(tx_tail_start, tx_safe_end - tx_tail_start, 3u);
+        }
+        // 2. Seal .text tail (last 4 KB of raw .text, reloc-free).
+        if (auto* txt_s = pe->section(".text")) {
+            if ((txt_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u) {
+                const uint32_t txt_raw_end = static_cast<uint32_t>(
+                    min<uint64_t>(buf_sz64, static_cast<uint64_t>(txt_s->VirtualAddress) + txt_s->SizeOfRawData));
+                if (txt_raw_end > txt_s->VirtualAddress + 32u) {
+                    const uint32_t tail_start =
+                        (txt_s->SizeOfRawData > 4096u) ? (txt_raw_end - 4096u) : txt_s->VirtualAddress;
+                    add_reloc_free_span(tail_start, txt_raw_end, 4096u, 4u, active_relocs);
+                }
+            }
+        }
+        // 3. Seal pre-decrypt .rdata excluding loader-mutated tables (IAT/thunks/TLS/relocs).
+        if (auto* rd_s = pe->section(".rdata")) {
+            if ((rd_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u) {
+                const uint32_t rd_start = rd_s->VirtualAddress;
+                const uint32_t rd_span = min(rd_s->Misc.VirtualSize, rd_s->SizeOfRawData);
+                const uint32_t rd_end =
+                    static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(rd_start) + rd_span));
+                add_reloc_free_span(rd_start, rd_end, 2u * 1024u * 1024u, 5u, rdata_excl);
+            }
+        }
+    }
+
+    uint32_t ext_meta_digest = seal_hash_basis_;
+    for (uint32_t wi = 0; wi < ext_seal.win_count; ++wi) {
+        mix32_hdr(ext_meta_digest, ext_seal.windows[wi].rva);
+        mix32_hdr(ext_meta_digest, ext_seal.windows[wi].len);
+        mix32_hdr(ext_meta_digest, ext_seal.windows[wi].flags);
+        const uint32_t w_fnv = fnv1a_span(buf + ext_seal.windows[wi].rva, ext_seal.windows[wi].len);
+        ext_seal.windows[wi].masked_fnv = w_fnv ^ seal_domain_mask(seal_hdr.session_salt, kSealDomWin + 16u + wi);
+    }
+    ext_seal.meta_digest = ext_meta_digest;
 
     uint32_t win_meta_digest = seal_hash_basis_;
     for (uint32_t wi = 0; wi < seal_hdr.win_count; ++wi) {
@@ -811,6 +1064,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     uint32_t iat_tbl_rva = 0, iat_cnt = (uint32_t)hidden_iats.size();
     uint32_t str_tbl_rva = 0, str_cnt = (uint32_t)enc_strings.size();
     memset(buf + ndata_seal_rva, 0, PE_NDATA_TABLES_OFFSET - PE_NDATA_SEAL_OFFSET);
+    memcpy(buf + ndata_rva + PE_NDATA_EXT_SEAL_OFF, &ext_seal, sizeof(ext_seal));
     uint32_t nd_off = PE_NDATA_TABLES_OFFSET;
     const uint32_t nd_limit = (lazy_pool_start_ > 0) ? lazy_pool_start_ : sec_keys->SizeOfRawData;
     if (iat_cnt > 0 && nd_off + iat_cnt * sizeof(HiddenIatEntry) <= nd_limit) {
@@ -1225,6 +1479,24 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.mov(x86::edx, x86::dword_ptr(x86::r11, 0x3C));
         a.lea(x86::rsi, x86::qword_ptr(x86::r11, x86::rdx));
         a.mov(x86::eax, (int32_t)seal_hash_basis_);
+        // Hash DOS stub bytes [0x40..e_lfanew) matching compile-time real_hdr_hash.
+        {
+            asmjit::Label dos_lp = a.newLabel(), dos_done = a.newLabel();
+            a.cmp(x86::edx, 0x44);
+            a.jb(dos_done);
+            a.cmp(x86::edx, (int32_t)PE_HEADER_CAP);
+            a.jae(dos_done);
+            a.mov(x86::ecx, 0x40);
+            a.bind(dos_lp);
+            a.lea(x86::r14d, x86::dword_ptr(x86::rcx, 4));
+            a.cmp(x86::r14d, x86::edx);
+            a.ja(dos_done);
+            a.mov(x86::r14d, x86::dword_ptr(x86::r11, x86::rcx));
+            mix_r32(x86::r14d);
+            a.add(x86::ecx, 4);
+            a.jmp(dos_lp);
+            a.bind(dos_done);
+        }
         a.movzx(x86::edx, x86::word_ptr(x86::rsi, 0x06));
         a.mov(x86::r14d, x86::edx);
         mix_r32(x86::edx);
@@ -1374,6 +1646,88 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.inc(x86::ebx);
         a.jmp(w_lp);
         a.bind(w_done);
+
+        // Verify extended seal windows (.textx tail, .text tail, pre-decrypt .rdata) before string decryption.
+        if (ext_seal.win_count > 0) {
+            asmjit::Label ew_ok = a.newLabel(), ewm_lp = a.newLabel(), ewm_done = a.newLabel();
+            asmjit::Label ewm_ok = a.newLabel(), ew_lp = a.newLabel(), eb_lp = a.newLabel();
+            asmjit::Label ew_match = a.newLabel(), ew_done = a.newLabel();
+            a.lea(x86::r14, x86::qword_ptr(x86::r15, (int32_t)(PE_NDATA_EXT_SEAL_OFF - PE_NDATA_SEAL_OFFSET)));
+            a.mov(x86::r13d, x86::dword_ptr(x86::r14, 0));
+            a.cmp(x86::r13d, (int32_t)ext_seal.win_count);
+            a.je(ew_ok);
+            a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+            a.ud2();
+            a.bind(ew_ok);
+            a.mov(x86::eax, (int32_t)seal_hash_basis_);
+            a.xor_(x86::ebx, x86::ebx);
+            a.bind(ewm_lp);
+            a.cmp(x86::ebx, x86::r13d);
+            a.jae(ewm_done);
+            a.mov(x86::rcx, x86::rbx);
+            a.shl(x86::rcx, 4);
+            for (int32_t foff : {0, 4, 12}) {
+                a.xor_(x86::eax, x86::dword_ptr(x86::r14, x86::rcx, 0, 8 + foff));
+                a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+                a.rol(x86::eax, seal_hash_rot_);
+            }
+            a.inc(x86::ebx);
+            a.jmp(ewm_lp);
+            a.bind(ewm_done);
+            a.cmp(x86::eax, x86::dword_ptr(x86::r14, 4));
+            a.je(ewm_ok);
+            a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+            a.ud2();
+            a.bind(ewm_ok);
+            a.xor_(x86::ebx, x86::ebx);
+            a.bind(ew_lp);
+            a.cmp(x86::ebx, x86::r13d);
+            a.jae(ew_done);
+            // Skip pre-decrypt .rdata windows (flags == 5) once init_flag == 1 (already decrypted in place).
+            {
+                asmjit::Label chk_this_ew = a.newLabel();
+                a.mov(x86::rcx, x86::rbx);
+                a.shl(x86::rcx, 4);
+                a.cmp(x86::dword_ptr(x86::r14, x86::rcx, 0, 20), 5);
+                a.jne(chk_this_ew);
+                a.cmp(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
+                a.je(ew_match);
+                a.bind(chk_this_ew);
+            }
+            a.push(x86::r14);
+            a.mov(x86::rcx, x86::rbx);
+            a.shl(x86::rcx, 4);
+            a.mov(x86::esi, x86::dword_ptr(x86::r14, x86::rcx, 0, 8));
+            a.lea(x86::rdi, x86::qword_ptr(x86::r11, x86::rsi));
+            a.mov(x86::ecx, x86::dword_ptr(x86::r14, x86::rcx, 0, 12));
+            a.lea(x86::r14, x86::qword_ptr(x86::rdi, x86::rcx));
+            a.mov(x86::eax, (int32_t)seal_hash_basis_);
+            a.bind(eb_lp);
+            a.movzx(x86::edx, x86::byte_ptr(x86::rdi));
+            a.xor_(x86::eax, x86::edx);
+            a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+            a.rol(x86::eax, seal_hash_rot_);
+            a.inc(x86::rdi);
+            a.cmp(x86::rdi, x86::r14);
+            a.jb(eb_lp);
+            a.pop(x86::r14);
+            a.mov(x86::rcx, x86::rbx);
+            a.shl(x86::rcx, 4);
+            a.mov(x86::edx, x86::dword_ptr(x86::r14, x86::rcx, 0, 16));
+            a.lea(x86::ecx, x86::dword_ptr(x86::rbx, (int32_t)(kSealDomWin + 16u)));
+            a.xor_(x86::ecx, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+            a.imul(x86::ecx, x86::ecx, (int32_t)seal_mask_mul_);
+            a.rol(x86::ecx, seal_hash_rot_);
+            a.xor_(x86::edx, x86::ecx);
+            a.cmp(x86::eax, x86::edx);
+            a.je(ew_match);
+            a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+            a.ud2();
+            a.bind(ew_match);
+            a.inc(x86::ebx);
+            a.jmp(ew_lp);
+            a.bind(ew_done);
+        }
 
         asmjit::Label ck_bad = a.newLabel();
         a.cmp(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)), 0);
@@ -2012,30 +2366,76 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         rch.init(rt.environment());
         asmjit::x86::Assembler ra(&rch);
         // uint64_t ent8_resolve_api(uint32_t fnv_hash_in_ecx)
-        // Walks PEB -> Ldr -> InMemoryOrderModuleList -> 3rd entry (kernel32.dll) -> ExportDir
+        // Walks PEB -> Ldr -> InMemoryOrderModuleList matching kernel32/kernelbase/ntdll by BaseDllName hash.
+        const uint32_t h_k32 = keyed_hash_cstr("kernel32.dll");
+        const uint32_t h_kb = keyed_hash_cstr("kernelbase.dll");
+        const uint32_t h_nt = keyed_hash_cstr("ntdll.dll");
         asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
         peb_m.setSegment(x86::gs);
         ra.mov(x86::rax, peb_m);
-        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18));  // Ldr
-        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x20));  // InMemoryOrderModuleList.Flink (exe)
-        ra.mov(x86::rax, x86::qword_ptr(x86::rax));        // ntdll.dll
-        ra.mov(x86::rax, x86::qword_ptr(x86::rax));        // kernel32.dll
-        ra.mov(x86::r8, x86::qword_ptr(x86::rax, 0x20));   // DllBase
-        ra.mov(x86::edx, x86::dword_ptr(x86::r8, 0x3C));   // e_lfanew
-        ra.add(x86::rdx, x86::r8);                         // IMAGE_NT_HEADERS64
-        ra.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88));  // ExportDir RVA
-        ra.add(x86::rdx, x86::r8);                         // IMAGE_EXPORT_DIRECTORY
-        ra.mov(x86::r9d, x86::dword_ptr(x86::rdx, 0x18));  // NumberOfNames
+        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18)); // Ldr
+        ra.lea(x86::r8, x86::qword_ptr(x86::rax, 0x20));  // &InMemoryOrderModuleList head
+        ra.mov(x86::rax, x86::qword_ptr(x86::r8));        // first entry
+        asmjit::Label rm_lp = ra.newLabel(), rm_hl = ra.newLabel(), rm_lc = ra.newLabel();
+        asmjit::Label rm_next = ra.newLabel(), rm_match = ra.newLabel(), not_found = ra.newLabel();
+        asmjit::Label loop_n = ra.newLabel(), hash_l = ra.newLabel(), hash_done = ra.newLabel();
+        ra.push(x86::rbx);
+        ra.push(x86::r12);
+        ra.mov(x86::r12d, x86::ecx); // target api hash
+        ra.mov(x86::rbx, x86::rax);  // current list entry
+        ra.bind(rm_lp);
+        ra.cmp(x86::rbx, x86::r8);
+        ra.je(not_found);
+        ra.movzx(x86::ecx, x86::word_ptr(x86::rbx, 0x48)); // BaseDllName.Length
+        ra.shr(x86::ecx, 1);
+        ra.test(x86::ecx, x86::ecx);
+        ra.jz(rm_next);
+        ra.mov(x86::r10, x86::qword_ptr(x86::rbx, 0x50)); // BaseDllName.Buffer
+        ra.test(x86::r10, x86::r10);
+        ra.jz(rm_next);
+        ra.mov(x86::eax, (int32_t)seal_hash_basis_);
+        ra.bind(rm_hl);
+        ra.movzx(x86::esi, x86::word_ptr(x86::r10));
+        ra.cmp(x86::esi, 'A');
+        ra.jb(rm_lc);
+        ra.cmp(x86::esi, 'Z');
+        ra.ja(rm_lc);
+        ra.or_(x86::esi, 0x20);
+        ra.bind(rm_lc);
+        ra.xor_(x86::eax, x86::esi);
+        ra.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+        ra.rol(x86::eax, seal_hash_rot_);
+        ra.add(x86::r10, 2);
+        ra.dec(x86::ecx);
+        ra.jnz(rm_hl);
+        ra.cmp(x86::eax, (int32_t)h_k32);
+        ra.je(rm_match);
+        ra.cmp(x86::eax, (int32_t)h_kb);
+        ra.je(rm_match);
+        ra.cmp(x86::eax, (int32_t)h_nt);
+        ra.je(rm_match);
+        ra.bind(rm_next);
+        ra.mov(x86::rbx, x86::qword_ptr(x86::rbx));
+        ra.jmp(rm_lp);
+        ra.bind(rm_match);
+        ra.mov(x86::r9, x86::qword_ptr(x86::rbx, 0x20)); // DllBase
+        ra.test(x86::r9, x86::r9);
+        ra.jz(rm_next);
+        ra.mov(x86::edx, x86::dword_ptr(x86::r9, 0x3C));  // e_lfanew
+        ra.add(x86::rdx, x86::r9);                        // IMAGE_NT_HEADERS64
+        ra.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88)); // ExportDir RVA
+        ra.test(x86::edx, x86::edx);
+        ra.jz(rm_next);
+        ra.add(x86::rdx, x86::r9);                         // IMAGE_EXPORT_DIRECTORY
+        ra.mov(x86::ecx, x86::dword_ptr(x86::rdx, 0x18));  // NumberOfNames
         ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20)); // AddressOfNames RVA
-        ra.add(x86::r10, x86::r8);
-        asmjit::Label loop_n = ra.newLabel(), not_found = ra.newLabel(), hash_l = ra.newLabel(),
-                      hash_done = ra.newLabel();
+        ra.add(x86::r10, x86::r9);
         ra.bind(loop_n);
-        ra.test(x86::r9d, x86::r9d);
-        ra.jz(not_found);
-        ra.dec(x86::r9d);
-        ra.mov(x86::r11d, x86::dword_ptr(x86::r10, x86::r9, 2));
-        ra.add(x86::r11, x86::r8); // name ptr
+        ra.test(x86::ecx, x86::ecx);
+        ra.jz(rm_next);
+        ra.dec(x86::ecx);
+        ra.mov(x86::r11d, x86::dword_ptr(x86::r10, x86::rcx, 2));
+        ra.add(x86::r11, x86::r9); // name ptr
         ra.mov(x86::eax, (int32_t)seal_hash_basis_);
         ra.bind(hash_l);
         ra.movzx(x86::esi, x86::byte_ptr(x86::r11));
@@ -2047,17 +2447,21 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         ra.inc(x86::r11);
         ra.jmp(hash_l);
         ra.bind(hash_done);
-        ra.cmp(x86::eax, x86::ecx);
+        ra.cmp(x86::eax, x86::r12d);
         ra.jne(loop_n);
         ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x24)); // AddressOfNameOrdinals
-        ra.add(x86::r10, x86::r8);
-        ra.movzx(x86::r9d, x86::word_ptr(x86::r10, x86::r9, 1));
+        ra.add(x86::r10, x86::r9);
+        ra.movzx(x86::ecx, x86::word_ptr(x86::r10, x86::rcx, 1));
         ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C)); // AddressOfFunctions
-        ra.add(x86::r10, x86::r8);
-        ra.mov(x86::eax, x86::dword_ptr(x86::r10, x86::r9, 2));
-        ra.add(x86::rax, x86::r8);
+        ra.add(x86::r10, x86::r9);
+        ra.mov(x86::eax, x86::dword_ptr(x86::r10, x86::rcx, 2));
+        ra.add(x86::rax, x86::r9);
+        ra.pop(x86::r12);
+        ra.pop(x86::rbx);
         ra.ret();
         ra.bind(not_found);
+        ra.pop(x86::r12);
+        ra.pop(x86::rbx);
         ra.xor_(x86::eax, x86::eax);
         ra.ret();
         const uint8_t* rb = rch.textSection()->buffer().data();

@@ -109,7 +109,9 @@ struct Ent8FastRng {
 #define PE_NDATA_INIT_FLAG_OFF 352u       // atomic init state (0=uninit, 2=busy, 1=done)
 #define PE_NDATA_STRIKE_OFF 356u          // tamper strike counter
 #define PE_NDATA_CHK_CTR_OFF 360u         // periodic full-code check counter
-#define PE_NDATA_TABLES_OFFSET 384u       // hidden IAT + encrypted string tables
+#define PE_NDATA_EXT_SEAL_OFF 368u        // extended seal table (count + meta + 12 windows)
+#define ENT8_EXT_SEAL_MAX_WINS 12u        // extra windows (.rdata, .textx tail, .text spans)
+#define PE_NDATA_TABLES_OFFSET 576u       // hidden IAT + encrypted string tables
 #define ENT8_TAMPER_COOKIE_OK 0x45384F4Bu // clean seal cookie ('E8OK')
 #define PE_RSDATA_INIT 65536u             // .rsdata initial size (64 KB)
 #define PE_RSDATA_ENTRY_SIZE 12u          // bytes per .pdata entry

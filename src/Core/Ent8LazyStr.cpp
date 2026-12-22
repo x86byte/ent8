@@ -53,8 +53,43 @@ namespace {
     }
 
     static bool is_ephemeral_safe_api(const string& lower_name) {
-        return lower_name == "puts" || lower_name == "strlen" || lower_name == "outputdebugstringa" ||
-               lower_name == "loadlibrarya" || lower_name == "getmodulehandlea" || lower_name == "lstrlena";
+        static const char* const kSafeApis[] = {
+            "puts",
+            "strlen",
+            "outputdebugstringa",
+            "loadlibrarya",
+            "getmodulehandlea",
+            "lstrlena",
+            "printf",
+            "fprintf",
+            "sprintf",
+            "vprintf",
+            "strcmp",
+            "strncmp",
+            "_stricmp",
+            "stricmp",
+            "strchr",
+            "strstr",
+            "lstrcmpa",
+            "lstrcmpia",
+            "messageboxa",
+            "createfilea",
+            "getprocaddress",
+            "regopenkeyexa",
+            "deletefilea",
+            "getfileattributesa",
+            "setconsoletitlea",
+            "getenv",
+            "atoi",
+            "atof",
+            "strtol",
+            "strtoul",
+        };
+        for (const char* api : kSafeApis) {
+            if (lower_name == api)
+                return true;
+        }
+        return false;
     }
 
     static bool is_rcx_family(ZydisRegister r) {
@@ -260,8 +295,13 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
     lazy_tbl_mul_ = (ent8_rand32() | 1u) | 0x01000001u;
     lazy_tbl_key_ = (ent8_rand32() | 0x01010101u);
 
-    constexpr uint32_t kLazyPoolReserve = 16384u;
-    if (sec_keys->SizeOfRawData <= PE_NDATA_TABLES_OFFSET + kLazyPoolReserve + 4096u)
+    const uint32_t max_pool = (sec_keys->SizeOfRawData > PE_NDATA_TABLES_OFFSET + 8192u)
+                                  ? (sec_keys->SizeOfRawData - PE_NDATA_TABLES_OFFSET - 8192u)
+                                  : 0u;
+    const uint32_t desired_pool = max<uint32_t>(
+        16384u, min<uint32_t>(49152u, static_cast<uint32_t>(min<size_t>(cached_str_cands.size(), 1024u) * 64u)));
+    const uint32_t kLazyPoolReserve = min<uint32_t>(desired_pool, max_pool);
+    if (kLazyPoolReserve < 4096u || sec_keys->SizeOfRawData <= PE_NDATA_TABLES_OFFSET + kLazyPoolReserve + 4096u)
         return;
     const uint32_t pool_off = sec_keys->SizeOfRawData - kLazyPoolReserve;
     const uint32_t pool_rva = sec_keys->VirtualAddress + pool_off;

@@ -1242,6 +1242,53 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 encrypt_str_bytes(buf + rva, tmp.data(), blen, cmode, k0, k1);
                 enc_strings.push_back({rva, (blen & 0x00FFFFFFu) | ((uint32_t)cmode << 24), k0, k1});
             }
+            // Encrypt .rdata UTF-16LE wide strings referenced by HIGHLOW pointers (all 5 cipher modes).
+            for (uint32_t rva : hl_ptr_targets) {
+                if (enc_strings.size() >= max_caps)
+                    break;
+                if (rva < rd_s || rva >= rd_e || (rva & 1u) != 0u || seen.count(rva))
+                    continue;
+                uint32_t wlen = 0;
+                int walpha = 0;
+                while (rva + (wlen + 1u) * 2u <= rd_e && wlen < 128u) {
+                    const uint8_t lo = buf[rva + wlen * 2u];
+                    const uint8_t hi = buf[rva + wlen * 2u + 1u];
+                    if (lo == 0u && hi == 0u)
+                        break;
+                    if (hi != 0u || !x86_is_printable(lo)) {
+                        wlen = 0u;
+                        break;
+                    }
+                    if ((lo >= 'A' && lo <= 'Z') || (lo >= 'a' && lo <= 'z'))
+                        ++walpha;
+                    ++wlen;
+                }
+                if (wlen < 5u || walpha < 2 || rva + (wlen + 1u) * 2u > rd_e)
+                    continue;
+                if (buf[rva + wlen * 2u] != 0u || buf[rva + wlen * 2u + 1u] != 0u)
+                    continue;
+                const uint32_t blen = (wlen + 1u) * 2u;
+                if (bad_span(rva, rva + blen))
+                    continue;
+                bool clash = false;
+                for (const auto& sp : chosen) {
+                    if (rva < sp.second && (rva + blen) > sp.first) {
+                        clash = true;
+                        break;
+                    }
+                }
+                if (clash)
+                    continue;
+                seen.insert(rva);
+                chosen.push_back({rva, rva + blen});
+                const uint8_t cmode = static_cast<uint8_t>(enc_strings.size() % 5u);
+                const uint32_t k0 = ent8_rand32() | 0x01010101u;
+                const uint32_t k1 = ent8_rand32() | 0x02040811u;
+                vector<uint8_t> tmp(blen);
+                memcpy(tmp.data(), buf + rva, blen);
+                encrypt_str_bytes(buf + rva, tmp.data(), blen, cmode, k0, k1);
+                enc_strings.push_back({rva, (blen & 0x00FFFFFFu) | (static_cast<uint32_t>(cmode) << 24), k0, k1});
+            }
             if (!enc_strings.empty())
                 mark_rw(sec_rdata);
         }
@@ -1291,6 +1338,86 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     } else {
         str_cnt = 0;
     }
+
+    // Pre-compute x86 DOS stub hash + multi-window code/.rdata seals (reloc-free spans)
+    // BEFORE emitting the stub so the stub can verify them at load time.
+    const uint32_t x86_dos_lfanew = static_cast<uint32_t>(pe->dos()->e_lfanew);
+    uint32_t x86_dos_hash = seal_hash_basis_;
+    if (x86_dos_lfanew > 0x40u && x86_dos_lfanew < PE_HEADER_CAP && x86_dos_lfanew <= buf_sz) {
+        x86_dos_hash =
+            x86_fnv1a_span(buf + 0x40u, x86_dos_lfanew - 0x40u, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
+    }
+    vector<pair<uint32_t, uint32_t>> x86_relocs;
+    for (uint32_t rr : orig_hl_rvas)
+        x86_relocs.emplace_back(rr, rr + 4u);
+    sort(x86_relocs.begin(), x86_relocs.end());
+    auto x86_add_reloc_free_win = [&](Ent8SealHeader& sh, uint32_t start, uint32_t end, uint32_t max_len,
+                                      uint32_t flags) {
+        if (sh.win_count >= 4u || end <= start + 32u || end > buf_sz)
+            return;
+        uint32_t cur = start;
+        while (cur + 32u < end && sh.win_count < 4u) {
+            auto it = upper_bound(x86_relocs.begin(), x86_relocs.end(), cur,
+                                  [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+            if (it != x86_relocs.begin() && (it - 1)->second > cur) {
+                cur = (it - 1)->second;
+                continue;
+            }
+            const uint32_t seg_end = (it != x86_relocs.end() && it->first < end) ? it->first : end;
+            if (seg_end >= cur + 32u) {
+                const uint32_t len = min<uint32_t>(seg_end - cur, max_len);
+                bool overlap = false;
+                for (uint32_t w = 0; w < sh.win_count; ++w) {
+                    if (cur < sh.windows[w].rva + sh.windows[w].len && (cur + len) > sh.windows[w].rva)
+                        overlap = true;
+                }
+                if (!overlap) {
+                    auto& dst = sh.windows[sh.win_count++];
+                    dst.rva = cur;
+                    dst.len = len;
+                    dst.masked_fnv = 0u;
+                    dst.flags = flags;
+                    return;
+                }
+            }
+            cur = (seg_end < end) ? seg_end : end;
+        }
+    };
+    Ent8SealHeader hdr{};
+    hdr.session_salt = ent8_rand32() | 1u;
+    if (auto* txt_s = pe->section(".text")) {
+        const uint32_t ts = txt_s->VirtualAddress;
+        const uint32_t te = min<uint32_t>(buf_sz, ts + min(txt_s->Misc.VirtualSize, txt_s->SizeOfRawData));
+        if (te > ts + 64u) {
+            const uint32_t tspan = te - ts;
+            x86_add_reloc_free_win(hdr, ts, te, 4096u, 1u);
+            x86_add_reloc_free_win(hdr, ts + tspan / 2u, te, 4096u, 2u);
+            if (tspan > 4096u)
+                x86_add_reloc_free_win(hdr, te - 4096u, te, 4096u, 3u);
+        }
+    }
+    if (auto* rd_s = pe->section(".rdata")) {
+        const uint32_t rs = rd_s->VirtualAddress;
+        const uint32_t re = min<uint32_t>(buf_sz, rs + min(rd_s->Misc.VirtualSize, rd_s->SizeOfRawData));
+        for (uint32_t di :
+             {static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IAT), static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IMPORT),
+              static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_TLS)}) {
+            if (pe->num_data_dirs() > di) {
+                const auto dd = pe->data_dir(di);
+                if (dd.VirtualAddress && dd.Size)
+                    x86_relocs.emplace_back(dd.VirtualAddress, min<uint32_t>(buf_sz, dd.VirtualAddress + dd.Size));
+            }
+        }
+        sort(x86_relocs.begin(), x86_relocs.end());
+        if (re > rs + 64u)
+            x86_add_reloc_free_win(hdr, rs, re, 4096u, 4u);
+    }
+    for (uint32_t w = 0; w < hdr.win_count; ++w) {
+        const uint32_t wfnv = x86_fnv1a_span(buf + hdr.windows[w].rva, hdr.windows[w].len, seal_hash_basis_,
+                                             seal_hash_prime_, seal_hash_rot_);
+        hdr.windows[w].masked_fnv = wfnv ^ hdr.session_salt;
+    }
+    hdr.sealed_hdr_hash = x86_dos_hash ^ hdr.session_salt;
 
     // 10. Emit pure PIC x86-32 polymorphic entry stub (zero relocations needed!).
     const uint32_t stub_rva = sec_stub->VirtualAddress;
@@ -1344,6 +1471,32 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     a.pause();
     a.jmp(init_wait);
     a.bind(init_go);
+
+    // Verify pre-decrypt .rdata window(s) once before eager string decryption.
+    for (uint32_t w = 0; w < hdr.win_count; ++w) {
+        if (hdr.windows[w].flags != 4u)
+            continue;
+        asmjit::Label rdh_l = a.newLabel(), rdh_ok = a.newLabel();
+        const int32_t woff = static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, windows) + w * 16u);
+        a.mov(x::esi, x::dword_ptr(x::ebp, woff));
+        a.add(x::esi, x::ebp);
+        a.mov(x::ecx, x::dword_ptr(x::ebp, woff + 4));
+        a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
+        a.bind(rdh_l);
+        a.movzx(x::edx, x::byte_ptr(x::esi));
+        a.xor_(x::eax, x::edx);
+        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::eax, seal_hash_rot_);
+        a.inc(x::esi);
+        a.dec(x::ecx);
+        a.jnz(rdh_l);
+        a.xor_(x::eax,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::eax, x::dword_ptr(x::ebp, woff + 8));
+        a.je(rdh_ok);
+        a.ud2();
+        a.bind(rdh_ok);
+    }
 
     // Decrypt eager .rdata strings (all 5 cipher modes).
     if (str_cnt > 0) {
@@ -1672,6 +1825,55 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     a.ud2();
     a.bind(hash_ok);
 
+    // Verify DOS stub hash against sealed_hdr_hash (before decrypting OEP).
+    if (x86_dos_lfanew > 0x40u && x86_dos_lfanew < PE_HEADER_CAP && x86_dos_lfanew <= buf_sz) {
+        asmjit::Label dh_l = a.newLabel(), dh_ok = a.newLabel();
+        a.lea(x::esi, x::dword_ptr(x::ebp, 0x40));
+        a.mov(x::ecx, static_cast<int32_t>(x86_dos_lfanew - 0x40u));
+        a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
+        a.bind(dh_l);
+        a.movzx(x::edx, x::byte_ptr(x::esi));
+        a.xor_(x::eax, x::edx);
+        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::eax, seal_hash_rot_);
+        a.inc(x::esi);
+        a.dec(x::ecx);
+        a.jnz(dh_l);
+        a.xor_(x::eax,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::eax,
+              x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, sealed_hdr_hash))));
+        a.je(dh_ok);
+        a.ud2();
+        a.bind(dh_ok);
+    }
+
+    // Verify sealed x86 .text windows always (pre-decrypt .rdata checked below only when init_flag==0).
+    for (uint32_t w = 0; w < hdr.win_count; ++w) {
+        if (hdr.windows[w].flags == 4u)
+            continue;
+        asmjit::Label wh_l = a.newLabel(), wh_ok = a.newLabel();
+        const int32_t woff = static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, windows) + w * 16u);
+        a.mov(x::esi, x::dword_ptr(x::ebp, woff));
+        a.add(x::esi, x::ebp);
+        a.mov(x::ecx, x::dword_ptr(x::ebp, woff + 4));
+        a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
+        a.bind(wh_l);
+        a.movzx(x::edx, x::byte_ptr(x::esi));
+        a.xor_(x::eax, x::edx);
+        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::eax, seal_hash_rot_);
+        a.inc(x::esi);
+        a.dec(x::ecx);
+        a.jnz(wh_l);
+        a.xor_(x::eax,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::eax, x::dword_ptr(x::ebp, woff + 8));
+        a.je(wh_ok);
+        a.ud2();
+        a.bind(wh_ok);
+    }
+
     // Decrypt OEP, write into return slot at [esp+36], restore regs/flags, and ret to OEP!
     a.mov(x::eax, x::dword_ptr(x::ebp, (int32_t)(ndata_rva + hidden_off)));
     a.xor_(x::eax, (int32_t)k1);
@@ -1830,8 +2032,6 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         throw runtime_error("x86: entry stub exceeded 4096 bytes");
     memcpy(buf + stub_rva, sb.data(), sb.size());
 
-    Ent8SealHeader hdr{};
-    hdr.session_salt = ent8_rand32() | 1u;
     hdr.stub_rva = stub_rva;
     hdr.stub_len = (uint32_t)hash_end_off;
     const uint32_t real_hash =

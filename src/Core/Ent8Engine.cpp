@@ -1329,10 +1329,105 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
     {
         auto* fh = pe->file_hdr();
         auto* opt = &nt_hdr->OptionalHeader;
+        const bool is_usermode_x64 = (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && pe->is_x64());
+        bool preserve_cfg = false;
+        uint32_t cfg_new_flags = 0u;
+
+        // Preserve CFG on usermode x64 binaries by rebuilding GuardCFFunctionTable to include
+        // relocated function entrypoints and lazy decryption helpers alongside original entries.
+        if (is_usermode_x64 && (opt->DllCharacteristics & IMAGE_DLLCHARACTERISTICS_GUARD_CF) != 0 &&
+            opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
+            const uint32_t lc_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
+            const uint32_t lc_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
+            auto* buf = pe->buffer()->data();
+            const uint64_t bsz = pe->buffer()->size();
+            using LC64 = IMAGE_LOAD_CONFIG_DIRECTORY64;
+            if (lc_rva && lc_sz >= sizeof(uint32_t) && static_cast<uint64_t>(lc_rva) + lc_sz <= bsz) {
+                uint32_t struct_sz = 0;
+                memcpy(&struct_sz, buf + lc_rva, sizeof(struct_sz));
+                const uint32_t eff_sz = min(lc_sz, struct_sz ? struct_sz : lc_sz);
+                if (eff_sz >= offsetof(LC64, GuardFlags) + 4u) {
+                    uint64_t chk_ptr = 0, tbl_va = 0, tbl_cnt = 0;
+                    uint32_t gflags = 0;
+                    memcpy(&chk_ptr, buf + lc_rva + offsetof(LC64, GuardCFCheckFunctionPointer), 8);
+                    memcpy(&tbl_va, buf + lc_rva + offsetof(LC64, GuardCFFunctionTable), 8);
+                    memcpy(&tbl_cnt, buf + lc_rva + offsetof(LC64, GuardCFFunctionCount), 8);
+                    memcpy(&gflags, buf + lc_rva + offsetof(LC64, GuardFlags), 4);
+                    const uint32_t extra = (gflags >> 28) & 0x0Fu;
+                    const uint32_t stride = 4u + extra;
+                    const uint64_t img_base = opt->ImageBase;
+                    const uint64_t tbl_rva = (tbl_va >= img_base) ? (tbl_va - img_base) : 0ULL;
+                    if (chk_ptr != 0 && tbl_rva != 0 && tbl_cnt > 0 && tbl_cnt < 1000000ULL && stride <= 16u &&
+                        tbl_rva + tbl_cnt * stride <= bsz) {
+                        vector<pair<uint32_t, uint64_t>> entries;
+                        entries.reserve(static_cast<size_t>(tbl_cnt) + functions.size() + 8u);
+                        for (uint64_t ei = 0; ei < tbl_cnt; ++ei) {
+                            uint32_t erva = 0;
+                            memcpy(&erva, buf + tbl_rva + ei * stride, 4);
+                            uint64_t meta = 0;
+                            if (extra > 0)
+                                memcpy(&meta, buf + tbl_rva + ei * stride + 4, min<uint32_t>(extra, 8u));
+                            entries.emplace_back(erva, meta);
+                        }
+                        for (const auto& fn : functions) {
+                            if (fn.has_jumptables || fn.reloc_base_va == 0)
+                                continue;
+                            uint64_t frva = (fn.reloc_base_va >= img_base) ? (fn.reloc_base_va - img_base)
+                                                                           : static_cast<uint64_t>(fn.reloc_base_va);
+                            if (frva > 0 && frva < bsz)
+                                entries.emplace_back(static_cast<uint32_t>(frva), 0ULL);
+                        }
+                        if (lazy_helper_rva_ > 0 && lazy_helper_rva_ < bsz)
+                            entries.emplace_back(lazy_helper_rva_, 0ULL);
+                        if (lazy_eph_helper_rva_ > 0 && lazy_eph_helper_rva_ < bsz)
+                            entries.emplace_back(lazy_eph_helper_rva_, 0ULL);
+                        if (sec_stub_ && sec_stub_->VirtualAddress > 0 && sec_stub_->VirtualAddress < bsz)
+                            entries.emplace_back(sec_stub_->VirtualAddress, 0ULL);
+                        sort(entries.begin(), entries.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+                        vector<pair<uint32_t, uint64_t>> dedup;
+                        dedup.reserve(entries.size());
+                        for (const auto& e : entries) {
+                            if (e.first == 0 || e.first >= bsz)
+                                continue;
+                            if (dedup.empty() || dedup.back().first != e.first)
+                                dedup.push_back(e);
+                            else if (dedup.back().second == 0 && e.second != 0)
+                                dedup.back().second = e.second;
+                        }
+                        const uint32_t needed = static_cast<uint32_t>(dedup.size() * stride);
+                        const uint32_t align_off = (total_size_used + 15u) & ~15u;
+                        const uint64_t dst_rva64 = static_cast<uint64_t>(sec->VirtualAddress) + align_off;
+                        if (needed > 0 && align_off + needed <= sec->SizeOfRawData && dst_rva64 + needed <= bsz) {
+                            vector<uint8_t> cfg_tbl(needed, 0);
+                            for (size_t i = 0; i < dedup.size(); ++i) {
+                                memcpy(cfg_tbl.data() + i * stride, &dedup[i].first, 4);
+                                if (extra > 0)
+                                    memcpy(cfg_tbl.data() + i * stride + 4, &dedup[i].second, min<uint32_t>(extra, 8u));
+                            }
+                            memcpy(buf + dst_rva64, cfg_tbl.data(), needed);
+                            total_size_used = align_off + needed;
+                            const uint64_t new_tbl_va = img_base + dst_rva64;
+                            const uint64_t new_cnt = dedup.size();
+                            memcpy(buf + lc_rva + offsetof(LC64, GuardCFFunctionTable), &new_tbl_va, 8);
+                            memcpy(buf + lc_rva + offsetof(LC64, GuardCFFunctionCount), &new_cnt, 8);
+                            constexpr uint32_t kKeepGuardBits =
+                                0x00000100u | 0x00000400u | 0x00000800u | 0x00002000u | 0x00008000u | 0xF0000000u;
+                            cfg_new_flags = gflags & kKeepGuardBits;
+                            preserve_cfg = true;
+                            dbg_log("[dbg] CFG preserved: %llu entries, flags=0x%08X\n",
+                                    static_cast<unsigned long long>(new_cnt), cfg_new_flags);
+                        }
+                    }
+                }
+            }
+        }
+
         fh->Characteristics &= ~(uint16_t)0x1000u;
         // Preserve DYNAMIC_BASE (0x0040) and HIGH_ENTROPY_VA (0x0020) for full ASLR
-        // on both EXEs and DLLs; clear FORCE_INTEGRITY / NX_COMPAT-conflicts / NO_SEH.
-        constexpr uint16_t kClearDll = 0x0080u | 0x4000u | 0x0200u;
+        // on both EXEs and DLLs; preserve GUARD_CF (0x4000) when its table was rebuilt.
+        const uint16_t kClearDll = preserve_cfg ? static_cast<uint16_t>(0x0080u | 0x0200u)
+                                                : static_cast<uint16_t>(0x0080u | 0x4000u | 0x0200u);
         opt->DllCharacteristics &= ~kClearDll;
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_SECURITY) {
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].VirtualAddress = 0;
@@ -1363,6 +1458,8 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                 return false;
             };
             uint64_t wiped_bytes = 0;
+            uint32_t saved_ex_chars = 0;
+            bool had_ex_chars = false;
             if (dbg_rva && dbg_sz >= sizeof(IMAGE_DEBUG_DIRECTORY) && (uint64_t)dbg_rva >= hdr_floor &&
                 (uint64_t)dbg_rva + dbg_sz <= bsz) {
                 const size_t cnt = dbg_sz / sizeof(IMAGE_DEBUG_DIRECTORY);
@@ -1370,6 +1467,10 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                 for (size_t i = 0; i < cnt; ++i) {
                     const uint64_t p_rva = dirs[i].AddressOfRawData;
                     const uint64_t p_sz = dirs[i].SizeOfData;
+                    if (dirs[i].Type == 20u && p_rva && p_sz >= sizeof(uint32_t) && p_rva + sizeof(uint32_t) <= bsz) {
+                        memcpy(&saved_ex_chars, buf + p_rva, sizeof(saved_ex_chars));
+                        had_ex_chars = true;
+                    }
                     if (p_rva && p_sz && p_rva >= hdr_floor && p_rva + p_sz <= bsz &&
                         !overlaps_other_dir(p_rva, p_rva + p_sz)) {
                         memset(buf + p_rva, 0, (size_t)p_sz);
@@ -1383,9 +1484,34 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             }
             if (wiped_bytes > 0)
                 dbg_log("[dbg] Wiped debug directory and payload bytes: %llu\n", (unsigned long long)wiped_bytes);
-            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0;
-            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = 0;
+            bool preserved_cet = false;
+            if (had_ex_chars && (saved_ex_chars & 0x0001u) != 0u && is_usermode_x64) {
+                const uint32_t align_off = (total_size_used + 15u) & ~15u;
+                const uint32_t needed = static_cast<uint32_t>(sizeof(IMAGE_DEBUG_DIRECTORY) + sizeof(uint32_t));
+                const uint64_t dir_rva64 = static_cast<uint64_t>(sec->VirtualAddress) + align_off;
+                if (align_off + needed <= sec->SizeOfRawData && dir_rva64 + needed <= bsz) {
+                    const uint32_t val_rva = static_cast<uint32_t>(dir_rva64 + sizeof(IMAGE_DEBUG_DIRECTORY));
+                    IMAGE_DEBUG_DIRECTORY ex_dir{};
+                    ex_dir.Type = 20u; // IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS
+                    ex_dir.SizeOfData = sizeof(uint32_t);
+                    ex_dir.AddressOfRawData = val_rva;
+                    ex_dir.PointerToRawData = val_rva;
+                    memcpy(buf + dir_rva64, &ex_dir, sizeof(ex_dir));
+                    memcpy(buf + val_rva, &saved_ex_chars, sizeof(saved_ex_chars));
+                    opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = static_cast<uint32_t>(dir_rva64);
+                    opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = sizeof(IMAGE_DEBUG_DIRECTORY);
+                    total_size_used = align_off + needed;
+                    preserved_cet = true;
+                    dbg_log("[dbg] CET_COMPAT preserved via EX_DLLCHARACTERISTICS (0x%08X)\n", saved_ex_chars);
+                }
+            }
+            if (!preserved_cet) {
+                opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0;
+                opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = 0;
+            }
+            summary_.cet_preserved = preserved_cet;
         }
+        summary_.cfg_preserved = preserve_cfg;
         vector<pair<uint32_t, uint32_t>> zeroed_lc_ranges;
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
             uint32_t lc_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
@@ -1416,11 +1542,15 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                 using LC64 = IMAGE_LOAD_CONFIG_DIRECTORY64;
                 zero_u64(offsetof(LC64, SEHandlerTable));
                 zero_u64(offsetof(LC64, SEHandlerCount));
-                zero_u64(offsetof(LC64, GuardCFCheckFunctionPointer));
-                zero_u64(offsetof(LC64, GuardCFDispatchFunctionPointer));
-                zero_u64(offsetof(LC64, GuardCFFunctionTable));
-                zero_u64(offsetof(LC64, GuardCFFunctionCount));
-                zero_u32(offsetof(LC64, GuardFlags));
+                if (!preserve_cfg) {
+                    zero_u64(offsetof(LC64, GuardCFCheckFunctionPointer));
+                    zero_u64(offsetof(LC64, GuardCFDispatchFunctionPointer));
+                    zero_u64(offsetof(LC64, GuardCFFunctionTable));
+                    zero_u64(offsetof(LC64, GuardCFFunctionCount));
+                    zero_u32(offsetof(LC64, GuardFlags));
+                } else {
+                    memcpy(buf + lc_rva + offsetof(LC64, GuardFlags), &cfg_new_flags, 4);
+                }
                 zero_u64(offsetof(LC64, GuardAddressTakenIatEntryTable));
                 zero_u64(offsetof(LC64, GuardAddressTakenIatEntryCount));
                 zero_u64(offsetof(LC64, GuardLongJumpTargetTable));
@@ -1951,6 +2081,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
         throw runtime_error("couldn't index relative references");
     ndata_seal_rva_ = sec_keys ? (sec_keys->VirtualAddress + PE_NDATA_SEAL_OFFSET) : 0u;
     sec_code_ = sec_code;
+    sec_stub_ = sec_stub;
     stub_prologue_mode_ = (uint8_t)(ent8_rand32() % 4u);
     stub_prologue_bytes_.clear();
     if (sec_stub) {
@@ -2913,7 +3044,6 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     summary_.ephemeral_strings = last_ephemeral_strings;
     summary_.hidden_imports = last_hidden_imports;
     summary_.cfg_cleared = (pe && !pe->has_cfg());
-    summary_.cet_preserved = false;
     summary_.authenticode_stripped = false;
 
     // Release function/reloc metadata immediately before image writeout.

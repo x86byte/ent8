@@ -571,6 +571,22 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     a.jne(fail_lbl);
 
     a.mov(x86::eax, (int32_t)seal_hash_basis_);
+    // Hash DOS stub bytes [0x40..e_lfanew) matching Ent8Stub real_hdr_hash.
+    {
+        asmjit::Label dos_lp = a.newLabel(), dos_done = a.newLabel();
+        a.cmp(x86::edx, 0x44);
+        a.jb(dos_done);
+        a.mov(x86::ecx, 0x40);
+        a.bind(dos_lp);
+        a.lea(x86::r11d, x86::dword_ptr(x86::rcx, 4));
+        a.cmp(x86::r11d, x86::edx);
+        a.ja(dos_done);
+        a.mov(x86::r11d, x86::dword_ptr(x86::r8, x86::rcx));
+        emit_mix32_eax(a, x86::r11d, seal_hash_prime_, seal_hash_rot_);
+        a.add(x86::ecx, 4);
+        a.jmp(dos_lp);
+        a.bind(dos_done);
+    }
     a.movzx(x86::ecx, x86::word_ptr(x86::r9, 0x06)); // NumberOfSections
     a.test(x86::ecx, x86::ecx);
     a.jz(fail_lbl);

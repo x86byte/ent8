@@ -255,12 +255,9 @@ int wmain(int argc, wchar_t* argv[]) {
             pe.reserve_buffer(static_cast<uint32_t>(total_reserve));
 
         auto make_unique_sec_name = [&](const vector<string>& taken) -> string {
-            static constexpr char kAlpha[] = "abcdefghijklmnopqrstuvwxyz0123456789";
-            for (int attempt = 0; attempt < 256; ++attempt) {
-                // PE section names are capped at 8 bytes: "ent8_" (5) + 3 random chars.
-                string nm = "ent8_";
-                for (int i = 0; i < 3; ++i)
-                    nm.push_back(kAlpha[ent8_rand32() % (sizeof(kAlpha) - 1u)]);
+            for (int idx = 0; idx < 1000; ++idx) {
+                // ".ent8"
+                string nm = ".ent8" + to_string(idx);
                 bool dup = false;
                 for (const auto& t : taken) {
                     if (t == nm) {

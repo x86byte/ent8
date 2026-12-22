@@ -14,8 +14,8 @@ This file lists the maintainers responsible for reviewing pull requests, managin
 | Core orchestration | `src/Core/`, `include/ent8/Core/` | `@x86byte` |
 | PE parsing & emission | `src/BinaryFormat/`, `include/ent8/BinaryFormat/` | `@x86byte` |
 | CFG / SSA / semantic analysis | `src/Analysis/`, `include/ent8/Analysis/` | `@x86byte` |
-| Transformation passes | `src/Transforms/` (`AntiAnalysis/`, `ControlFlow/`, `Mutation/`) | `@x86byte` |
-| Bytecode VM engine | `src/VMEngine/` | `@x86byte` |
+| Shared target-independent passes | `src/Target/Common/` (`ControlFlow/`) | `@x86byte` |
+| X86 / x64 backend & passes | `src/Target/X86/` (`X86Backend.cpp`, `AntiAnalysis/`, `ControlFlow/`, `Mutation/`, `VMEngine/`) | `@x86byte` |
 | PDB parsing & support utilities | `src/Support/`, `include/ent8/Support/` | `@x86byte` |
 | GUI (planned) | `gui/` | `@x86byte` |
 | Build, CI, and governance | `CMakeLists.txt`, `CMakePresets.json`, `.github/` | `@x86byte` |

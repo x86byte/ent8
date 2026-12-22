@@ -54,34 +54,34 @@ FetchContent_MakeAvailable(raw_pdb)
 
 # ---- Sources ----
 set(SOURCES
-    src/Driver/ent8_main.cpp
-    src/Core/ent8_engine.cpp
-    src/Core/ent8_lazy_str.cpp
-    src/Core/ent8_stub.cpp
-    src/Core/ent8_x86.cpp
-    src/Analysis/bb_driver.cpp
-    src/Analysis/semantic_bridge.cpp
-    src/BinaryFormat/pe_parser.cpp
-    src/Support/pdb_parser.cpp
-    src/Transforms/AntiAnalysis/anti_analysis.cpp
-    src/Transforms/AntiAnalysis/anti_disasm.cpp
-    src/Transforms/AntiAnalysis/anti_linear.cpp
-    src/Transforms/AntiAnalysis/junk_fragments.cpp
-    src/Transforms/ControlFlow/block_shuffle.cpp
-    src/Transforms/ControlFlow/ctrl_flatten.cpp
-    src/Transforms/ControlFlow/inject_loop.cpp
-    src/Transforms/ControlFlow/inject_opaque.cpp
-    src/Transforms/Mutation/inject_dead.cpp
-    src/Transforms/Mutation/instr_interleave.cpp
-    src/Transforms/Mutation/mba_obfuscate.cpp
-    src/Transforms/Mutation/mutate_add.cpp
-    src/Transforms/Mutation/mutate_lea.cpp
-    src/Transforms/Mutation/mutate_logic.cpp
-    src/Transforms/Mutation/mutate_mov.cpp
-    src/Transforms/Mutation/mutate_stack.cpp
-    src/Transforms/Mutation/mutate_sub.cpp
-    src/Transforms/Mutation/reg_randomize.cpp
-    src/VMEngine/vm_virtualize.cpp
+    src/Driver/Ent8Main.cpp
+    src/Core/Ent8Engine.cpp
+    src/Core/Ent8LazyStr.cpp
+    src/Core/Ent8Stub.cpp
+    src/Analysis/BasicBlockDriver.cpp
+    src/Analysis/SemanticBridge.cpp
+    src/BinaryFormat/PEParser.cpp
+    src/Support/PDBParser.cpp
+    src/Target/Common/ControlFlow/BlockShuffle.cpp
+    src/Target/Common/ControlFlow/CtrlFlatten.cpp
+    src/Target/X86/X86Backend.cpp
+    src/Target/X86/AntiAnalysis/AntiAnalysis.cpp
+    src/Target/X86/AntiAnalysis/AntiDisasm.cpp
+    src/Target/X86/AntiAnalysis/AntiLinear.cpp
+    src/Target/X86/AntiAnalysis/JunkFragments.cpp
+    src/Target/X86/ControlFlow/InjectLoop.cpp
+    src/Target/X86/ControlFlow/InjectOpaque.cpp
+    src/Target/X86/Mutation/InjectDead.cpp
+    src/Target/X86/Mutation/InstrInterleave.cpp
+    src/Target/X86/Mutation/MBAObfuscate.cpp
+    src/Target/X86/Mutation/MutateAdd.cpp
+    src/Target/X86/Mutation/MutateLea.cpp
+    src/Target/X86/Mutation/MutateLogic.cpp
+    src/Target/X86/Mutation/MutateMov.cpp
+    src/Target/X86/Mutation/MutateStack.cpp
+    src/Target/X86/Mutation/MutateSub.cpp
+    src/Target/X86/Mutation/RegRandomize.cpp
+    src/Target/X86/VMEngine/VMVirtualize.cpp
 )
 
 add_executable(ent8 ${SOURCES})

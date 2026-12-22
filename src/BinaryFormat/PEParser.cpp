@@ -39,9 +39,10 @@ uint32_t PeFile::align_up(uint32_t val, uint32_t alignment) {
 }
 
 PeFile::PeFile(const string& path) : path_(path) {
-    if (!filesystem::exists(path))
+    const filesystem::path fpath = ent8_path_from_utf8(path);
+    if (!filesystem::exists(fpath))
         throw runtime_error("PeFile: path does not exist: " + path);
-    ifstream fs(path, ios::binary | ios::ate);
+    ifstream fs(fpath, ios::binary | ios::ate);
     if (!fs)
         throw runtime_error("PeFile: cannot open: " + path);
     const streamoff file_sz = fs.tellg();
@@ -211,6 +212,87 @@ const string& PeFile::pdb_hint() const {
 
 bool PeFile::cet_compat() const {
     return cet_compat_;
+}
+
+bool PeFile::has_authenticode() const {
+    if (buf_.size() < sizeof(IMAGE_DOS_HEADER))
+        return false;
+    auto* dos_h = reinterpret_cast<const IMAGE_DOS_HEADER*>(buf_.data());
+    if (dos_h->e_lfanew <= 0)
+        return false;
+    if (arch_ == PeArch::X64) {
+        auto* nt_h = reinterpret_cast<const IMAGE_NT_HEADERS64*>(buf_.data() + dos_h->e_lfanew);
+        return nt_h->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_SECURITY &&
+               nt_h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].Size > 0;
+    }
+    if (arch_ == PeArch::X86) {
+        auto* nt_h = reinterpret_cast<const IMAGE_NT_HEADERS32*>(buf_.data() + dos_h->e_lfanew);
+        return nt_h->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_SECURITY &&
+               nt_h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_SECURITY].Size > 0;
+    }
+    return false;
+}
+
+bool PeFile::has_cfg() const {
+    if (buf_.size() < sizeof(IMAGE_DOS_HEADER))
+        return false;
+    auto* dos_h = reinterpret_cast<const IMAGE_DOS_HEADER*>(buf_.data());
+    if (dos_h->e_lfanew <= 0)
+        return false;
+    if (arch_ == PeArch::X64) {
+        auto* nt_h = reinterpret_cast<const IMAGE_NT_HEADERS64*>(buf_.data() + dos_h->e_lfanew);
+        return (nt_h->OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_GUARD_CF) != 0;
+    }
+    if (arch_ == PeArch::X86) {
+        auto* nt_h = reinterpret_cast<const IMAGE_NT_HEADERS32*>(buf_.data() + dos_h->e_lfanew);
+        return (nt_h->OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_GUARD_CF) != 0;
+    }
+    return false;
+}
+
+bool PeFile::is_already_protected() const {
+    if (buf_.size() < sizeof(IMAGE_DOS_HEADER))
+        return false;
+    auto* dos_h = reinterpret_cast<const IMAGE_DOS_HEADER*>(buf_.data());
+    if (dos_h->e_lfanew <= 0 ||
+        static_cast<size_t>(dos_h->e_lfanew) + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) > buf_.size())
+        return false;
+    auto* fh = reinterpret_cast<const IMAGE_FILE_HEADER*>(buf_.data() + dos_h->e_lfanew + sizeof(DWORD));
+    if (fh->NumberOfSections < 4)
+        return false;
+    const auto* sh = reinterpret_cast<const IMAGE_SECTION_HEADER*>(
+        reinterpret_cast<const uint8_t*>(fh) + sizeof(IMAGE_FILE_HEADER) + fh->SizeOfOptionalHeader);
+    const size_t nsec = fh->NumberOfSections;
+    const uint8_t* sh_end = reinterpret_cast<const uint8_t*>(sh + nsec);
+    if (sh_end > buf_.data() + buf_.size())
+        return false;
+    const auto& keys_sec = sh[nsec - 3];
+    const auto& stub_sec = sh[nsec - 2];
+    const auto& code_sec = sh[nsec - 1];
+    const bool chars_match =
+        (keys_sec.Characteristics == (IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA)) &&
+        (stub_sec.Characteristics == (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE)) &&
+        (code_sec.Characteristics == (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE));
+    if (!chars_match)
+        return false;
+    if (keys_sec.SizeOfRawData != PE_NDATA_SIZE && keys_sec.SizeOfRawData != 32768u)
+        return false;
+    const uint64_t seal_off = static_cast<uint64_t>(keys_sec.VirtualAddress) + PE_NDATA_SEAL_OFFSET;
+    if (seal_off + 32u > buf_.size())
+        return false;
+    uint32_t salt = 0, stub_rva = 0, stub_len = 0, cookie = 0, win_cnt = 0;
+    memcpy(&salt, buf_.data() + seal_off + 0u, 4);
+    memcpy(&stub_rva, buf_.data() + seal_off + 4u, 4);
+    memcpy(&stub_len, buf_.data() + seal_off + 8u, 4);
+    memcpy(&cookie, buf_.data() + seal_off + 16u, 4);
+    memcpy(&win_cnt, buf_.data() + seal_off + 20u, 4);
+    const uint32_t unmasked = cookie ^ salt;
+    constexpr uint32_t kDisarmedCookie = ENT8_TAMPER_COOKIE_OK ^ 0x5A3C96C3u;
+    if ((unmasked == kDisarmedCookie || unmasked == ENT8_TAMPER_COOKIE_OK) && stub_rva == stub_sec.VirtualAddress &&
+        stub_len > 0u && win_cnt > 0u && win_cnt <= 16u) {
+        return true;
+    }
+    return false;
 }
 
 void PeFile::reserve_buffer(uint32_t capacity) {
@@ -495,7 +577,8 @@ void PeFile::save(const string& out_path, PIMAGE_SECTION_HEADER new_section, uin
     }
     if (size_of_image() > buf_.size())
         throw runtime_error("PeFile::save: SizeOfImage exceeds backing image buffer");
-    ofstream ofs(out_path, ios::binary | ios::trunc);
+    const filesystem::path out_fpath = ent8_path_from_utf8(out_path);
+    ofstream ofs(out_fpath, ios::binary | ios::trunc);
     if (!ofs)
         throw runtime_error("PeFile::save: cannot open output: " + out_path);
     vector<char> io_buf(1024u * 1024u);

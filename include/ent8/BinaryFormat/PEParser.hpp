@@ -16,6 +16,7 @@
  */
 
 #pragma once
+#include <filesystem>
 #include <string>
 #include <vector>
 #include <utility>
@@ -23,6 +24,33 @@
 #include <Windows.h>
 
 using namespace std;
+
+inline wstring ent8_utf8_to_wide(const string& s) {
+    if (s.empty())
+        return {};
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (needed <= 0)
+        return {};
+    wstring out(static_cast<size_t>(needed), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), needed);
+    return out;
+}
+
+inline string ent8_wide_to_utf8(const wstring& ws) {
+    if (ws.empty())
+        return {};
+    const int needed =
+        WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0)
+        return {};
+    string out(static_cast<size_t>(needed), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.data(), static_cast<int>(ws.size()), out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+inline filesystem::path ent8_path_from_utf8(const string& s) {
+    return filesystem::path(ent8_utf8_to_wide(s));
+}
 
 enum class PeType { EXE, DLL, SYS, UNKNOWN };
 enum class PeArch { X64, X86, UNKNOWN };
@@ -58,6 +86,9 @@ class PeFile {
     string path() const;
     const string& pdb_hint() const;
     bool cet_compat() const;
+    bool has_authenticode() const;
+    bool has_cfg() const;
+    bool is_already_protected() const;
     void reserve_buffer(uint32_t capacity);
     PIMAGE_SECTION_HEADER section(const string& name);
     PIMAGE_SECTION_HEADER section_at_rva(uint32_t rva);

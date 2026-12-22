@@ -33,7 +33,11 @@ class PdbReader {
 
     explicit PdbReader(PeFile* pe);
     vector<FuncInfo> enumerate_functions();
+    bool used_pdb() const;
+    const string& source_label() const;
 
   private:
     PeFile* pe_;
+    bool used_pdb_ = false;
+    string source_label_ = "none";
 };

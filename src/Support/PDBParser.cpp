@@ -39,12 +39,17 @@
 using namespace std;
 
 static string find_pdb_path(PeFile* pe) {
-    if (!pe->pdb_hint().empty() && filesystem::exists(pe->pdb_hint()))
-        return pe->pdb_hint();
-    filesystem::path ppdb = pe->path();
+    if (!pe->pdb_hint().empty()) {
+        const filesystem::path hint = ent8_path_from_utf8(pe->pdb_hint());
+        error_code ec;
+        if (filesystem::exists(hint, ec) && !ec)
+            return pe->pdb_hint();
+    }
+    filesystem::path ppdb = ent8_path_from_utf8(pe->path());
     ppdb.replace_extension(".pdb");
-    if (filesystem::exists(ppdb.string()))
-        return ppdb.string();
+    error_code ec;
+    if (filesystem::exists(ppdb, ec) && !ec)
+        return ent8_wide_to_utf8(ppdb.wstring());
     return "";
 }
 
@@ -344,25 +349,39 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
 
 PdbReader::PdbReader(PeFile* pe) : pe_(pe) {}
 
+bool PdbReader::used_pdb() const {
+    return used_pdb_;
+}
+
+const string& PdbReader::source_label() const {
+    return source_label_;
+}
+
 vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
+    used_pdb_ = false;
+    source_label_ = "none";
     auto pdata_fns = enumerate_from_pdata(pe_);
     string pdb_path = find_pdb_path(pe_);
     if (pdb_path.empty()) {
         if (!pdata_fns.empty()) {
             discover_pdbless_leaf_functions(pe_, pdata_fns);
+            source_label_ = ".pdata fallback";
             return pdata_fns;
         }
         if (pe_->is_x86()) {
             auto x86_fns = enumerate_x86_pdbless(pe_);
-            if (!x86_fns.empty())
+            if (!x86_fns.empty()) {
+                source_label_ = "x86 prologue fallback";
                 return x86_fns;
+            }
         }
         throw runtime_error("Couldn't find PDB file and no .pdata functions available.");
     }
 
     // pdata_fns is sorted ascending by offset and deduplicated.
 
-    HANDLE hFile = CreateFileA(pdb_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    const wstring pdb_wpath = ent8_utf8_to_wide(pdb_path);
+    HANDLE hFile = CreateFileW(pdb_wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (hFile == INVALID_HANDLE_VALUE)
         throw runtime_error("Failed to open PDB: " + pdb_path);
 
@@ -372,7 +391,7 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
         throw runtime_error("Invalid PDB file size: " + pdb_path);
     }
 
-    HANDLE hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
     if (!hMap) {
         CloseHandle(hFile);
         throw runtime_error("Failed to create file mapping for PDB");
@@ -591,5 +610,7 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
     UnmapViewOfFile(mapped_data);
     CloseHandle(hMap);
     CloseHandle(hFile);
+    used_pdb_ = true;
+    source_label_ = "PDB";
     return functions;
 }

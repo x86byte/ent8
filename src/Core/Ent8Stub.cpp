@@ -40,7 +40,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     }
 
     /* ---- Multi-layer coupled key schedule + polymorphic entry cipher (3 modes) -- */
-    const uint32_t k1 = _rotl(opt->SizeOfStackCommit, 7) ^ ent8_rand32();
+    const uint32_t k1 = _rotl(static_cast<uint32_t>(opt->SizeOfStackCommit), 7) ^ ent8_rand32();
     const uint32_t k2 = (opt->SizeOfCode + opt->CheckSum) ^ ent8_rand32();
     const uint32_t k3 = _rotl(opt->SizeOfHeaders, 3) ^ ent8_rand32();
     uint32_t sa = ((fh->TimeDateStamp + ent8_rand32()) & 0x1Eu) + 1u;

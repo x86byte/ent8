@@ -15,13 +15,18 @@
  * limitations under the License.
  */
 
+#include "ent8/BinaryFormat/PEParser.hpp"
+#include "ent8/Core/Ent8Engine.hpp"
 #include "ent8/Support/Ent8Macros.hpp"
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <stdexcept>
 #include <vector>
 
 using namespace std;
@@ -261,16 +266,100 @@ static void test_deterministic_rng() {
     check(s1 != s2 && s1 != 0ULL && s2 != 0ULL, "splitmix64 avalanche");
 }
 
+static void test_pe_parser_validation() {
+    check(PeFile::align_up(0u, 16u) == 0u, "align_up zero");
+    check(PeFile::align_up(1u, 16u) == 16u, "align_up round up");
+    check(PeFile::align_up(32u, 16u) == 32u, "align_up exact");
+    bool threw = false;
+    try {
+        (void)PeFile::align_up(0xFFFFFFF8u, 16u);
+    } catch (const runtime_error&) {
+        threw = true;
+    }
+    check(threw, "align_up overflow throws");
+
+    const filesystem::path tmp_dir = filesystem::temp_directory_path() / L"ent8_unit_test_tmp";
+    error_code ec;
+    filesystem::create_directories(tmp_dir, ec);
+
+    // Missing file
+    threw = false;
+    try {
+        PeFile pe(ent8_wide_to_utf8((tmp_dir / L"does_not_exist.exe").wstring()));
+    } catch (const runtime_error&) {
+        threw = true;
+    }
+    check(threw, "PeFile throws on missing path");
+
+    // Empty file with Unicode path
+    const filesystem::path empty_path = tmp_dir / L"empty_テスト.exe";
+    {
+        ofstream ofs(empty_path, ios::binary | ios::trunc);
+    }
+    threw = false;
+    try {
+        PeFile pe(ent8_wide_to_utf8(empty_path.wstring()));
+    } catch (const runtime_error& e) {
+        threw = (string(e.what()).find("empty file") != string::npos);
+    }
+    check(threw, "PeFile throws empty-file error on Unicode path");
+
+    // Invalid MZ magic with Unicode path
+    const filesystem::path bad_path = tmp_dir / L"bad_日本語.exe";
+    {
+        ofstream ofs(bad_path, ios::binary | ios::trunc);
+        vector<uint8_t> junk(128, 0x41u);
+        ofs.write(reinterpret_cast<const char*>(junk.data()), static_cast<streamsize>(junk.size()));
+    }
+    threw = false;
+    try {
+        PeFile pe(ent8_wide_to_utf8(bad_path.wstring()));
+    } catch (const runtime_error& e) {
+        threw = (string(e.what()).find("bad MZ magic") != string::npos);
+    }
+    check(threw, "PeFile rejects non-PE with Unicode path");
+
+    // UTF-8 <-> UTF-16 round-trip
+    const wstring sample_w = L"C:\\テスト\\ent8_日本語_app.exe";
+    check(ent8_utf8_to_wide(ent8_wide_to_utf8(sample_w)) == sample_w, "UTF-8/UTF-16 round-trip");
+
+    filesystem::remove_all(tmp_dir, ec);
+}
+
+static void test_real_obfuscator_ciphers() {
+    ent8_set_global_seed(0xABCDEF0123456789ULL);
+    obfuscator obf(nullptr);
+    const uint32_t lengths[] = {1u, 7u, 16u, 33u, 128u};
+    // Modes 0, 1, 3 are independent of affine multiplier state; modes 2 & 4 require
+    // lazy_aff_inv_ initialized from lazy_aff_mul_ (tested by test_string_ciphers above).
+    for (uint8_t mode : {uint8_t{0}, uint8_t{1}, uint8_t{3}}) {
+        for (uint32_t len : lengths) {
+            vector<uint8_t> src(len), enc(len), dec(len);
+            for (uint32_t i = 0; i < len; ++i)
+                src[i] = static_cast<uint8_t>(ent8_rand32() & 0xFFu);
+            const uint32_t k0 = ent8_rand32() | 0x01010101u;
+            const uint32_t k1 = ent8_rand32() | 0x02040811u;
+            obf.test_encrypt_str(enc.data(), src.data(), len, mode, k0, k1);
+            obf.test_decrypt_str(dec.data(), enc.data(), len, mode, k0, k1);
+            check(dec == src, "real obfuscator encrypt/decrypt round-trip");
+            if (len >= 4u)
+                check(enc != src, "real obfuscator cipher alters plaintext");
+        }
+    }
+}
+
 int main() {
     test_modinv_identities();
     test_string_ciphers();
     test_mba_identities();
     test_dispatch_bijection();
     test_deterministic_rng();
+    test_pe_parser_validation();
+    test_real_obfuscator_ciphers();
     if (g_failures != 0) {
         fprintf(stderr, "ent8_tests FAILED (%d failure(s))\n", g_failures);
         return 1;
     }
-    printf("ent8_tests PASSED (all differential checks OK)\n");
+    printf("ent8_tests PASSED (all differential + integration checks OK)\n");
     return 0;
 }

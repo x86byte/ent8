@@ -30,6 +30,8 @@
 
 using namespace std;
 
+FILE* g_logfile = nullptr;
+
 atomic<int> obfuscator::instruction_id{0};
 int obfuscator::function_iterator = 0;
 
@@ -1836,6 +1838,9 @@ void obfuscator::run_semantic_scan() {
     vector<FnStat> fn_stats;
     fn_stats.reserve(6);
     auto t_start = chrono::high_resolution_clock::now();
+    int n_small_or_jt = 0;
+    int n_invalid_cfg = 0;
+    int n_bb_large = 0;
     for (auto& fn : functions) {
         if (fn.size > FN_SIZE_SKIP_THRESHOLD) {
             ++n_skip;
@@ -1844,16 +1849,19 @@ void obfuscator::run_semantic_scan() {
         }
         if (fn.has_jumptables || fn.size < 8) {
             ++n_skip;
+            ++n_small_or_jt;
             continue;
         }
         uint64_t base_rva = (uint64_t)sec->VirtualAddress + fn.offset;
         auto fa = analyze_function_ent8(txt_base + fn.offset, fn.size, base_rva);
         if (!fa.valid) {
             ++n_skip;
+            ++n_invalid_cfg;
             continue;
         }
         if ((int)fa.blocks.size() > BB_COUNT_SKIP_THRESHOLD) {
             ++n_skip;
+            ++n_bb_large;
             continue;
         }
         if (fa.profile.is_crypto_func) {
@@ -1900,8 +1908,10 @@ void obfuscator::run_semantic_scan() {
     double ms = chrono::duration<double, milli>(t_end - t_start).count();
     println("\n=== Statistics ===");
     println("  Functions analysed:     %d", n_ok);
-    println("  CFG skipped (>32K):     %d", n_cfg_large);
-    println("  SSA skipped (>2k bb):   %d", n_skip - n_cfg_large);
+    println("  Skipped (>32K bytes):   %d", n_cfg_large);
+    println("  Skipped (<8B / jt):     %d", n_small_or_jt);
+    println("  Skipped (invalid CFG):  %d", n_invalid_cfg);
+    println("  Skipped (>2k blocks):   %d", n_bb_large);
     if (n_ok > 0) {
         println("  Basic blocks:           %-6d (avg %.1f/fn)", total_bbs, (double)total_bbs / n_ok);
         println("  Instructions:           %-6d (avg %.1f/fn)", total_instrs, (double)total_instrs / n_ok);
@@ -2893,6 +2903,18 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     dbg_log("  Encrypted strings:        %u\n", last_enc_strings);
     dbg_log("  Lazy strings (.rdata):    %u (%u ephemeral call-scoped)\n", last_lazy_strings, last_ephemeral_strings);
     dbg_log("  Hidden IAT imports:       %u\n", last_hidden_imports);
+
+    summary_.fns_total = static_cast<uint32_t>(functions.size());
+    summary_.fns_protected = static_cast<uint32_t>(cnt_fns_done);
+    summary_.fns_flattened = static_cast<uint32_t>(total_stats.cff);
+    summary_.fns_skipped = static_cast<uint32_t>(failed_or_skipped.size());
+    summary_.enc_strings = last_enc_strings;
+    summary_.lazy_strings = last_lazy_strings;
+    summary_.ephemeral_strings = last_ephemeral_strings;
+    summary_.hidden_imports = last_hidden_imports;
+    summary_.cfg_cleared = (pe && !pe->has_cfg());
+    summary_.cet_preserved = false;
+    summary_.authenticode_stripped = false;
 
     // Release function/reloc metadata immediately before image writeout.
     vector<function_t>().swap(functions);

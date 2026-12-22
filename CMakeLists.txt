@@ -54,7 +54,6 @@ FetchContent_MakeAvailable(raw_pdb)
 
 # ---- Sources ----
 set(SOURCES
-    src/Driver/Ent8Main.cpp
     src/Core/Ent8Engine.cpp
     src/Core/Ent8LazyStr.cpp
     src/Core/Ent8Stub.cpp
@@ -84,27 +83,21 @@ set(SOURCES
     src/Target/X86/VMEngine/VMVirtualize.cpp
 )
 
-add_executable(ent8 ${SOURCES})
+add_library(ent8_lib STATIC ${SOURCES})
 
-target_include_directories(ent8 PRIVATE
+target_include_directories(ent8_lib PUBLIC
     ${CMAKE_SOURCE_DIR}/include
 )
 
-target_compile_definitions(ent8 PRIVATE
+target_compile_definitions(ent8_lib PUBLIC
     WIN32_LEAN_AND_MEAN
     NOMINMAX
-    _CRT_SECURE_NO_WARNINGS
     UNICODE _UNICODE
 )
 
 if(MSVC)
-    target_compile_options(ent8 PRIVATE
+    target_compile_options(ent8_lib PUBLIC
         /W3
-        /wd4100
-        /wd4996
-        /wd4267
-        /wd4244
-        /wd4240
         /MP
         /utf-8
         /Zc:__cplusplus
@@ -113,19 +106,21 @@ if(MSVC)
     )
 endif()
 
-target_link_libraries(ent8 PRIVATE
+target_link_libraries(ent8_lib PUBLIC
     Zydis
     asmjit::asmjit
     raw_pdb
 )
+
+add_executable(ent8 src/Driver/Ent8Main.cpp)
+target_link_libraries(ent8 PRIVATE ent8_lib)
 
 set_target_properties(ent8 PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
 add_executable(ent8_tests tests/unit_tests.cpp)
-target_include_directories(ent8_tests PRIVATE ${CMAKE_SOURCE_DIR}/include)
-target_compile_definitions(ent8_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+target_link_libraries(ent8_tests PRIVATE ent8_lib)
 set_target_properties(ent8_tests PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )

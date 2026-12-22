@@ -26,26 +26,37 @@
 #include <cstdarg>
 #include <chrono>
 #include <stdexcept>
+#include <Windows.h>
 #include "ent8/Support/Ent8Macros.hpp"
 
 using namespace std;
 namespace fs = filesystem;
 
-FILE* g_logfile = nullptr;
+static constexpr const char* kEnt8Version = "1.0.0";
 
-static void log_open(const char* target_path) {
-    fs::create_directory("LOGS");
+extern FILE* g_logfile;
+
+static void log_open(const fs::path& target_path) {
+    error_code ec;
+    fs::create_directory("LOGS", ec);
+    if (ec)
+        return;
     auto now = chrono::system_clock::now();
-    auto time_t = chrono::system_clock::to_time_t(now);
-    struct tm tm_buf;
-    localtime_s(&tm_buf, &time_t);
-    char filename[256];
-    fs::path p(target_path);
-    snprintf(filename, sizeof(filename), "LOGS/%s_%04d%02d%02d_%02d%02d%02d.log", p.stem().string().c_str(),
-             tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday, tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
-    g_logfile = fopen(filename, "w");
-    if (g_logfile) {
-        println(MSG_INFO "Log file: %s", filename);
+    auto tt = chrono::system_clock::to_time_t(now);
+    struct tm tm_buf{};
+    localtime_s(&tm_buf, &tt);
+    wstring stem = target_path.stem().wstring();
+    if (stem.empty())
+        stem = L"target";
+    wchar_t filename[512]{};
+    swprintf_s(filename, sizeof(filename) / sizeof(filename[0]), L"LOGS/%.180ls_%04d%02d%02d_%02d%02d%02d.log",
+               stem.c_str(), tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday, tm_buf.tm_hour, tm_buf.tm_min,
+               tm_buf.tm_sec);
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, filename, L"w") == 0 && fp) {
+        g_logfile = fp;
+        const string log_utf8 = ent8_wide_to_utf8(filename);
+        println(MSG_INFO "Log file: %s", log_utf8.c_str());
     }
 }
 
@@ -67,6 +78,48 @@ static void log_printf(const char* fmt, ...) {
     }
     va_end(args1);
     va_end(args2);
+}
+
+static void print_usage() {
+    println("Usage: ent8.exe [options] <target.exe|target.dll|target.sys>");
+    println("Options:");
+    println("  -o, --output <path>   Write protected PE to <path>");
+    println("  -v, --version         Show version and exit");
+    println("  -h, --help            Show this help message\n");
+}
+
+static bool probe_output_writable(const fs::path& out_path, string& err_out) {
+    const fs::path parent = out_path.has_parent_path() ? out_path.parent_path() : fs::path(L".");
+    error_code ec;
+    if (!fs::exists(parent, ec) || ec) {
+        err_out = "Output directory does not exist: " + ent8_wide_to_utf8(parent.wstring());
+        return false;
+    }
+    if (!fs::is_directory(parent, ec) || ec) {
+        err_out = "Output parent path is not a directory: " + ent8_wide_to_utf8(parent.wstring());
+        return false;
+    }
+    if (fs::exists(out_path, ec) && !ec) {
+        HANDLE h = CreateFileW(out_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            err_out = "Output path is not writable: " + ent8_wide_to_utf8(out_path.wstring());
+            return false;
+        }
+        CloseHandle(h);
+        return true;
+    }
+    const wstring probe_name =
+        out_path.filename().wstring() + L".ent8_probe_" + to_wstring(GetCurrentProcessId()) + L".tmp";
+    const fs::path probe_path = parent / probe_name;
+    HANDLE h = CreateFileW(probe_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        err_out = "Output directory is not writable: " + ent8_wide_to_utf8(parent.wstring());
+        return false;
+    }
+    CloseHandle(h);
+    return true;
 }
 
 static const char* pe_type_str(PeType t) {
@@ -93,33 +146,29 @@ static const char* pe_arch_str(PeArch a) {
     }
 }
 
-int main(int argc, char* argv[]) {
+int wmain(int argc, wchar_t* argv[]) {
+    SetConsoleOutputCP(CP_UTF8);
     println("=================================================================");
-    println("  ent8 - Bin2Bin Windows Software Protection v1.0.0");
+    println("  ent8 - Bin2Bin Windows Software Protection v%s", kEnt8Version);
     println("");
     println("  Copyright (c) 2026 x86byte");
     println("  License: GNU AGPLv3");
     println("=================================================================\n");
     if (argc < 2) {
-        println("Usage: ent8.exe [options] <target.exe|target.dll|target.sys>");
-        println("Options:");
-        println("  -o, --output <path>   Write protected PE to <path>");
-        println("      --seed <u64>      Deterministic PRNG seed (decimal or 0x hex, single-worker)");
-        println("  -h, --help            Show this help message\n");
+        print_usage();
         return 0;
     }
     string binary_path;
     string output_path_override;
-    bool has_seed = false;
-    uint64_t cli_seed = 0;
     for (int i = 1; i < argc; ++i) {
-        const string arg = argv[i];
+        const wstring warg = argv[i];
+        const string arg = ent8_wide_to_utf8(warg);
         if (arg == "-h" || arg == "--help") {
-            println("Usage: ent8.exe [options] <target.exe|target.dll|target.sys>");
-            println("Options:");
-            println("  -o, --output <path>   Write protected PE to <path>");
-            println("      --seed <u64>      Deterministic PRNG seed (decimal or 0x hex, single-worker)");
-            println("  -h, --help            Show this help message\n");
+            print_usage();
+            return 0;
+        }
+        if (arg == "-v" || arg == "--version") {
+            println("ent8 v%s", kEnt8Version);
             return 0;
         }
         if (arg == "-o" || arg == "--output") {
@@ -127,26 +176,16 @@ int main(int argc, char* argv[]) {
                 println(MSG_ERR_FATAL "Missing path after %s", arg.c_str());
                 return 1;
             }
-            output_path_override = argv[++i];
-            continue;
-        }
-        if (arg == "--seed") {
-            if (i + 1 >= argc) {
-                println(MSG_ERR_FATAL "Missing value after --seed");
-                return 1;
-            }
-            const char* raw_s = argv[++i];
-            char* endp = nullptr;
-            cli_seed = strtoull(raw_s, &endp, 0);
-            if (!endp || *endp != '\0') {
-                println(MSG_ERR_FATAL "Invalid --seed value: %s", raw_s);
-                return 1;
-            }
-            has_seed = true;
+            output_path_override = ent8_wide_to_utf8(argv[++i]);
             continue;
         }
         if (!arg.empty() && arg[0] == '-') {
             println(MSG_ERR_FATAL "Unknown option: %s", arg.c_str());
+            return 1;
+        }
+        if (!binary_path.empty()) {
+            println(MSG_ERR_FATAL "Unexpected extra target argument: %s (already set: %s)", arg.c_str(),
+                    binary_path.c_str());
             return 1;
         }
         binary_path = arg;
@@ -156,24 +195,44 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     const auto t0 = chrono::high_resolution_clock::now();
+    int exit_code = 0;
     try {
-        if (has_seed) {
-            ent8_set_global_seed(cli_seed);
-            srand((unsigned)cli_seed);
+        srand(static_cast<unsigned>(time(nullptr)));
+        const fs::path in_fpath = ent8_path_from_utf8(binary_path);
+        fs::path out_fpath;
+        if (output_path_override.empty()) {
+            const wstring ext = in_fpath.extension().wstring();
+            fs::path stem_path = in_fpath;
+            stem_path.replace_extension();
+            out_fpath = fs::path(stem_path.wstring() + L".ent8" + ext);
         } else {
-            srand((unsigned)time(nullptr));
+            out_fpath = ent8_path_from_utf8(output_path_override);
         }
-        log_open(binary_path.c_str());
-        log_printf(MSG_INFO "Target : %s\n", binary_path.c_str());
+        const string out_path = ent8_wide_to_utf8(out_fpath.wstring());
+
         PeFile pe(binary_path);
         if (pe.arch() != PeArch::X64 && pe.arch() != PeArch::X86)
             throw runtime_error("Only x64 and x86 PE targets are supported");
+        if (pe.is_already_protected())
+            throw runtime_error("Target binary is already protected by ent8 (refusing double-protection)");
+
+        string write_err;
+        if (!probe_output_writable(out_fpath, write_err))
+            throw runtime_error(write_err);
+
+        log_open(in_fpath);
+        log_printf(MSG_INFO "Target : %s\n", binary_path.c_str());
         log_printf(MSG_INFO "Type   : %s (%s)  (EP RVA = 0x%08X)\n", pe_type_str(pe.type()), pe_arch_str(pe.arch()),
                    pe.entry_rva());
+        if (pe.has_authenticode())
+            log_printf(MSG_WARN "Input Authenticode signature will be stripped; re-sign the output after protection\n");
+        const bool input_had_cfg = pe.has_cfg();
+        const bool input_had_cet = pe.cet_compat();
+
         PdbReader pdb(&pe);
         auto functions = pdb.enumerate_functions();
         pe.release_raw();
-        log_printf(MSG_INFO "PDB    : %d function(s) found\n\n", (int)functions.size());
+        log_printf(MSG_INFO "Functions: %zu found (%s)\n\n", functions.size(), pdb.source_label().c_str());
         const uint64_t n_fns64 = functions.size();
         const uint64_t pdata_mul = pe.is_x86() ? 0u : ((pe.type() == PeType::SYS) ? 1u : 2u);
         const uint64_t raw_rs64 =
@@ -181,25 +240,26 @@ int main(int argc, char* argv[]) {
         uint32_t rsdata_sz = PE_RSDATA_INIT;
         while (rsdata_sz < raw_rs64 && rsdata_sz < (1u << 29))
             rsdata_sz <<= 1;
-        uint32_t n_fns = (uint32_t)min<uint64_t>(n_fns64, 0xFFFFFFFFULL);
+        uint32_t n_fns = static_cast<uint32_t>(min<uint64_t>(n_fns64, 0xFFFFFFFFULL));
 
         auto* orig_txt = pe.section(".text");
         const uint32_t orig_txt_sz = orig_txt ? max(orig_txt->Misc.VirtualSize, orig_txt->SizeOfRawData) : 0u;
-        const uint64_t scaled_textx = (uint64_t)orig_txt_sz * 6u + 4u * 1024u * 1024u;
+        const uint64_t scaled_textx = static_cast<uint64_t>(orig_txt_sz) * 6u + 4u * 1024u * 1024u;
         uint32_t textx_sz = PeFile::align_up(
-            (uint32_t)max<uint64_t>(8u * 1024u * 1024u, min<uint64_t>(128u * 1024u * 1024u, scaled_textx)), 0x10000u);
+            static_cast<uint32_t>(max<uint64_t>(8u * 1024u * 1024u, min<uint64_t>(128u * 1024u * 1024u, scaled_textx))),
+            0x10000u);
 
-        // Pre-reserve final PE image buffer once to eliminate reallocation spikes.
-        const uint64_t total_reserve = (uint64_t)pe.buffer()->size() + PE_NDATA_SIZE + rsdata_sz + textx_sz + 0x10000u;
+        const uint64_t total_reserve =
+            static_cast<uint64_t>(pe.buffer()->size()) + PE_NDATA_SIZE + rsdata_sz + textx_sz + 0x10000u;
         if (total_reserve <= 0x7FFFFFFFULL)
-            pe.reserve_buffer((uint32_t)total_reserve);
+            pe.reserve_buffer(static_cast<uint32_t>(total_reserve));
 
         auto make_unique_sec_name = [&](const vector<string>& taken) -> string {
             static constexpr char kAlpha[] = "abcdefghijklmnopqrstuvwxyz0123456789";
             for (int attempt = 0; attempt < 256; ++attempt) {
-                const int n = 4 + (int)(ent8_rand32() % 4u); // 4..7 chars -> ".xxxx".." .xxxxxxx" (<= 8 bytes)
+                const int n = 4 + static_cast<int>(ent8_rand32() % 4u);
                 string nm = ".";
-                nm.push_back((char)('a' + (ent8_rand32() % 26u)));
+                nm.push_back(static_cast<char>('a' + (ent8_rand32() % 26u)));
                 for (int i = 1; i < n; ++i)
                     nm.push_back(kAlpha[ent8_rand32() % (sizeof(kAlpha) - 1u)]);
                 if (nm == ".text" || nm == ".data" || nm == ".rdata" || nm == ".idata" || nm == ".pdata" ||
@@ -227,8 +287,12 @@ int main(int argc, char* argv[]) {
         const string code_name = make_unique_sec_name(used_sec_names);
         used_sec_names.push_back(code_name);
 
-        log_printf(MSG_INFO "%s size: %u KB  (%u functions × 12 bytes for .pdata)\n\n", stub_name.c_str(),
-                   rsdata_sz / 1024, n_fns);
+        if (pe.is_x86()) {
+            log_printf(MSG_INFO "%s size: %u KB  (x86 stub + runtime tables)\n\n", stub_name.c_str(), rsdata_sz / 1024);
+        } else {
+            log_printf(MSG_INFO "%s size: %u KB  (%u functions × 12 bytes for .pdata)\n\n", stub_name.c_str(),
+                       rsdata_sz / 1024, n_fns);
+        }
         pe.compact_section(keys_name, PE_NDATA_SIZE,
                            IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA);
         if (pe.section(keys_name) == nullptr)
@@ -250,35 +314,37 @@ int main(int argc, char* argv[]) {
             throw runtime_error("No functions available to protect (PDB missing and no .pdata entries)");
         log_printf(MSG_INFO "Sections created:\n");
         log_printf("    %-8s RVA=0x%08X  size=%uKB      (compact, key store)\n", keys_name.c_str(),
-                   sec_keys->VirtualAddress, (unsigned)(PE_NDATA_SIZE / 1024u));
-        log_printf("    %-8s RVA=0x%08X  size=%uKB  (stub + .pdata for %u fns)\n", stub_name.c_str(),
-                   sec_stub->VirtualAddress, rsdata_sz / 1024, n_fns);
+                   sec_keys->VirtualAddress, static_cast<unsigned>(PE_NDATA_SIZE / 1024u));
+        if (pe.is_x86()) {
+            log_printf("    %-8s RVA=0x%08X  size=%uKB  (x86 stub)\n", stub_name.c_str(), sec_stub->VirtualAddress,
+                       rsdata_sz / 1024);
+        } else {
+            log_printf("    %-8s RVA=0x%08X  size=%uKB  (stub + .pdata for %u fns)\n", stub_name.c_str(),
+                       sec_stub->VirtualAddress, rsdata_sz / 1024, n_fns);
+        }
         log_printf("    %-8s RVA=0x%08X  size=%uMB      (append, code body)\n\n", code_name.c_str(),
                    sec_code->VirtualAddress, textx_sz / (1024u * 1024u));
         obfuscator obf(&pe);
         obf.register_function_table(move(functions));
         obf.run(sec_code, sec_keys, sec_stub, true);
-        auto ext = filesystem::path(binary_path).extension().string();
-        auto stem = filesystem::path(binary_path).replace_extension().string();
-        auto out_path = output_path_override.empty() ? (stem + ".ent8" + ext) : output_path_override;
         dbg_log(MSG_DBG "saving output PE to '%s' (obfuscated_size=%u bytes)...\n", out_path.c_str(),
                 obf.get_added_size());
         pe.save(out_path, sec_code, obf.get_added_size());
         dbg_log(MSG_DBG "pe.save() complete.\n");
         {
-            ifstream fin(out_path, ios::binary | ios::ate);
+            ifstream fin(out_fpath, ios::binary | ios::ate);
             if (!fin.is_open())
                 throw runtime_error("Saved output file could not be opened: " + out_path);
-            auto fsz = (size_t)fin.tellg();
+            auto fsz = static_cast<size_t>(fin.tellg());
             if (fsz == 0)
                 throw runtime_error("Saved output file is empty: " + out_path);
             fin.seekg(0);
             uint8_t hdr_buf[4096]{};
             const size_t hdr_read = min<size_t>(sizeof(hdr_buf), fsz);
-            fin.read((char*)hdr_buf, (streamsize)hdr_read);
+            fin.read(reinterpret_cast<char*>(hdr_buf), static_cast<streamsize>(hdr_read));
             auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(hdr_buf);
             if (dos->e_magic == IMAGE_DOS_SIGNATURE &&
-                (size_t)dos->e_lfanew + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) <= hdr_read) {
+                static_cast<size_t>(dos->e_lfanew) + sizeof(DWORD) + sizeof(IMAGE_FILE_HEADER) <= hdr_read) {
                 auto* nt_sig = reinterpret_cast<DWORD*>(hdr_buf + dos->e_lfanew);
                 if (*nt_sig == IMAGE_NT_SIGNATURE) {
                     const size_t ck_off = pe.checksum_offset();
@@ -290,8 +356,8 @@ int main(int argc, char* argv[]) {
                     bool has_carry = false;
                     while (file_pos < fsz) {
                         const size_t to_read = min<size_t>(chunk.size(), fsz - file_pos);
-                        fin.read((char*)chunk.data(), (streamsize)to_read);
-                        const size_t got = (size_t)fin.gcount();
+                        fin.read(reinterpret_cast<char*>(chunk.data()), static_cast<streamsize>(to_read));
+                        const size_t got = static_cast<size_t>(fin.gcount());
                         if (got == 0)
                             break;
                         for (size_t k = 0; k < 4u; ++k) {
@@ -301,18 +367,19 @@ int main(int argc, char* argv[]) {
                         }
                         size_t idx = 0;
                         if (has_carry) {
-                            uint16_t w = (uint16_t)carry_byte | ((uint16_t)chunk[0] << 8);
+                            uint16_t w = static_cast<uint16_t>(carry_byte) | (static_cast<uint16_t>(chunk[0]) << 8);
                             acc += w;
                             if (acc >> 32)
-                                acc = (acc & 0xFFFFFFFF) + 1;
+                                acc = (acc & 0xFFFFFFFFULL) + 1ULL;
                             has_carry = false;
                             idx = 1;
                         }
                         for (; idx + 1 < got; idx += 2) {
-                            uint16_t w = (uint16_t)chunk[idx] | ((uint16_t)chunk[idx + 1] << 8);
+                            uint16_t w =
+                                static_cast<uint16_t>(chunk[idx]) | (static_cast<uint16_t>(chunk[idx + 1]) << 8);
                             acc += w;
                             if (acc >> 32)
-                                acc = (acc & 0xFFFFFFFF) + 1;
+                                acc = (acc & 0xFFFFFFFFULL) + 1ULL;
                         }
                         if (idx < got) {
                             carry_byte = chunk[idx];
@@ -326,19 +393,19 @@ int main(int argc, char* argv[]) {
                     if (has_carry) {
                         acc += carry_byte;
                         if (acc >> 32)
-                            acc = (acc & 0xFFFFFFFF) + 1;
+                            acc = (acc & 0xFFFFFFFFULL) + 1ULL;
                     }
-                    uint32_t lo = (uint32_t)(acc & 0xFFFF);
-                    uint32_t hi = (uint32_t)(acc >> 16);
+                    uint32_t lo = static_cast<uint32_t>(acc & 0xFFFFu);
+                    uint32_t hi = static_cast<uint32_t>(acc >> 16);
                     uint32_t s16 = lo + hi;
-                    s16 = (s16 & 0xFFFF) + (s16 >> 16);
-                    uint32_t ck = s16 + (uint32_t)fsz;
+                    s16 = (s16 & 0xFFFFu) + (s16 >> 16);
+                    uint32_t ck = s16 + static_cast<uint32_t>(fsz);
                     if (fsz >= ck_off + sizeof(ck)) {
-                        ofstream fout(out_path, ios::binary | ios::in);
+                        ofstream fout(out_fpath, ios::binary | ios::in);
                         if (!fout.is_open())
                             throw runtime_error("Failed to open output file for checksum update: " + out_path);
-                        fout.seekp((streamoff)ck_off);
-                        fout.write((char*)&ck, sizeof(ck));
+                        fout.seekp(static_cast<streamoff>(ck_off));
+                        fout.write(reinterpret_cast<char*>(&ck), sizeof(ck));
                         if (!fout.good())
                             throw runtime_error("Failed to write CheckSum to output file: " + out_path);
                         fout.close();
@@ -351,13 +418,31 @@ int main(int argc, char* argv[]) {
                 fin.close();
             }
         }
+        const auto& sm = obf.summary();
+        log_printf(MSG_INFO "Protection summary:\n");
+        log_printf("    Functions : %u protected, %u skipped (of %u)\n", sm.fns_protected, sm.fns_skipped,
+                   sm.fns_total);
+        log_printf("    Strings   : %u eager, %u lazy (%u ephemeral)\n", sm.enc_strings, sm.lazy_strings,
+                   sm.ephemeral_strings);
+        if (sm.total_imports > 0) {
+            log_printf("    Imports   : %u / %u hidden\n", sm.hidden_imports, sm.total_imports);
+        } else {
+            log_printf("    Imports   : %u hidden\n", sm.hidden_imports);
+        }
+        if (input_had_cfg && !pe.has_cfg())
+            log_printf(MSG_WARN "Control Flow Guard (GUARD_CF) was cleared for relocated code compatibility\n");
+        else if (pe.has_cfg())
+            log_printf("    CFG       : preserved (GUARD_CF active)\n");
+        if (input_had_cet)
+            log_printf("    CET       : %s\n", sm.cet_preserved ? "preserved (CET_COMPAT)" : "cleared");
         log_printf(MSG_SUCCESS "Output : %s\n", out_path.c_str());
     } catch (const exception& e) {
         log_printf(MSG_ERROR "Error  : %s\n", e.what());
+        exit_code = 1;
     }
     const auto t1 = chrono::high_resolution_clock::now();
     const double s = chrono::duration<double>(t1 - t0).count();
     log_printf("\nFinished in %.3f seconds\n", s);
     log_close();
-    return 0;
+    return exit_code;
 }

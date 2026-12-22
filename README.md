@@ -1,21 +1,22 @@
 # ent8
 
-ent8 is a Bin2Bin obfuscator for 64-bit Windows PE software protection (`.exe`, `.dll`, `.sys`), targeting C++, Rust, and Windows kernel/system binaries including `ntoskrnl` and kernel-mode drivers.
+ent8 is a Bin2Bin obfuscator for Windows PE software protection (`.exe`, `.dll`, `.sys`, x64 and x86), targeting C++, Rust, and Windows kernel/system binaries including `ntoskrnl` and kernel-mode drivers.
 
 <img width="2720" height="1530" alt="png" src="https://github.com/user-attachments/assets/b260fdef-db20-4861-89ae-a1dc05662d23" />
 
 
-It operates directly on compiled x64 PE binaries without source code modifications, intermediate representations, or compiler plugins. ent8 reconstructs per-function control flow and dataflow semantics, applies layered binary protections, and writes a standalone protected binary (`<name>.ent8.exe`, or `.ent8.dll` / `.ent8.sys`) while preserving Windows x64 exception unwinding, DLL base relocations, and runtime behavior.
+It operates directly on compiled x64 and x86 PE binaries without source code modifications, intermediate representations, or compiler plugins. ent8 reconstructs per-function control flow and dataflow semantics, applies layered binary protections, and writes a standalone protected binary (`<name>.ent8.exe`, `.ent8.dll`, or `.ent8.sys`) while preserving Windows exception unwinding, DLL base relocations, and runtime behavior.
 
 ## Protections
 
 - Control flow flattening with randomized ARX-multiplicative state encoding, decoy dispatcher states, and basic block shuffling.
-- Register-based bytecode virtualization with randomized per-site opcodes and encrypted bytecode streams.
+- Register-based bytecode virtualization with multi-block intra-VM CFG lifting, randomized per-site opcodes, per-instruction register slot encryption/re-keying, and encrypted bytecode streams.
 - Mixed Boolean-Arithmetic (MBA) rewrites, invertible constant encoding, LEA mangling, and flag-preserving stack expansion.
 - Runtime input-dependent number-theoretic opaque predicates.
-- Recursive-descent anti-disassembly, layered entry-point encryption, static string encryption, and PEB-based import hiding for usermode binaries.
+- Recursive-descent anti-disassembly, layered entry-point encryption, eager and on-demand lazy `.rdata` string encryption (including ephemeral call-scoped wiping), and PEB-based import hiding for usermode binaries.
 - Key-chained multi-window anti-tamper and runtime integrity verification (unarmed on-disk seal cookie, atomic `0->2->1` init guard, pre-OEP TLS callback gate for Rust/TLS binaries, immutable window metadata digest, guaranteed per-function user-mode guards, and `PEB`/`ProcessDebugPort`/`Dr0..Dr3` anti-debug checks).
-- Full PDB symbol support with automatic PDB-less `.pdata` fallback, multi-core streaming compaction for large kernel and system binaries (`ntoskrnl.exe`, `cmd.exe`, `.sys` drivers), `.pdata` / `UNWIND_INFO` preservation, and DLL `.reloc` preservation.
+- Full PDB symbol support with automatic PDB-less `.pdata` (x64) and prologue/call-target (x86) fallback, multi-core streaming compaction for large kernel and system binaries (`ntoskrnl.exe`, `cmd.exe`, `.sys` drivers), `.pdata` / `UNWIND_INFO` preservation, and DLL `.reloc` preservation.
+- Full Unicode (UTF-8 / UTF-16) file path handling, pre-flight output writability checks, double-protection refusal, and non-zero exit codes on all failures.
 
 For full technical details, see [doc/features.md](doc/features.md).
 
@@ -46,7 +47,13 @@ cl /LD /Zi /O2 /Gy /MD module.cpp /Fe:module.dll /link /DEBUG:FULL /OPT:REF /OPT
 ent8.exe module.dll
 ```
 
-Output is written alongside the input as `service.ent8.exe`, `module.ent8.dll`, or `driver.ent8.sys`.
+Output is written alongside the input as `service.ent8.exe`, `module.ent8.dll`, or `driver.ent8.sys`, or to a custom path via `-o <path>` (`--output <path>`). Use `-v` / `--version` or `-h` / `--help` for version and usage info.
+
+32-bit x86 binaries (`cl` from `vcvars32.bat` or `i686-pc-windows-msvc`) are supported with the same command:
+
+```sh
+ent8.exe app32.exe
+```
 
 ### Rust Developers (MSVC Target)
 

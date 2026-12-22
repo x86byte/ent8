@@ -71,14 +71,22 @@ jobs:
           python tests/verify_hardening.py --self-test
           if ($LASTEXITCODE -ne 0) { throw "verify_hardening.py --self-test failed" }
 
-      - name: Verify ent8 CLI banner
+      - name: Verify ent8 CLI banner and error handling
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $exe = "build\bin\${{ matrix.config }}\ent8.exe"
           if (-not (Test-Path $exe)) {
             throw "Missing built binary: $exe"
           }
           & $exe
+          if ($LASTEXITCODE -ne 0) { throw "ent8 banner failed" }
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { throw "ent8 --version failed" }
+          & $exe ci_missing_file_xyz.exe
+          if ($LASTEXITCODE -eq 0) { throw "ent8 returned exit 0 on missing file" }
+          & $exe --seed 123 ci_missing_file_xyz.exe
+          if ($LASTEXITCODE -eq 0) { throw "ent8 unexpectedly accepted removed --seed flag" }
 
       - name: End-to-end smoke test (hello.cpp)
         if: matrix.config == 'Release'

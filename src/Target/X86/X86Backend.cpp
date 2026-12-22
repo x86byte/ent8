@@ -1843,6 +1843,16 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     pe->set_entry_rva(stub_rva);
     last_enc_strings = str_cnt;
     last_hidden_imports = iat_cnt;
+    summary_.fns_total = static_cast<uint32_t>(functions.size());
+    summary_.fns_protected = stat_fns;
+    summary_.fns_virtualized = stat_vm;
+    summary_.fns_skipped = (functions.size() > stat_fns) ? static_cast<uint32_t>(functions.size() - stat_fns) : 0u;
+    summary_.enc_strings = str_cnt;
+    summary_.lazy_strings = 0u;
+    summary_.ephemeral_strings = 0u;
+    summary_.hidden_imports = iat_cnt;
+    summary_.seal_windows = hdr.win_count;
+    summary_.cfg_cleared = (pe && !pe->has_cfg());
     dbg_log(
         "[dbg] x86 summary: fns=%u vm=%u mut=%u opaque=%u desync=%u hl_moved=%u enc_str=%u hidden_iat=%u stub=%zu\n",
         stat_fns, stat_vm, stat_mut, stat_op, stat_desync, moved_hl_count, str_cnt, iat_cnt, sb.size());

@@ -462,6 +462,24 @@ class obfuscator {
         Ent8WindowSeal windows[4];
     };
 
+    struct ProtectionSummary {
+        uint32_t fns_total = 0;
+        uint32_t fns_protected = 0;
+        uint32_t fns_virtualized = 0;
+        uint32_t fns_flattened = 0;
+        uint32_t fns_skipped = 0;
+        uint32_t enc_strings = 0;
+        uint32_t lazy_strings = 0;
+        uint32_t ephemeral_strings = 0;
+        uint32_t hidden_imports = 0;
+        uint32_t total_imports = 0;
+        uint32_t seal_windows = 0;
+        bool cfg_preserved = false;
+        bool cfg_cleared = false;
+        bool cet_preserved = false;
+        bool authenticode_stripped = false;
+    };
+
     explicit obfuscator(PeFile* pe);
     void register_function_table(vector<PdbReader::FuncInfo> syms);
     void run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
@@ -469,6 +487,19 @@ class obfuscator {
     void run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
                  bool patch_ep);
     uint32_t get_added_size();
+
+    const ProtectionSummary& summary() const { return summary_; }
+
+    void test_encrypt_str(uint8_t* dst, const uint8_t* src, uint32_t len, uint8_t mode, uint32_t key0,
+                          uint32_t key1) const {
+        encrypt_str_bytes(dst, src, len, mode, key0, key1);
+    }
+
+    void test_decrypt_str(uint8_t* dst, const uint8_t* src, uint32_t len, uint8_t mode, uint32_t key0,
+                          uint32_t key1) const {
+        decrypt_str_bytes(dst, src, len, mode, key0, key1);
+    }
+
     vector<instruction_t> disassemble_blob(const uint8_t* buf, uint32_t len);
     static int alloc_inst_id();
     static DecodedInsn* alloc_decoded();
@@ -513,6 +544,7 @@ class obfuscator {
     uint32_t last_lazy_strings = 0;
     uint32_t last_ephemeral_strings = 0;
     uint32_t last_hidden_imports = 0;
+    ProtectionSummary summary_{};
     uint32_t ndata_seal_rva_ = 0;
     uint32_t lazy_pool_start_ = 0;
     uint32_t lazy_helper_rva_ = 0;

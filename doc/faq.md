@@ -2,15 +2,15 @@
 
 ## What does ent8 do?
 
-ent8 is a Bin2Bin obfuscator for 64-bit Windows PE binaries (`.exe`, `.dll`, `.sys`). It transforms compiled x64 machine code directly without requiring source code changes and writes `<name>.ent8.exe` (or `.ent8.dll` / `.ent8.sys`) alongside the input file.
+ent8 is a Bin2Bin obfuscator for Windows PE binaries (`.exe`, `.dll`, `.sys`). It transforms compiled x64 and x86 machine code directly without requiring source code changes and writes `<name>.ent8.exe` (or `.ent8.dll` / `.ent8.sys`) alongside the input file (or to `-o <path>`).
 
 ## What architectures and formats are supported?
 
-64-bit Windows PE executables (`.exe`), dynamic-link libraries (`.dll`), and kernel-mode drivers (`.sys`). 32-bit PE binaries and managed .NET assemblies are not supported.
+64-bit (PE32+ / x64) and 32-bit (PE32 / x86) Windows executables (`.exe`), dynamic-link libraries (`.dll`), and kernel-mode drivers (`.sys`). Managed .NET assemblies are not supported.
 
 ## Do I need a PDB file?
 
-A matching `.pdb` file is recommended because it provides complete function names (including Rust crate vs. stdlib classification) and leaf-function boundaries. If no `.pdb` file is present, ent8 automatically falls back to enumerating non-leaf functions from the PE `.pdata` (`IMAGE_DIRECTORY_ENTRY_EXCEPTION`) table.
+A matching `.pdb` file is recommended because it provides complete function names (including Rust crate vs. stdlib classification) and leaf-function boundaries. If no `.pdb` file is present, x64 targets automatically fall back to enumerating non-leaf functions from `.pdata` (`IMAGE_DIRECTORY_ENTRY_EXCEPTION`) plus call-discovered leaf functions, and x86 targets fall back to prologue/call-target discovery.
 
 ## Does ent8 support Rust binaries?
 

@@ -255,17 +255,9 @@ int wmain(int argc, wchar_t* argv[]) {
             pe.reserve_buffer(static_cast<uint32_t>(total_reserve));
 
         auto make_unique_sec_name = [&](const vector<string>& taken) -> string {
-            static constexpr char kAlpha[] = "abcdefghijklmnopqrstuvwxyz0123456789";
-            for (int attempt = 0; attempt < 256; ++attempt) {
-                const int n = 4 + static_cast<int>(ent8_rand32() % 4u);
-                string nm = ".";
-                nm.push_back(static_cast<char>('a' + (ent8_rand32() % 26u)));
-                for (int i = 1; i < n; ++i)
-                    nm.push_back(kAlpha[ent8_rand32() % (sizeof(kAlpha) - 1u)]);
-                if (nm == ".text" || nm == ".data" || nm == ".rdata" || nm == ".idata" || nm == ".pdata" ||
-                    nm == ".reloc" || nm == ".rsrc" || nm == ".bss" || nm == ".tls" || nm == ".xdata" ||
-                    nm == ".ndata" || nm == ".rsdata" || nm == ".textx")
-                    continue;
+            for (int idx = 0; idx < 1000; ++idx) {
+                // ".ent8"
+                string nm = ".ent8" + to_string(idx);
                 bool dup = false;
                 for (const auto& t : taken) {
                     if (t == nm) {

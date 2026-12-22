@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-#include "ent8/Support/ent8_Macros.hpp"
+#include "ent8/Support/Ent8Macros.hpp"
 #include <array>
 #include <cstdint>
 #include <cstdio>

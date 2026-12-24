@@ -2970,110 +2970,112 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                 continue;
                             }
                         }
-                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_PUSH && OBF_GATE(3)) {
+                        const uint32_t m_gate =
+                            (is_loop_ins && ii->loop_depth >= 2 && config_.profile != ProtectionProfile::Max) ? 4u : 2u;
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_PUSH && OBF_GATE(m_gate + 1u)) {
                             if (mangle_push(func, ins)) {
                                 ++cnt_push_expand;
                                 continue;
                             }
                         }
-                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_POP && OBF_GATE(3)) {
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_POP && OBF_GATE(m_gate + 1u)) {
                             if (mangle_pop(func, ins)) {
                                 ++cnt_pop_expand;
                                 continue;
                             }
                         }
-                        if (func->movobf && mnem == ZYDIS_MNEMONIC_MOV && OBF_GATE(2)) {
+                        if (func->movobf && mnem == ZYDIS_MNEMONIC_MOV && OBF_GATE(m_gate)) {
                             if (mangle_mov(func, ins)) {
                                 ++cnt_mov;
                                 continue;
                             }
                         }
-                        if (func->leaobf && mnem == ZYDIS_MNEMONIC_LEA && OBF_GATE(2)) {
+                        if (func->leaobf && mnem == ZYDIS_MNEMONIC_LEA && OBF_GATE(m_gate)) {
                             if (mangle_lea(func, ins)) {
                                 ++cnt_lea;
                                 continue;
                             }
                         }
                         if (func->mutateobf && mnem == ZYDIS_MNEMONIC_ADD) {
-                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(m_gate)) {
                                 if (mba_mutate_add(func, ins)) {
                                     ++cnt_mba_ops;
                                     continue;
                                 }
                             }
-                            if (OBF_GATE(2) && mangle_add(func, ins)) {
+                            if (OBF_GATE(m_gate) && mangle_add(func, ins)) {
                                 ++cnt_add;
                                 continue;
                             }
                         }
                         if (func->mutateobf && mnem == ZYDIS_MNEMONIC_SUB) {
-                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(m_gate)) {
                                 if (mba_mutate_sub(func, ins)) {
                                     ++cnt_mba_ops;
                                     continue;
                                 }
                             }
-                            if (OBF_GATE(2) && mangle_sub(func, ins)) {
+                            if (OBF_GATE(m_gate) && mangle_sub(func, ins)) {
                                 ++cnt_sub;
                                 continue;
                             }
                         }
                         if (func->mutateobf && mnem == ZYDIS_MNEMONIC_XOR) {
-                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(m_gate)) {
                                 if (mba_mutate_xor(func, ins)) {
                                     ++cnt_mba_ops;
                                     continue;
                                 }
                             }
-                            if (OBF_GATE(2) && mangle_xor(func, ins)) {
+                            if (OBF_GATE(m_gate) && mangle_xor(func, ins)) {
                                 ++cnt_xor;
                                 continue;
                             }
                         }
                         if (func->mutateobf && mnem == ZYDIS_MNEMONIC_AND) {
-                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(m_gate)) {
                                 if (mba_mutate_and(func, ins)) {
                                     ++cnt_mba_ops;
                                     continue;
                                 }
                             }
-                            if (OBF_GATE(2) && mangle_and(func, ins)) {
+                            if (OBF_GATE(m_gate) && mangle_and(func, ins)) {
                                 ++cnt_and;
                                 continue;
                             }
                         }
                         if (func->mutateobf && mnem == ZYDIS_MNEMONIC_OR) {
-                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(2)) {
+                            if (ins->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(m_gate)) {
                                 if (mba_mutate_or(func, ins)) {
                                     ++cnt_mba_ops;
                                     continue;
                                 }
                             }
-                            if (OBF_GATE(2) && mangle_or(func, ins)) {
+                            if (OBF_GATE(m_gate) && mangle_or(func, ins)) {
                                 ++cnt_or;
                                 continue;
                             }
                         }
-                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_IMUL && OBF_GATE(2)) {
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_IMUL && OBF_GATE(m_gate)) {
                             if (mba_mutate_imul(func, ins)) {
                                 ++cnt_mba_ops;
                                 continue;
                             }
                         }
-                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_NEG && OBF_GATE(2)) {
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_NEG && OBF_GATE(m_gate)) {
                             if (mangle_neg(func, ins)) {
                                 ++cnt_neg;
                                 continue;
                             }
                         }
-                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_NOT && OBF_GATE(2)) {
+                        if (func->mutateobf && mnem == ZYDIS_MNEMONIC_NOT && OBF_GATE(m_gate)) {
                             if (mangle_not(func, ins)) {
                                 ++cnt_not;
                                 continue;
                             }
                         }
                         if (func->mutateobf && (mnem == ZYDIS_MNEMONIC_INC || mnem == ZYDIS_MNEMONIC_DEC) &&
-                            OBF_GATE(2)) {
+                            OBF_GATE(m_gate)) {
                             if (mangle_incdec(func, ins)) {
                                 ++cnt_incdec;
                                 continue;

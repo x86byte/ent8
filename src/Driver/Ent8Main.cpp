@@ -119,15 +119,23 @@ static void print_usage() {
     println("  -h, --help                Show this help message\n");
 }
 
+static string path_to_utf8(const fs::path& p) {
+#ifdef _WIN32
+    return ent8_wide_to_utf8(p.wstring());
+#else
+    return p.string();
+#endif
+}
+
 static bool probe_output_writable(const fs::path& out_path, string& err_out) {
-    const fs::path parent = out_path.has_parent_path() ? out_path.parent_path() : fs::path(L".");
+    const fs::path parent = out_path.has_parent_path() ? out_path.parent_path() : fs::path(".");
     error_code ec;
     if (!fs::exists(parent, ec) || ec) {
-        err_out = "Output directory does not exist: " + ent8_wide_to_utf8(parent.wstring());
+        err_out = "Output directory does not exist: " + path_to_utf8(parent);
         return false;
     }
     if (!fs::is_directory(parent, ec) || ec) {
-        err_out = "Output parent path is not a directory: " + ent8_wide_to_utf8(parent.wstring());
+        err_out = "Output parent path is not a directory: " + path_to_utf8(parent);
         return false;
     }
     if (fs::exists(out_path, ec) && !ec) {
@@ -253,7 +261,6 @@ int main(int argc, char* argv[]) {
                 prot_cfg.profile = obfuscator::ProtectionProfile::Balanced;
             } else if (profile_name == "max") {
                 prot_cfg.profile = obfuscator::ProtectionProfile::Max;
-                prot_cfg.skip_hot_loops = false;
             } else {
                 println(MSG_ERR_FATAL "Invalid profile '%s' (expected light, balanced, or max)", profile_name.c_str());
                 return 1;
@@ -297,10 +304,17 @@ int main(int argc, char* argv[]) {
         const fs::path in_fpath = ent8_path_from_utf8(binary_path);
         fs::path out_fpath;
         if (output_path_override.empty()) {
+#ifdef _WIN32
             const wstring ext = in_fpath.extension().wstring();
             fs::path stem_path = in_fpath;
             stem_path.replace_extension();
             out_fpath = fs::path(stem_path.wstring() + L".ent8" + ext);
+#else
+            const string ext = in_fpath.extension().string();
+            fs::path stem_path = in_fpath;
+            stem_path.replace_extension();
+            out_fpath = fs::path(stem_path.string() + ".ent8" + ext);
+#endif
         } else {
             out_fpath = ent8_path_from_utf8(output_path_override);
         }
@@ -309,7 +323,7 @@ int main(int argc, char* argv[]) {
         const fs::path out_canon = fs::weakly_canonical(out_fpath, canon_ec);
         if (!canon_ec && in_canon == out_canon)
             throw runtime_error("Output path must differ from input path (refusing in-place overwrite)");
-        const string out_path = ent8_wide_to_utf8(out_fpath.wstring());
+        const string out_path = path_to_utf8(out_fpath);
 
         PeFile pe(binary_path);
         if (pe.arch() != PeArch::X64 && pe.arch() != PeArch::X86)
@@ -345,9 +359,9 @@ int main(int argc, char* argv[]) {
 
         auto* orig_txt = pe.section(".text");
         const uint32_t orig_txt_sz = orig_txt ? max(orig_txt->Misc.VirtualSize, orig_txt->SizeOfRawData) : 0u;
-        const uint64_t scaled_textx = static_cast<uint64_t>(orig_txt_sz) * 6u + 4u * 1024u * 1024u;
+        const uint64_t scaled_textx = static_cast<uint64_t>(orig_txt_sz) * 6u + 2u * 1024u * 1024u;
         uint32_t textx_sz = PeFile::align_up(
-            static_cast<uint32_t>(max<uint64_t>(8u * 1024u * 1024u, min<uint64_t>(128u * 1024u * 1024u, scaled_textx))),
+            static_cast<uint32_t>(max<uint64_t>(2u * 1024u * 1024u, min<uint64_t>(128u * 1024u * 1024u, scaled_textx))),
             0x10000u);
 
         const uint64_t tramp_reserve = static_cast<uint64_t>(n_fns64) * (pe.is_x86() ? 4u : 8u) + 0x2000u;

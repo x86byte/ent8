@@ -121,7 +121,6 @@ class MainWindow : public QMainWindow {
     QLabel* ovName_ = nullptr;
     QLabel* ovPath_ = nullptr;
     QLabel* ovLang_ = nullptr;
-    QLabel* ovLangDetail_ = nullptr;
     QLabel* ovArchType_ = nullptr;
     QLabel* ovEp_ = nullptr;
     QLabel* ovSize_ = nullptr;

@@ -119,10 +119,12 @@ namespace {
             wipeDetail = "TLS EXE wipes EP shares; keeps runtime state";
         }
 
-        const QString sigState = (rep.valid && rep.hasSignature) ? "STRIP" : "NONE";
+        const QString sigState = (rep.valid && rep.hasSignature) ? "STRIP" : "N/A";
         const QColor sigColor = (rep.valid && rep.hasSignature) ? cWarn : cOff;
-        const QString sigDetail = (rep.valid && rep.hasSignature) ? "Existing Authenticode removed; re-sign after build"
-                                                                  : "Target has no Authenticode signature";
+        const QString sigDetail = (rep.valid && rep.hasSignature)
+                                      ? "Target is signed; ent8 removes the invalidated Authenticode signature so you "
+                                        "can re-sign after protection."
+                                      : "Target has no Authenticode signature. ent8 does not sign binaries.";
 
         const QString mbDetail =
             isLight ? "Disabled in light profile"
@@ -145,7 +147,7 @@ namespace {
             {"Flow Flatten", isLight ? "OFF" : "ON", isLight ? cOff : cOn, cffDetail},
             {"Hot Loops", isMax ? "ON" : "SKIP", isMax ? cOn : cWarn, loopDetail},
             {"Debug Strip", "ON", cOn, "Removes CodeView/PDB path; preserves CET metadata"},
-            {"Authenticode", sigState, sigColor, sigDetail},
+            {"Signature", sigState, sigColor, sigDetail},
             {"Sections", "ON", cOn, ".ent80 / .ent81 / .ent82 with randomized slack"},
             {"Random / I/O", "ON", cOn, "BCryptGenRandom seed, atomic save, self-overwrite refusal"},
         };
@@ -285,7 +287,6 @@ void MainWindow::applyTheme() {
         QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; }
         QLabel#statCaption { color: #969696; font-size: 10px; font-weight: 600; }
         QLabel#statValue { color: #EAEAEA; font-size: 12px; font-family: "Consolas", "Courier New", monospace; }
-        QLabel#langBadge { background: #1E3A52; color: #9CDCFE; border: 1px solid #2D5D82; padding: 3px 8px; font-weight: 600; font-family: "Consolas", "Courier New", monospace; }
         QLabel#headerBadge { background: #1E1E1E; color: #CCCCCC; border: 1px solid #3E3E42; padding: 3px 8px; font-size: 11px; font-family: "Consolas", "Courier New", monospace; }
         QLabel#warnBanner { background: #3A300D; color: #E2C062; border: 1px solid #6E5A1A; padding: 5px 8px; }
         QPlainTextEdit { background: #1A1A1A; font-family: "Consolas", "Courier New", monospace; font-size: 11px; }
@@ -607,18 +608,6 @@ QWidget* MainWindow::buildOverviewView() {
     textCol->addWidget(ovName_);
     textCol->addWidget(ovPath_);
     headRow->addLayout(textCol, 1);
-
-    auto* langCol = new QVBoxLayout();
-    langCol->setSpacing(2);
-    ovLang_ = new QLabel("-", topCard);
-    ovLang_->setObjectName("langBadge");
-    ovLang_->setAlignment(Qt::AlignCenter);
-    ovLangDetail_ = new QLabel("", topCard);
-    ovLangDetail_->setStyleSheet("color: #969696; font-size: 10px;");
-    ovLangDetail_->setAlignment(Qt::AlignRight);
-    langCol->addWidget(ovLang_, 0, Qt::AlignRight);
-    langCol->addWidget(ovLangDetail_);
-    headRow->addLayout(langCol);
     topLay->addLayout(headRow);
 
     auto* grid = new QGridLayout();
@@ -626,18 +615,20 @@ QWidget* MainWindow::buildOverviewView() {
     grid->setVerticalSpacing(3);
     grid->addWidget(makeCardStat(topCard, "ARCH / TYPE", ovArchType_), 0, 0);
     grid->addWidget(ovArchType_, 1, 0);
-    grid->addWidget(makeCardStat(topCard, "ENTRY POINT RVA", ovEp_), 0, 1);
-    grid->addWidget(ovEp_, 1, 1);
-    grid->addWidget(makeCardStat(topCard, "FILE / IMAGE SIZE", ovSize_), 0, 2);
-    grid->addWidget(ovSize_, 1, 2);
-    grid->addWidget(makeCardStat(topCard, "IMPORTS", ovImports_), 0, 3);
-    grid->addWidget(ovImports_, 1, 3);
+    grid->addWidget(makeCardStat(topCard, "TOOLCHAIN", ovLang_), 0, 1);
+    grid->addWidget(ovLang_, 1, 1);
+    grid->addWidget(makeCardStat(topCard, "ENTRY POINT RVA", ovEp_), 0, 2);
+    grid->addWidget(ovEp_, 1, 2);
+    grid->addWidget(makeCardStat(topCard, "FILE / IMAGE SIZE", ovSize_), 0, 3);
+    grid->addWidget(ovSize_, 1, 3);
     grid->addWidget(makeCardStat(topCard, "FUNCTIONS (.PDATA)", ovFuncs_), 2, 0);
     grid->addWidget(ovFuncs_, 3, 0);
-    grid->addWidget(makeCardStat(topCard, "PDB SYMBOLS", ovPdb_), 2, 1);
-    grid->addWidget(ovPdb_, 3, 1);
-    grid->addWidget(makeCardStat(topCard, "PE FLAGS", ovFlags_), 2, 2, 1, 2);
-    grid->addWidget(ovFlags_, 3, 2, 1, 2);
+    grid->addWidget(makeCardStat(topCard, "IMPORTS", ovImports_), 2, 1);
+    grid->addWidget(ovImports_, 3, 1);
+    grid->addWidget(makeCardStat(topCard, "PDB SYMBOLS", ovPdb_), 2, 2);
+    grid->addWidget(ovPdb_, 3, 2);
+    grid->addWidget(makeCardStat(topCard, "PE FLAGS", ovFlags_), 2, 3);
+    grid->addWidget(ovFlags_, 3, 3);
     topLay->addLayout(grid);
 
     ovWarn_ = new QLabel("", topCard);
@@ -1019,7 +1010,7 @@ void MainWindow::populateReport(const PeReport& rep) {
     ovName_->setText(fi.fileName());
     ovPath_->setText(rep.filePath);
     ovLang_->setText(rep.detectedLanguage);
-    ovLangDetail_->setText(rep.detectionDetail);
+    ovLang_->setToolTip(rep.detectionDetail);
     ovArchType_->setText(QString("%1 / %2 (%3)").arg(rep.arch, rep.fileType, rep.subsystem));
     ovEp_->setText(QString("0x%1").arg(rep.entryPointRva, 8, 16, QChar('0')).toUpper());
     ovSize_->setText(QString("%1 / %2").arg(fmtBytes(rep.fileSize), fmtBytes(rep.sizeOfImage)));

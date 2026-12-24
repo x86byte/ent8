@@ -795,9 +795,23 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     auto fnv1a_span = [&](const uint8_t* p, size_t n) -> uint32_t { return keyed_hash_span(p, n); };
     auto mix32_hdr = [&](uint32_t& h, uint32_t v) { keyed_mix32(h, v); };
 
-    // Break verbatim TimeDateStamp correlation with the original PE on user-mode images.
-    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE)
+    // Break verbatim TimeDateStamp correlation with the original PE and rename .00cfg to .ent83+ watermark.
+    const char* cfg_sec_name = ".00cfg";
+    char cfg_buf[8]{};
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
         const_cast<IMAGE_FILE_HEADER&>(nt->FileHeader).TimeDateStamp = (ent8_rand32() | 1u);
+        if (auto* cfg_s = pe->section(".00cfg")) {
+            for (int ci = 3; ci <= 9; ++ci) {
+                snprintf(cfg_buf, sizeof(cfg_buf), ".ent8%d", ci);
+                if (!pe->section(cfg_buf)) {
+                    memset(cfg_s->Name, 0, sizeof(cfg_s->Name));
+                    memcpy(cfg_s->Name, cfg_buf, strlen(cfg_buf));
+                    cfg_sec_name = cfg_buf;
+                    break;
+                }
+            }
+        }
+    }
 
     uint32_t real_hdr_hash = seal_hash_basis_;
     // Hash full DOS header [0x00..e_lfanew) and immutable NT/OptionalHeader64 DWORDs [0x04..0x88)
@@ -1155,7 +1169,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     vector<SpanEntry> rd_spans;
     uint32_t rd_mf_rva = 0u, rd_mf_cnt = 0u, rd_mf_meta = seal_hash_basis_, rd_mf_fnv = seal_hash_basis_;
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && sec_textx) {
-        for (const char* sec_nm : {".rdata", ".pdata", ".00cfg"}) {
+        for (const char* sec_nm : {".rdata", ".pdata", cfg_sec_name}) {
             if (auto* rd_s = pe->section(sec_nm)) {
                 if ((rd_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u && rd_s->VirtualAddress < buf_sz64) {
                     const uint32_t rd_start = rd_s->VirtualAddress;

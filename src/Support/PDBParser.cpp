@@ -134,8 +134,23 @@ static size_t discover_pdbless_leaf_functions(PeFile* pe, vector<PdbReader::Func
     ZydisDecodedInstruction ins{};
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
 
-    vector<uint32_t> cand_offs;
     const uint32_t txt_len = txt_end - txt_start;
+    auto follow_e9_thunk = [&](uint32_t off) -> uint32_t {
+        uint32_t cur_off = off;
+        for (int hop = 0; hop < 2; ++hop) {
+            if (cur_off + 5u > txt_len || raw[txt_start + cur_off] != 0xE9u)
+                break;
+            int32_t rel = 0;
+            memcpy(&rel, raw + txt_start + cur_off + 1u, sizeof(rel));
+            const int64_t next_off = static_cast<int64_t>(cur_off) + 5 + rel;
+            if (next_off < 0 || next_off >= static_cast<int64_t>(txt_len))
+                break;
+            cur_off = static_cast<uint32_t>(next_off);
+        }
+        return cur_off;
+    };
+
+    vector<uint32_t> cand_offs;
     for (const auto& fn : functions) {
         if (fn.offset >= txt_len || fn.code_size == 0u)
             continue;
@@ -144,11 +159,11 @@ static size_t discover_pdbless_leaf_functions(PeFile* pe, vector<PdbReader::Func
         while (cur < end) {
             if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, raw + txt_start + cur, end - cur, &ins, ops)))
                 break;
-            if (ins.mnemonic == ZYDIS_MNEMONIC_CALL && ins.operand_count >= 1 &&
+            if ((ins.mnemonic == ZYDIS_MNEMONIC_CALL || ins.mnemonic == ZYDIS_MNEMONIC_JMP) && ins.operand_count >= 1 &&
                 ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative) {
                 const int64_t tgt_off = (int64_t)cur + ins.length + ops[0].imm.value.s;
                 if (tgt_off >= 0 && tgt_off < (int64_t)txt_len) {
-                    const uint32_t to = (uint32_t)tgt_off;
+                    const uint32_t to = follow_e9_thunk((uint32_t)tgt_off);
                     if (!in_existing(to)) {
                         const uint8_t prev = (to > 0u) ? raw[txt_start + to - 1u] : 0xCCu;
                         if (((txt_start + to) & 0xFu) == 0u || prev == 0xCCu || prev == 0x90u || prev == 0xC3u)
@@ -189,8 +204,12 @@ static size_t discover_pdbless_leaf_functions(PeFile* pe, vector<PdbReader::Func
             if (ins.mnemonic == ZYDIS_MNEMONIC_CALL || ins.mnemonic == ZYDIS_MNEMONIC_PUSH ||
                 ins.mnemonic == ZYDIS_MNEMONIC_POP || ins.mnemonic == ZYDIS_MNEMONIC_INT3)
                 break;
+            const bool is_rip_tail_jmp =
+                (ins.mnemonic == ZYDIS_MNEMONIC_JMP && ins.operand_count >= 1 &&
+                 ops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && ops[0].mem.base == ZYDIS_REGISTER_RIP &&
+                 ops[0].mem.index == ZYDIS_REGISTER_NONE);
             if (ins.mnemonic == ZYDIS_MNEMONIC_JMP && ins.operand_count >= 1 &&
-                ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                ops[0].type != ZYDIS_OPERAND_TYPE_IMMEDIATE && !is_rip_tail_jmp)
                 break;
             if ((ins.mnemonic == ZYDIS_MNEMONIC_JMP || ins.meta.category == ZYDIS_CATEGORY_COND_BR) &&
                 ins.operand_count >= 1 && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative) {

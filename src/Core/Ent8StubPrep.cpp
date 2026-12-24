@@ -1,0 +1,814 @@
+/* ###
+ * IP: ent8
+ * Copyright (c) 2026 x86byte
+ *
+ * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
+ * You may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.gnu.org/licenses/agpl-3.0.html
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#include "Ent8StubInternal.hpp"
+#include "ent8/Support/Ent8Macros.hpp"
+#include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <unordered_set>
+
+using namespace std;
+
+namespace ent8_stub {
+
+    void mark_section_rw_for_init(PIMAGE_SECTION_HEADER sec_hdr, vector<pair<uint32_t, uint32_t>>& ro_restore_ranges) {
+        if (!sec_hdr)
+            return;
+        if ((sec_hdr->Characteristics & IMAGE_SCN_MEM_WRITE) == 0u) {
+            if ((sec_hdr->Characteristics & IMAGE_SCN_MEM_EXECUTE) == 0u) {
+                const uint32_t rva = sec_hdr->VirtualAddress;
+                const uint32_t sz = sec_hdr->Misc.VirtualSize ? sec_hdr->Misc.VirtualSize : sec_hdr->SizeOfRawData;
+                if (rva && sz) {
+                    bool seen = false;
+                    for (const auto& r : ro_restore_ranges) {
+                        if (r.first == rva) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen)
+                        ro_restore_ranges.emplace_back(rva, sz);
+                }
+            }
+            sec_hdr->Characteristics |= IMAGE_SCN_MEM_WRITE;
+        }
+    }
+
+    uint32_t hide_sensitive_imports(PeFile* pe, uint8_t* buf, uint64_t buf_sz64, PIMAGE_OPTIONAL_HEADER64 opt,
+                                    const function<uint32_t(const char*)>& keyed_hash_cstr,
+                                    vector<HiddenIatEntry>& hidden_iats,
+                                    vector<pair<uint32_t, uint32_t>>& ro_restore_ranges) {
+        auto is_non_forwarded_core_export = [](const char* api_name) -> bool {
+#ifdef _WIN32
+            static const char* const kCoreMods[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll"};
+            for (const char* mname : kCoreMods) {
+                HMODULE hm = GetModuleHandleA(mname);
+                if (!hm)
+                    continue;
+                auto* base = reinterpret_cast<const uint8_t*>(hm);
+                auto* dos_h = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+                if (dos_h->e_magic != IMAGE_DOS_SIGNATURE || dos_h->e_lfanew <= 0)
+                    continue;
+                auto* nt_h = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos_h->e_lfanew);
+                if (nt_h->Signature != IMAGE_NT_SIGNATURE ||
+                    nt_h->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT)
+                    continue;
+                const auto& exp_dd = nt_h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+                if (!exp_dd.VirtualAddress || !exp_dd.Size)
+                    continue;
+                auto* ed = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + exp_dd.VirtualAddress);
+                const auto* names = reinterpret_cast<const uint32_t*>(base + ed->AddressOfNames);
+                const auto* ords = reinterpret_cast<const uint16_t*>(base + ed->AddressOfNameOrdinals);
+                const auto* funcs = reinterpret_cast<const uint32_t*>(base + ed->AddressOfFunctions);
+                for (DWORD ni = 0; ni < ed->NumberOfNames; ++ni) {
+                    const char* en = reinterpret_cast<const char*>(base + names[ni]);
+                    if (strcmp(en, api_name) == 0) {
+                        const uint32_t frva = funcs[ords[ni]];
+                        if (frva >= exp_dd.VirtualAddress && frva < exp_dd.VirtualAddress + exp_dd.Size)
+                            break; // forwarded in this DLL; keep searching other core DLLs
+                        return frva != 0u;
+                    }
+                }
+            }
+            return false;
+#else
+            // On non-Windows hosts we cannot inspect live kernel32/kernelbase/ntdll export tables.
+            // Exclude the 8 APIs known to be forwarded-only across Windows 11 core DLLs; the
+            // runtime PEB walker skips forwarded entries and resolves direct exports across all 3 DLLs.
+            static const char* const kForwardedOnly[] = {
+                "HeapAlloc",
+                "HeapReAlloc",
+                "HeapSize",
+                "InitializeCriticalSection",
+                "EnterCriticalSection",
+                "LeaveCriticalSection",
+                "DeleteCriticalSection",
+                "InitializeSListHead",
+            };
+            for (const char* fw : kForwardedOnly) {
+                if (strcmp(api_name, fw) == 0)
+                    return false;
+            }
+            return true;
+#endif
+        };
+        uint32_t total_imp_count = 0u;
+        if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT &&
+            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress != 0) {
+            const uint32_t imp_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            const uint32_t imp_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
+            const uint64_t imp_end = (imp_sz > 0) ? min<uint64_t>(buf_sz64, (uint64_t)imp_rva + imp_sz) : buf_sz64;
+            for (uint64_t doff = imp_rva; doff + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= imp_end;
+                 doff += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+                auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(buf + doff);
+                if (desc->Name == 0 && desc->FirstThunk == 0)
+                    break;
+                if (desc->Name == 0 || desc->Name >= buf_sz64)
+                    continue;
+                const char* dll_name = reinterpret_cast<const char*>(buf + desc->Name);
+                const size_t dll_max = (size_t)(buf_sz64 - desc->Name);
+                if (strnlen(dll_name, dll_max) == dll_max)
+                    continue;
+                uint32_t ilt_rva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
+                uint32_t iat_rva = desc->FirstThunk;
+                if (!ilt_rva || !iat_rva || (uint64_t)ilt_rva >= buf_sz64 || (uint64_t)iat_rva >= buf_sz64)
+                    continue;
+                auto* ilt = reinterpret_cast<uint64_t*>(buf + ilt_rva);
+                const size_t max_thunks = min<size_t>((size_t)((buf_sz64 - ilt_rva) / sizeof(uint64_t)),
+                                                      (size_t)((buf_sz64 - iat_rva) / sizeof(uint64_t)));
+                for (size_t ti = 0; ti < max_thunks && ilt[ti] != 0; ++ti)
+                    ++total_imp_count;
+                const bool is_target_dll =
+                    (_stricmp(dll_name, "KERNEL32.dll") == 0) || (_stricmp(dll_name, "KERNELBASE.dll") == 0) ||
+                    (_stricmp(dll_name, "ntdll.dll") == 0) || (_strnicmp(dll_name, "api-ms-win-core-", 16) == 0);
+                if (!is_target_dll)
+                    continue;
+                static const char* const kSensitiveApis[] = {"IsDebuggerPresent",
+                                                             "CheckRemoteDebuggerPresent",
+                                                             "GetProcAddress",
+                                                             "LoadLibraryA",
+                                                             "LoadLibraryW",
+                                                             "LoadLibraryExA",
+                                                             "LoadLibraryExW",
+                                                             "VirtualProtect",
+                                                             "VirtualAlloc",
+                                                             "VirtualFree",
+                                                             "VirtualQuery",
+                                                             "ReadProcessMemory",
+                                                             "WriteProcessMemory",
+                                                             "OutputDebugStringA",
+                                                             "OutputDebugStringW",
+                                                             "DebugBreak",
+                                                             "GetModuleHandleA",
+                                                             "GetModuleHandleW",
+                                                             "GetModuleFileNameA",
+                                                             "GetModuleFileNameW",
+                                                             "CreateFileA",
+                                                             "CreateFileW",
+                                                             "ReadFile",
+                                                             "WriteFile",
+                                                             "CopyFileW",
+                                                             "MoveFileExW",
+                                                             "DeleteFileW",
+                                                             "FindFirstFileW",
+                                                             "FindFirstFileExW",
+                                                             "FindNextFileW",
+                                                             "FindClose",
+                                                             "GetFullPathNameW",
+                                                             "GetFileAttributesW",
+                                                             "GetFileInformationByHandleEx",
+                                                             "GetDiskFreeSpaceExW",
+                                                             "CreateHardLinkW",
+                                                             "CreateSymbolicLinkW",
+                                                             "DeviceIoControl",
+                                                             "CloseHandle",
+                                                             "DuplicateHandle",
+                                                             "GetCommandLineA",
+                                                             "GetCommandLineW",
+                                                             "GetEnvironmentVariableA",
+                                                             "GetEnvironmentVariableW",
+                                                             "GetWindowsDirectoryW",
+                                                             "GetSystemDirectoryW",
+                                                             "GetLocalTime",
+                                                             "GetSystemTime",
+                                                             "SetLocalTime",
+                                                             "FileTimeToSystemTime",
+                                                             "SystemTimeToFileTime",
+                                                             "GetDateFormatW",
+                                                             "GetTimeFormatW",
+                                                             "QueryPerformanceCounter",
+                                                             "GetTickCount64",
+                                                             "GetTickCount",
+                                                             "GetCurrentProcessId",
+                                                             "GetCurrentThreadId",
+                                                             "GetCurrentProcess",
+                                                             "OpenThread",
+                                                             "OpenProcess",
+                                                             "GetSystemInfo",
+                                                             "GetSystemTimeAsFileTime",
+                                                             "IsProcessorFeaturePresent",
+                                                             "MultiByteToWideChar",
+                                                             "WideCharToMultiByte",
+                                                             "CompareStringOrdinal",
+                                                             "GetStdHandle",
+                                                             "GetFileType",
+                                                             "GetModuleHandleExW",
+                                                             "GetModuleHandleExA",
+                                                             "GetProcessHeap",
+                                                             "HeapAlloc",
+                                                             "HeapReAlloc",
+                                                             "HeapFree",
+                                                             "HeapSize",
+                                                             "HeapSetInformation",
+                                                             "GlobalAlloc",
+                                                             "GlobalFree",
+                                                             "LocalFree",
+                                                             "SetLastError",
+                                                             "GetLastError",
+                                                             "SetErrorMode",
+                                                             "SetUnhandledExceptionFilter",
+                                                             "UnhandledExceptionFilter",
+                                                             "GetEnvironmentStringsW",
+                                                             "FreeEnvironmentStringsW",
+                                                             "GetConsoleMode",
+                                                             "GetConsoleOutputCP",
+                                                             "GetConsoleWindow",
+                                                             "GetConsoleTitleW",
+                                                             "SetConsoleTitleW",
+                                                             "SetConsoleCursorPosition",
+                                                             "SetConsoleTextAttribute",
+                                                             "ScrollConsoleScreenBufferW",
+                                                             "FillConsoleOutputAttribute",
+                                                             "ReadConsoleW",
+                                                             "WriteConsoleW",
+                                                             "GetACP",
+                                                             "GetCPInfo",
+                                                             "GetLocaleInfoW",
+                                                             "FormatMessageW",
+                                                             "GetThreadLocale",
+                                                             "RegOpenKeyExW",
+                                                             "RegQueryValueExW",
+                                                             "RegGetValueW",
+                                                             "RegEnumKeyExW",
+                                                             "RegDeleteKeyExW",
+                                                             "RegCloseKey",
+                                                             "InitializeCriticalSection",
+                                                             "EnterCriticalSection",
+                                                             "LeaveCriticalSection",
+                                                             "DeleteCriticalSection",
+                                                             "CreateSemaphoreExW",
+                                                             "ReleaseSemaphore",
+                                                             "InitOnceBeginInitialize",
+                                                             "InitOnceComplete",
+                                                             "InitializeSListHead",
+                                                             "RtlLookupFunctionEntry",
+                                                             "RtlVirtualUnwind",
+                                                             "NtOpenProcessToken",
+                                                             "RtlReleaseRelativeName",
+                                                             "Sleep",
+                                                             "TerminateProcess"};
+                auto is_sensitive = [&](const char* name) -> bool {
+                    for (const char* s : kSensitiveApis) {
+                        if (strcmp(name, s) == 0)
+                            return true;
+                    }
+                    return false;
+                };
+                uint64_t dummy_ilt = 0;
+                uint64_t fallback_dummy_ilt = 0;
+                for (size_t i = 0; i < max_thunks && ilt[i] != 0; ++i) {
+                    if (ilt[i] & IMAGE_ORDINAL_FLAG64)
+                        continue;
+                    uint64_t ibn_rva = ilt[i] & 0x7FFFFFFFULL;
+                    if (ibn_rva + 3ULL > buf_sz64)
+                        continue;
+                    const char* fn = reinterpret_cast<const char*>(buf + ibn_rva + 2);
+                    const size_t fn_max = (size_t)(buf_sz64 - (ibn_rva + 2));
+                    if (strnlen(fn, fn_max) == fn_max)
+                        continue;
+                    if (!is_sensitive(fn) && fallback_dummy_ilt == 0)
+                        fallback_dummy_ilt = ilt[i];
+                    if (strcmp(fn, "GetCurrentProcessId") == 0 || strcmp(fn, "GetLastError") == 0 ||
+                        strcmp(fn, "QueryPerformanceCounter") == 0 || strcmp(fn, "GetTickCount64") == 0) {
+                        dummy_ilt = ilt[i];
+                        break;
+                    }
+                }
+                if (dummy_ilt == 0)
+                    dummy_ilt = fallback_dummy_ilt;
+                if (dummy_ilt == 0)
+                    continue;
+                for (size_t i = 0; i < max_thunks && ilt[i] != 0 && hidden_iats.size() < 256; ++i) {
+                    if (ilt[i] & IMAGE_ORDINAL_FLAG64)
+                        continue;
+                    if (ilt[i] == dummy_ilt)
+                        continue;
+                    uint64_t ibn_rva = ilt[i] & 0x7FFFFFFFULL;
+                    if (ibn_rva + 3ULL > buf_sz64)
+                        continue;
+                    char* fn = reinterpret_cast<char*>(buf + ibn_rva + 2);
+                    const size_t fn_max = (size_t)(buf_sz64 - (ibn_rva + 2));
+                    const size_t fn_len = strnlen(fn, fn_max);
+                    if (fn_len == fn_max)
+                        continue;
+                    if (!is_sensitive(fn))
+                        continue;
+                    if (!is_non_forwarded_core_export(fn))
+                        continue;
+                    uint32_t h = keyed_hash_cstr(fn);
+                    uint32_t slot_rva = iat_rva + (uint32_t)(i * sizeof(uint64_t));
+                    hidden_iats.push_back({slot_rva, h});
+                    memset(buf + ibn_rva, 0, 2 + fn_len);
+                    ilt[i] = dummy_ilt;
+                    if (auto* sec_hdr = pe->section_at_rva(slot_rva)) {
+                        mark_section_rw_for_init(sec_hdr, ro_restore_ranges);
+                    }
+                }
+            }
+        }
+        return total_imp_count;
+    }
+
+    StrCipherParams encrypt_rdata_strings(PeFile* pe, uint8_t* buf, PIMAGE_OPTIONAL_HEADER64 opt,
+                                          const vector<obfuscator::str_cand_t>& cached_str_cands, uint32_t max_str_cap,
+                                          const vector<pair<uint32_t, uint32_t>>& lazy_str_spans,
+                                          vector<EncStrEntry>& enc_strings,
+                                          vector<pair<uint32_t, uint32_t>>& ro_restore_ranges) {
+        StrCipherParams params{};
+        uint8_t str_rot = (uint8_t)(5 + (ent8_rand32() % 11));
+        uint32_t str_mul = (ent8_rand32() | 1u) | 0x01000001u;
+        uint8_t aff_mul = (uint8_t)((ent8_rand32() & 0xFEu) | 1u);
+        if (aff_mul == 1u)
+            aff_mul = 0xB5u;
+        uint8_t aff_inv = 1u;
+        for (int ni = 0; ni < 4; ++ni)
+            aff_inv = (uint8_t)(aff_inv * (uint8_t)(2u - aff_mul * aff_inv));
+        params.str_rot = str_rot;
+        params.str_mul = str_mul;
+        params.aff_mul = aff_mul;
+        params.aff_inv = aff_inv;
+
+        if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+            if (auto* sec_rdata = pe->section(".rdata")) {
+                const uint32_t buf_sz = (uint32_t)pe->buffer()->size();
+                const uint32_t rd_start = (sec_rdata->VirtualAddress < buf_sz) ? sec_rdata->VirtualAddress : 0u;
+                const uint32_t rd_span = (sec_rdata->VirtualAddress < buf_sz)
+                                             ? min(sec_rdata->Misc.VirtualSize, sec_rdata->SizeOfRawData)
+                                             : 0u;
+                const uint32_t rd_end = (sec_rdata->VirtualAddress < buf_sz)
+                                            ? (uint32_t)min<uint64_t>(buf_sz, (uint64_t)rd_start + rd_span)
+                                            : 0u;
+                const uint64_t img_base = opt->ImageBase;
+
+                // Build protected interval list in .rdata so PE directories, .xdata unwind tables,
+                // and .reloc pointer slots are never modified by string encryption.
+                vector<pair<uint32_t, uint32_t>> excluded;
+                for (uint32_t di = 0; di < opt->NumberOfRvaAndSizes && di < 16; ++di) {
+                    uint32_t dva = opt->DataDirectory[di].VirtualAddress;
+                    uint32_t dsz = opt->DataDirectory[di].Size;
+                    if (dva && dsz && (uint64_t)dva < buf_sz) {
+                        uint32_t dend = (uint32_t)min<uint64_t>(buf_sz, (uint64_t)dva + dsz);
+                        excluded.push_back({dva, dend});
+                    }
+                }
+                if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+                    uint32_t p_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
+                    uint32_t p_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+                    if (p_rva && p_sz && (uint64_t)p_rva + p_sz <= buf_sz) {
+                        uint32_t np = p_sz / 12u;
+                        for (uint32_t pi = 0; pi < np; ++pi) {
+                            const auto* pe_ent = reinterpret_cast<const uint32_t*>(buf + p_rva + (size_t)pi * 12u);
+                            uint32_t uw = pe_ent[2] & ~1u;
+                            if (uw >= rd_start && (uint64_t)uw + 4u <= rd_end) {
+                                uint8_t uflags = buf[uw] >> 3;
+                                uint8_t ucodes = buf[uw + 2];
+                                uint32_t usz = 4u + ((uint32_t)((ucodes + 1u) & ~1u) * 2u);
+                                if (uflags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER | UNW_FLAG_CHAININFO))
+                                    usz += 64u;
+                                excluded.push_back({uw, (uint32_t)min<uint64_t>(rd_end, (uint64_t)uw + usz)});
+                            }
+                        }
+                    }
+                }
+
+                unordered_set<uint32_t> reloc_dir64_rvas;
+                if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
+                    uint32_t rel_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
+                    uint32_t rel_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+                    if (rel_rva && rel_sz && (uint64_t)rel_rva + rel_sz <= buf_sz) {
+                        uint32_t pos = 0;
+                        while ((uint64_t)pos + sizeof(IMAGE_BASE_RELOCATION) <= rel_sz) {
+                            const auto* blk = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(buf + rel_rva + pos);
+                            if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
+                                (uint64_t)pos + blk->SizeOfBlock > rel_sz)
+                                break;
+                            uint32_t cnt = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
+                            const auto* ents = reinterpret_cast<const uint16_t*>(blk + 1);
+                            for (uint32_t ei = 0; ei < cnt; ++ei) {
+                                uint16_t typ = ents[ei] >> 12;
+                                uint64_t tr64 = (uint64_t)blk->VirtualAddress + (ents[ei] & 0x0FFFu);
+                                if (tr64 + 8ULL > buf_sz)
+                                    continue;
+                                uint32_t tr = (uint32_t)tr64;
+                                if (typ == IMAGE_REL_BASED_DIR64) {
+                                    reloc_dir64_rvas.insert(tr);
+                                    excluded.push_back({tr, tr + 8u});
+                                } else if (typ != IMAGE_REL_BASED_ABSOLUTE) {
+                                    excluded.push_back({tr, tr + 4u});
+                                }
+                            }
+                            pos += blk->SizeOfBlock;
+                        }
+                    }
+                }
+
+                // Merge and sort protected intervals for O(log N) overlap queries.
+                sort(excluded.begin(), excluded.end());
+                vector<pair<uint32_t, uint32_t>> merged_excl;
+                merged_excl.reserve(excluded.size());
+                for (const auto& iv : excluded) {
+                    if (merged_excl.empty() || iv.first > merged_excl.back().second)
+                        merged_excl.push_back(iv);
+                    else if (iv.second > merged_excl.back().second)
+                        merged_excl.back().second = iv.second;
+                }
+                auto overlaps_excluded = [&](uint32_t s, uint32_t e) -> bool {
+                    auto it =
+                        upper_bound(merged_excl.begin(), merged_excl.end(), s,
+                                    [](uint32_t val, const pair<uint32_t, uint32_t>& iv) { return val < iv.first; });
+                    if (it != merged_excl.end() && it->first < e)
+                        return true;
+                    if (it != merged_excl.begin()) {
+                        const auto& prev = *(it - 1);
+                        if (prev.second > s)
+                            return true;
+                    }
+                    return false;
+                };
+
+                auto is_printable_ascii = [](uint8_t c) -> bool {
+                    return (c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t';
+                };
+
+                struct RawStrCand {
+                    uint32_t rva;
+                    uint32_t blen;
+                    int priority; // 0 = high (app string), 1 = low (compiler panic path)
+                };
+
+                vector<RawStrCand> candidates;
+                unordered_set<uint32_t> seen_starts;
+                seen_starts.reserve(cached_str_cands.size() * 2u + 256u);
+
+                auto classify_priority = [&](uint32_t rva, uint32_t blen) -> int {
+                    const char* p = reinterpret_cast<const char*>(buf + rva);
+                    if (blen >= 7 && (memcmp(p, "/rustc/", 7) == 0 || memcmp(p, "library\\", 8) == 0))
+                        return 1;
+                    for (uint32_t k = 0; k + 6 <= blen; ++k) {
+                        if (memcmp(p + k, ".rs", 3) == 0 || memcmp(p + k, "cargo\\", 6) == 0)
+                            return 1;
+                    }
+                    return 0;
+                };
+
+                // Source A: Use pre-scanned LEA [rip + disp32] .rdata string candidates collected prior to compaction
+                for (const auto& sc : cached_str_cands) {
+                    if (!seen_starts.insert(sc.rva).second)
+                        continue;
+                    if (!overlaps_excluded(sc.rva, sc.rva + sc.blen))
+                        candidates.push_back({sc.rva, sc.blen, sc.priority});
+                }
+
+                // Source B: Rust indirect (ptr, len) slices & static fmt::Arguments templates in .rdata
+                for (uint32_t drva = rd_start; drva + 16u <= rd_end; drva += 8u) {
+                    if (!reloc_dir64_rvas.count(drva))
+                        continue;
+                    uint64_t ptr_va = *reinterpret_cast<const uint64_t*>(buf + drva);
+                    if (ptr_va < img_base + rd_start || ptr_va >= img_base + rd_end)
+                        continue;
+                    uint32_t srva = (uint32_t)(ptr_va - img_base);
+
+                    if (!reloc_dir64_rvas.count(drva + 8u)) {
+                        uint64_t slen64 = *reinterpret_cast<const uint64_t*>(buf + drva + 8u);
+                        if (slen64 >= 4 && slen64 <= 220) {
+                            uint32_t slen = (uint32_t)slen64;
+                            if (srva + slen <= rd_end && !(srva + 4 < rd_end && memcmp(buf + srva, ".?A", 3) == 0) &&
+                                seen_starts.insert(srva).second) {
+                                bool slice_ok = true;
+                                int alpha_cnt = 0;
+                                for (uint32_t k = 0; k < slen; ++k) {
+                                    uint8_t c = buf[srva + k];
+                                    if (!is_printable_ascii(c)) {
+                                        slice_ok = false;
+                                        break;
+                                    }
+                                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                                        ++alpha_cnt;
+                                }
+                                if (slice_ok && alpha_cnt >= 2 && !overlaps_excluded(srva, srva + slen))
+                                    candidates.push_back({srva, slen, classify_priority(srva, slen)});
+                            }
+                        }
+                    }
+
+                    // Indirect static fmt::Arguments packed bytecode template: [L0][ASCII...][0x00 | >=0xC0]
+                    if (srva + 7u <= rd_end && buf[srva] >= 5u && buf[srva] <= 120u) {
+                        const uint32_t L0 = buf[srva];
+                        if (srva + 1u + L0 < rd_end && (buf[srva + 1u + L0] == 0u || buf[srva + 1u + L0] >= 0xC0u) &&
+                            !(L0 >= 3 && memcmp(buf + srva + 1u, ".?A", 3) == 0)) {
+                            bool f_ok = true;
+                            int f_alpha = 0;
+                            for (uint32_t k = 0; k < L0; ++k) {
+                                uint8_t c = buf[srva + 1u + k];
+                                if (!is_printable_ascii(c)) {
+                                    f_ok = false;
+                                    break;
+                                }
+                                if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                                    ++f_alpha;
+                            }
+                            if (f_ok && f_alpha >= 3 && !overlaps_excluded(srva + 1u, srva + 1u + L0) &&
+                                seen_starts.insert(srva + 1u).second) {
+                                candidates.push_back({srva + 1u, L0, classify_priority(srva + 1u, L0)});
+                            }
+                        }
+                    }
+
+                    // Indirect .rdata const wchar_t* UTF-16LE string pointer tables
+                    if ((srva & 1u) == 0u && srva + 10u <= rd_end && !seen_starts.count(srva)) {
+                        uint32_t wlen = 0;
+                        int walpha = 0;
+                        bool wok = true;
+                        while (srva + (wlen + 1u) * 2u <= rd_end && wlen <= 110u) {
+                            uint8_t lo = buf[srva + wlen * 2u];
+                            uint8_t hi = buf[srva + wlen * 2u + 1u];
+                            if (lo == 0u && hi == 0u)
+                                break;
+                            if (hi != 0u || !is_printable_ascii(lo)) {
+                                wok = false;
+                                break;
+                            }
+                            if ((lo >= 'A' && lo <= 'Z') || (lo >= 'a' && lo <= 'z'))
+                                ++walpha;
+                            ++wlen;
+                        }
+                        uint32_t wbytes = (wlen + 1u) * 2u;
+                        if (wok && wlen >= 4u && wlen <= 110u && walpha >= 2 && srva + wbytes <= rd_end &&
+                            buf[srva + wlen * 2u] == 0u && buf[srva + wlen * 2u + 1u] == 0u &&
+                            !overlaps_excluded(srva, srva + wbytes) && seen_starts.insert(srva).second) {
+                            candidates.push_back({srva, wbytes, 0});
+                        }
+                    }
+                }
+
+                // Source C: Inline [uint32 len][ASCII] literals in .rdata (e.g. merged Rust panic! messages)
+                for (uint32_t drva = (rd_start + 3u) & ~3u; drva + 12u <= rd_end; drva += 4u) {
+                    uint32_t ilen = *reinterpret_cast<const uint32_t*>(buf + drva);
+                    if (ilen < 8u || ilen > 120u || drva + 4u + ilen > rd_end)
+                        continue;
+                    uint32_t srva = drva + 4u;
+                    if (seen_starts.count(srva))
+                        continue;
+                    if (srva + 4u <= rd_end && memcmp(buf + srva, ".?A", 3) == 0)
+                        continue;
+                    bool ok = true;
+                    int alpha_cnt = 0;
+                    int space_cnt = 0;
+                    for (uint32_t k = 0; k < ilen; ++k) {
+                        uint8_t c = buf[srva + k];
+                        if (!is_printable_ascii(c)) {
+                            ok = false;
+                            break;
+                        }
+                        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                            ++alpha_cnt;
+                        else if (c == ' ')
+                            ++space_cnt;
+                    }
+                    if (ok && alpha_cnt >= 6 && space_cnt >= 1 && !overlaps_excluded(srva, srva + ilen) &&
+                        seen_starts.insert(srva).second) {
+                        candidates.push_back({srva, ilen, classify_priority(srva, ilen)});
+                    }
+                }
+
+                stable_sort(candidates.begin(), candidates.end(), [](const RawStrCand& a, const RawStrCand& b) {
+                    if (a.priority != b.priority)
+                        return a.priority < b.priority;
+                    if (a.blen != b.blen)
+                        return a.blen > b.blen;
+                    return a.rva < b.rva;
+                });
+
+                vector<pair<uint32_t, uint32_t>> chosen_spans = lazy_str_spans;
+                for (const auto& cand : candidates) {
+                    if (enc_strings.size() >= max_str_cap)
+                        break;
+                    bool clash = false;
+                    for (const auto& sp : chosen_spans) {
+                        if (cand.rva < sp.second && (cand.rva + cand.blen) > sp.first) {
+                            clash = true;
+                            break;
+                        }
+                    }
+                    if (clash)
+                        continue;
+                    chosen_spans.push_back({cand.rva, cand.rva + cand.blen});
+
+                    uint8_t cmode = (uint8_t)(enc_strings.size() % 5u);
+                    uint32_t skey0 = (ent8_rand32() | 0x01010101u);
+                    uint32_t skey1 = (ent8_rand32() | 0x02040811u);
+
+                    if (cmode == 0u) {
+                        // Mode 0: Dual-key ARX + odd-multiply stream cipher
+                        for (uint32_t j = 0; j < cand.blen; ++j) {
+                            uint32_t st = (skey0 + (j * 0x9E3779B1u)) ^ skey1;
+                            st = ((st << str_rot) | (st >> (32 - str_rot))) * str_mul;
+                            st ^= (st >> 16);
+                            st ^= (st >> 8);
+                            buf[cand.rva + j] ^= (uint8_t)st;
+                        }
+                    } else if (cmode == 1u) {
+                        // Mode 1: 3-round XTEA Feistel block-keystream cipher
+                        for (uint32_t j = 0; j < cand.blen; ++j) {
+                            uint32_t v0 = skey0 ^ (j * 0x85EBCA6Bu);
+                            uint32_t v1 = skey1 + (j * 0xC2B2AE35u);
+                            uint32_t sum = 0x9E3779B9u;
+                            for (int r = 0; r < 3; ++r) {
+                                v0 += ((((v1 << 4) ^ (v1 >> 5)) + v1) ^ (sum + skey0));
+                                sum += 0x9E3779B9u;
+                                v1 += ((((v0 << 4) ^ (v0 >> 5)) + v0) ^ (sum + skey1));
+                            }
+                            uint32_t fold = v0 ^ v1 ^ (v0 >> 16);
+                            buf[cand.rva + j] ^= (uint8_t)fold;
+                        }
+                    } else if (cmode == 2u) {
+                        // Mode 2: Non-XOR modular-inverse multiplicative affine byte cipher
+                        for (uint32_t j = 0; j < cand.blen; ++j) {
+                            uint32_t mix0 = skey0 + (j * 0x27D4EB2Du);
+                            uint32_t mix1 = skey1 ^ (j * 0x165667B1u);
+                            uint8_t k_add = (uint8_t)(mix0 ^ (mix0 >> 16));
+                            uint8_t k_xor = (uint8_t)(mix1 ^ (mix1 >> 13));
+                            uint8_t p = buf[cand.rva + j];
+                            buf[cand.rva + j] = (uint8_t)(((uint8_t)((p ^ k_xor) + k_add)) * aff_mul);
+                        }
+                    } else if (cmode == 3u) {
+                        // Mode 3: Stateful ciphertext-feedback ARX ratchet cipher
+                        uint32_t state = skey0 ^ ((skey1 << 13) | (skey1 >> 19));
+                        for (uint32_t j = 0; j < cand.blen; ++j) {
+                            uint32_t mix = state + 0x85EBCA6Bu + j;
+                            mix = ((mix << 7) | (mix >> 25)) * 0xC2B2AE35u;
+                            uint8_t ks = (uint8_t)(mix ^ (mix >> 16));
+                            uint8_t s8 = (uint8_t)(state >> 8);
+                            uint8_t p = buf[cand.rva + j];
+                            uint8_t c = (uint8_t)(((uint8_t)(p + ks)) ^ s8);
+                            buf[cand.rva + j] = c;
+                            uint32_t sc = state ^ (uint32_t)c;
+                            state = ((sc << 5) | (sc >> 27)) + skey1;
+                        }
+                    } else {
+                        // Mode 4: 4-round ARX Feistel sponge with ciphertext feedback & affine layer
+                        uint32_t s0 = skey0 ^ 0xA5A55A5Au;
+                        uint32_t s1 = skey1 + 0x3C6EF372u;
+                        for (uint32_t j = 0; j < cand.blen; ++j) {
+                            uint32_t t0 = s0 + (j * 0x9E3779B1u);
+                            uint32_t t1 = s1 ^ (j * 0x85EBCA6Bu);
+                            for (int r = 0; r < 4; ++r) {
+                                uint32_t f = ((t1 << 7) | (t1 >> 25)) * 0xC2B2AE35u;
+                                uint32_t nxt = t0 ^ (f + t1);
+                                t0 = t1;
+                                t1 = nxt;
+                            }
+                            uint8_t ks = (uint8_t)(t0 ^ (t0 >> 16) ^ (t1 >> 8));
+                            uint8_t p = buf[cand.rva + j];
+                            uint8_t c = (uint8_t)(((uint8_t)(p ^ ks)) * aff_mul);
+                            buf[cand.rva + j] = c;
+                            s0 = ((s0 << 9) | (s0 >> 23)) + (uint32_t)c;
+                            s1 = ((s1 >> 7) | (s1 << 25)) ^ (s0 * 0x27D4EB2Du);
+                        }
+                    }
+
+                    uint32_t packed_len = (cand.blen & 0x00FFFFFFu) | ((uint32_t)cmode << 24);
+                    enc_strings.push_back({cand.rva, packed_len, skey0, skey1});
+                }
+
+                if (!enc_strings.empty())
+                    mark_section_rw_for_init(sec_rdata, ro_restore_ranges);
+            }
+        }
+        return params;
+    }
+
+    vector<uint8_t> emit_peb_export_resolver(asmjit::JitRuntime& rt, uint32_t seal_hash_basis, uint32_t seal_hash_prime,
+                                             uint8_t seal_hash_rot, uint32_t h_k32, uint32_t h_kb, uint32_t h_nt) {
+        asmjit::CodeHolder rch;
+        rch.init(rt.environment());
+        asmjit::x86::Assembler ra(&rch);
+        asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
+        peb_m.setSegment(x86::gs);
+        ra.mov(x86::rax, peb_m);
+        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18));
+        ra.lea(x86::r8, x86::qword_ptr(x86::rax, 0x20));
+        ra.mov(x86::rax, x86::qword_ptr(x86::r8));
+        asmjit::Label rm_lp = ra.newLabel(), rm_hl = ra.newLabel(), rm_lc = ra.newLabel();
+        asmjit::Label rm_next = ra.newLabel(), rm_match = ra.newLabel(), not_found = ra.newLabel();
+        asmjit::Label loop_n = ra.newLabel(), hash_l = ra.newLabel(), hash_done = ra.newLabel();
+        ra.push(x86::rbx);
+        ra.push(x86::rsi);
+        ra.push(x86::r12);
+        ra.mov(x86::r12d, x86::ecx);
+        ra.mov(x86::rbx, x86::rax);
+        ra.bind(rm_lp);
+        ra.cmp(x86::rbx, x86::r8);
+        ra.je(not_found);
+        ra.movzx(x86::ecx, x86::word_ptr(x86::rbx, 0x48));
+        ra.shr(x86::ecx, 1);
+        ra.test(x86::ecx, x86::ecx);
+        ra.jz(rm_next);
+        ra.mov(x86::r10, x86::qword_ptr(x86::rbx, 0x50));
+        ra.test(x86::r10, x86::r10);
+        ra.jz(rm_next);
+        ra.mov(x86::eax, (int32_t)seal_hash_basis);
+        ra.bind(rm_hl);
+        ra.movzx(x86::esi, x86::word_ptr(x86::r10));
+        ra.cmp(x86::esi, 'A');
+        ra.jb(rm_lc);
+        ra.cmp(x86::esi, 'Z');
+        ra.ja(rm_lc);
+        ra.or_(x86::esi, 0x20);
+        ra.bind(rm_lc);
+        ra.xor_(x86::eax, x86::esi);
+        ra.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime);
+        ra.rol(x86::eax, seal_hash_rot);
+        ra.add(x86::r10, 2);
+        ra.dec(x86::ecx);
+        ra.jnz(rm_hl);
+        ra.cmp(x86::eax, (int32_t)h_k32);
+        ra.je(rm_match);
+        ra.cmp(x86::eax, (int32_t)h_kb);
+        ra.je(rm_match);
+        ra.cmp(x86::eax, (int32_t)h_nt);
+        ra.je(rm_match);
+        ra.bind(rm_next);
+        ra.mov(x86::rbx, x86::qword_ptr(x86::rbx));
+        ra.jmp(rm_lp);
+        ra.bind(rm_match);
+        ra.mov(x86::r9, x86::qword_ptr(x86::rbx, 0x20));
+        ra.test(x86::r9, x86::r9);
+        ra.jz(rm_next);
+        ra.mov(x86::edx, x86::dword_ptr(x86::r9, 0x3C));
+        ra.add(x86::rdx, x86::r9);
+        ra.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88));
+        ra.test(x86::edx, x86::edx);
+        ra.jz(rm_next);
+        ra.add(x86::rdx, x86::r9);
+        ra.mov(x86::ecx, x86::dword_ptr(x86::rdx, 0x18));
+        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20));
+        ra.add(x86::r10, x86::r9);
+        ra.bind(loop_n);
+        ra.test(x86::ecx, x86::ecx);
+        ra.jz(rm_next);
+        ra.dec(x86::ecx);
+        ra.mov(x86::r11d, x86::dword_ptr(x86::r10, x86::rcx, 2));
+        ra.add(x86::r11, x86::r9);
+        ra.mov(x86::eax, (int32_t)seal_hash_basis);
+        ra.bind(hash_l);
+        ra.movzx(x86::esi, x86::byte_ptr(x86::r11));
+        ra.test(x86::esi, x86::esi);
+        ra.jz(hash_done);
+        ra.xor_(x86::eax, x86::esi);
+        ra.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime);
+        ra.rol(x86::eax, seal_hash_rot);
+        ra.inc(x86::r11);
+        ra.jmp(hash_l);
+        ra.bind(hash_done);
+        ra.cmp(x86::eax, x86::r12d);
+        ra.jne(loop_n);
+        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x24));
+        ra.add(x86::r10, x86::r9);
+        ra.movzx(x86::ecx, x86::word_ptr(x86::r10, x86::rcx, 1));
+        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C));
+        ra.add(x86::r10, x86::r9);
+        ra.mov(x86::eax, x86::dword_ptr(x86::r10, x86::rcx, 2));
+        ra.test(x86::eax, x86::eax);
+        ra.jz(rm_next);
+        // Skip forwarded exports (RVA inside DataDirectory[EXPORT]) so mixed core APIs resolve directly.
+        ra.mov(x86::r11d, x86::dword_ptr(x86::r9, 0x3C));
+        ra.add(x86::r11, x86::r9);
+        ra.mov(x86::esi, x86::dword_ptr(x86::r11, 0x88));
+        ra.mov(x86::r11d, x86::dword_ptr(x86::r11, 0x8C));
+        ra.mov(x86::ecx, x86::eax);
+        ra.sub(x86::ecx, x86::esi);
+        ra.cmp(x86::ecx, x86::r11d);
+        ra.jb(rm_next);
+        ra.add(x86::rax, x86::r9);
+        ra.pop(x86::r12);
+        ra.pop(x86::rsi);
+        ra.pop(x86::rbx);
+        ra.ret();
+        ra.bind(not_found);
+        ra.pop(x86::r12);
+        ra.pop(x86::rsi);
+        ra.pop(x86::rbx);
+        ra.xor_(x86::eax, x86::eax);
+        ra.ret();
+        const uint8_t* rb = rch.textSection()->buffer().data();
+        const size_t rsz = rch.textSection()->buffer().size();
+        return vector<uint8_t>(rb, rb + rsz);
+    }
+
+} // namespace ent8_stub

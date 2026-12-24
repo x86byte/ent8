@@ -53,6 +53,7 @@ set(SOURCES
     src/Core/Ent8Engine.cpp
     src/Core/Ent8LazyStr.cpp
     src/Core/Ent8Stub.cpp
+    src/Core/Ent8StubPrep.cpp
     src/Core/Ent8Trampolines.cpp
     src/Core/Ent8Transforms.cpp
     src/Analysis/BasicBlockDriver.cpp
@@ -80,6 +81,8 @@ set(SOURCES
     src/Target/X86/Mutation/MutateSub.cpp
     src/Target/X86/Mutation/RegRandomize.cpp
     src/Target/X86/VMEngine/VMVirtualize.cpp
+    src/Target/X86/VMEngine/VMVirtualizeEncode.cpp
+    src/Target/X86/VMEngine/VMVirtualizeEmit.cpp
 )
 
 add_library(ent8_lib STATIC ${SOURCES})

@@ -366,9 +366,9 @@ bool PeFile::is_already_protected() const {
     const uint32_t unmasked = cookie ^ salt;
     constexpr uint32_t kDisarmedCookie = ENT8_TAMPER_COOKIE_OK ^ 0x5A3C96C3u;
     const bool legacy_cookie_ok = (unmasked == kDisarmedCookie || unmasked == ENT8_TAMPER_COOKIE_OK);
-    const bool watermarks_match = (strncmp(reinterpret_cast<const char*>(keys_sec.Name), ".ent80", 6) == 0 &&
-                                   strncmp(reinterpret_cast<const char*>(stub_sec.Name), ".ent81", 6) == 0 &&
-                                   strncmp(reinterpret_cast<const char*>(code_sec.Name), ".ent82", 6) == 0);
+    const bool watermarks_match = (strncmp(reinterpret_cast<const char*>(keys_sec.Name), ".ent8", 5) == 0 &&
+                                   strncmp(reinterpret_cast<const char*>(stub_sec.Name), ".ent8", 5) == 0 &&
+                                   strncmp(reinterpret_cast<const char*>(code_sec.Name), ".ent8", 5) == 0);
     const uint32_t img_ep = is_x86() ? reinterpret_cast<const IMAGE_NT_HEADERS32*>(buf_.data() + dos_h->e_lfanew)
                                            ->OptionalHeader.AddressOfEntryPoint
                                      : reinterpret_cast<const IMAGE_NT_HEADERS64*>(buf_.data() + dos_h->e_lfanew)

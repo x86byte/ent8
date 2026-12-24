@@ -820,8 +820,19 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             static_cast<uint64_t>(min_sec_va) <= buf_sz64)
             pe->set_size_of_headers(min_sec_va);
         if (auto* cfg_s = pe->section(".00cfg")) {
-            if (config_.watermark) {
-                for (int ci = 3; ci <= 9; ++ci) {
+            bool renamed = false;
+            for (int attempt = 0; attempt < 64; ++attempt) {
+                snprintf(cfg_buf, sizeof(cfg_buf), ".ent8%u", ent8_rand32() % 10u);
+                if (!pe->section(cfg_buf)) {
+                    memset(cfg_s->Name, 0, sizeof(cfg_s->Name));
+                    memcpy(cfg_s->Name, cfg_buf, strlen(cfg_buf));
+                    cfg_sec_name = cfg_buf;
+                    renamed = true;
+                    break;
+                }
+            }
+            if (!renamed) {
+                for (int ci = 0; ci < 100; ++ci) {
                     snprintf(cfg_buf, sizeof(cfg_buf), ".ent8%d", ci);
                     if (!pe->section(cfg_buf)) {
                         memset(cfg_s->Name, 0, sizeof(cfg_s->Name));
@@ -829,20 +840,6 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                         cfg_sec_name = cfg_buf;
                         break;
                     }
-                }
-            } else {
-                for (int attempt = 0; attempt < 256; ++attempt) {
-                    const uint32_t len = 5u + (ent8_rand32() % 2u);
-                    cfg_buf[0] = '.';
-                    for (uint32_t k = 0; k < len; ++k)
-                        cfg_buf[1u + k] = static_cast<char>('a' + (ent8_rand32() % 26u));
-                    cfg_buf[1u + len] = '\0';
-                    if (strncmp(cfg_buf, ".ent8", 5) == 0 || pe->section(cfg_buf))
-                        continue;
-                    memset(cfg_s->Name, 0, sizeof(cfg_s->Name));
-                    memcpy(cfg_s->Name, cfg_buf, strlen(cfg_buf));
-                    cfg_sec_name = cfg_buf;
-                    break;
                 }
             }
         }

@@ -594,7 +594,15 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     a.ja(fail_lbl);
     emit_mix32_eax(a, x86::ecx, seal_hash_prime_, seal_hash_rot_);
 
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x08)); // TimeDateStamp
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x1C)); // SizeOfCode
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x28)); // AddressOfEntryPoint
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x54)); // SizeOfHeaders
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x5C)); // Subsystem | (DllCharacteristics << 16)
     emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
 
     asmjit::Label d1_ok = a.newLabel(), d3_ok = a.newLabel();

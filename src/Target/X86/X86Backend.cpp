@@ -1361,13 +1361,25 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         str_cnt = 0;
     }
 
-    // Pre-compute x86 DOS stub hash + multi-window code/.rdata seals (reloc-free spans)
+    // Pre-compute x86 DOS stub + immutable PE header digest + multi-window code/.rdata seals (reloc-free spans)
     // BEFORE emitting the stub so the stub can verify them at load time.
     const uint32_t x86_dos_lfanew = static_cast<uint32_t>(pe->dos()->e_lfanew);
     uint32_t x86_dos_hash = seal_hash_basis_;
     if (x86_dos_lfanew > 0x40u && x86_dos_lfanew < PE_HEADER_CAP && x86_dos_lfanew <= buf_sz) {
         x86_dos_hash =
             x86_fnv1a_span(buf + 0x40u, x86_dos_lfanew - 0x40u, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
+    }
+    auto x86_mix32 = [&](uint32_t& h, uint32_t v) {
+        h ^= v;
+        h *= seal_hash_prime_;
+        h = _rotl(h, seal_hash_rot_);
+    };
+    if (x86_dos_lfanew + 0x60u <= buf_sz) {
+        uint32_t dw = 0;
+        for (uint32_t off : {0x08u, 0x1Cu, 0x54u, 0x5Cu}) {
+            memcpy(&dw, buf + x86_dos_lfanew + off, 4u);
+            x86_mix32(x86_dos_hash, dw);
+        }
     }
     vector<pair<uint32_t, uint32_t>> x86_relocs;
     for (uint32_t rr : orig_hl_rvas)
@@ -1493,6 +1505,32 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     a.pause();
     a.jmp(init_wait);
     a.bind(init_go);
+
+    // Verify encrypted .ndata descriptor tables once before decryption/wiping.
+    {
+        const uint32_t tbl_chk_len = min<uint32_t>(sec_keys->SizeOfRawData - PE_NDATA_TABLES_OFFSET,
+                                                   max<uint32_t>(nd_off - PE_NDATA_TABLES_OFFSET, 64u));
+        const uint32_t tbl_chk_fnv = x86_fnv1a_span(buf + ndata_rva + PE_NDATA_TABLES_OFFSET, tbl_chk_len,
+                                                    seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
+        asmjit::Label tb_l = a.newLabel(), tb_ok = a.newLabel();
+        a.lea(x::esi, x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_rva + PE_NDATA_TABLES_OFFSET)));
+        a.mov(x::ecx, static_cast<int32_t>(tbl_chk_len));
+        a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
+        a.bind(tb_l);
+        a.movzx(x::edx, x::byte_ptr(x::esi));
+        a.xor_(x::eax, x::edx);
+        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::eax, seal_hash_rot_);
+        a.inc(x::esi);
+        a.dec(x::ecx);
+        a.jnz(tb_l);
+        a.xor_(x::eax,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::eax, static_cast<int32_t>(tbl_chk_fnv ^ hdr.session_salt));
+        a.je(tb_ok);
+        a.ud2();
+        a.bind(tb_ok);
+    }
 
     // Verify pre-decrypt .rdata window(s) once before eager string decryption.
     for (uint32_t w = 0; w < hdr.win_count; ++w) {
@@ -1847,7 +1885,94 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     a.ud2();
     a.bind(hash_ok);
 
-    // Verify DOS stub hash against sealed_hdr_hash (before decrypting OEP).
+    // Pin Ent8SealHeader stub metadata and .ndata descriptor tables.
+    {
+        asmjit::Label sm_ok = a.newLabel();
+        a.cmp(x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, stub_rva))),
+              static_cast<int32_t>(stub_rva));
+        a.jne(sm_ok);
+        a.cmp(x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, stub_len))),
+              static_cast<int32_t>(hash_end_off));
+        asmjit::Label sm_pass = a.newLabel();
+        a.je(sm_pass);
+        a.bind(sm_ok);
+        a.ud2();
+        a.bind(sm_pass);
+    }
+
+    // Build full reloc-free .text and .textx manifest so patching ANY trampoline or relocated code byte is caught on
+    // x86.
+    struct X86SpanEntry {
+        uint32_t rva;
+        uint32_t len;
+    };
+
+    vector<pair<uint32_t, uint32_t>> x86_all_relocs = x86_relocs;
+    for (uint32_t nr : new_hl_rvas)
+        x86_all_relocs.emplace_back(nr, nr + 4u);
+    sort(x86_all_relocs.begin(), x86_all_relocs.end());
+
+    vector<X86SpanEntry> x86_spans;
+    auto x86_append_spans = [&](uint32_t start, uint32_t end) {
+        uint32_t cur = start;
+        while (cur < end && x86_spans.size() < 4096u) {
+            auto it = upper_bound(x86_all_relocs.begin(), x86_all_relocs.end(), cur,
+                                  [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+            if (it != x86_all_relocs.begin() && (it - 1)->second > cur) {
+                cur = (it - 1)->second;
+                continue;
+            }
+            const uint32_t seg_end = (it != x86_all_relocs.end() && it->first < end) ? it->first : end;
+            if (seg_end > cur) {
+                if (!x86_spans.empty() && x86_spans.back().rva + x86_spans.back().len == cur)
+                    x86_spans.back().len += (seg_end - cur);
+                else
+                    x86_spans.push_back({cur, seg_end - cur});
+            }
+            cur = (seg_end < end) ? seg_end : end;
+        }
+    };
+    if (auto* txt_s = pe->section(".text")) {
+        const uint32_t ts = txt_s->VirtualAddress;
+        const uint32_t te = min<uint32_t>(buf_sz, ts + min(txt_s->Misc.VirtualSize, txt_s->SizeOfRawData));
+        x86_append_spans(ts, te);
+    }
+    if (sec_code && x86_code_off >= 32u) {
+        const uint32_t cs = sec_code->VirtualAddress;
+        const uint32_t ce = min<uint32_t>(buf_sz, cs + x86_code_off);
+        x86_append_spans(cs, ce);
+    }
+    uint32_t x86_mf_rva = 0u, x86_mf_cnt = 0u, x86_mf_meta = seal_hash_basis_, x86_mf_fnv = seal_hash_basis_;
+    if (!x86_spans.empty()) {
+        const uint32_t m_off = (total_size_used + 15u) & ~15u;
+        const uint32_t m_bytes = static_cast<uint32_t>(x86_spans.size() * sizeof(X86SpanEntry));
+        if (m_off + m_bytes <= sec_code->SizeOfRawData &&
+            static_cast<uint64_t>(sec_code->VirtualAddress) + m_off + m_bytes <= buf_sz) {
+            x86_mf_rva = sec_code->VirtualAddress + m_off;
+            x86_mf_cnt = static_cast<uint32_t>(x86_spans.size());
+            memcpy(buf + x86_mf_rva, x86_spans.data(), m_bytes);
+            total_size_used = m_off + m_bytes;
+            for (const auto& sp : x86_spans) {
+                x86_mix32(x86_mf_meta, sp.rva);
+                x86_mix32(x86_mf_meta, sp.len);
+                const uint8_t* p = buf + sp.rva;
+                uint32_t rem = sp.len;
+                while (rem >= 4u) {
+                    uint32_t dw = 0;
+                    memcpy(&dw, p, 4);
+                    x86_mix32(x86_mf_fnv, dw);
+                    p += 4;
+                    rem -= 4u;
+                }
+                while (rem > 0u) {
+                    x86_mix32(x86_mf_fnv, static_cast<uint32_t>(*p++));
+                    --rem;
+                }
+            }
+        }
+    }
+
+    // Verify DOS stub + immutable PE header digest against sealed_hdr_hash (before decrypting OEP).
     if (x86_dos_lfanew > 0x40u && x86_dos_lfanew < PE_HEADER_CAP && x86_dos_lfanew <= buf_sz) {
         asmjit::Label dh_l = a.newLabel(), dh_ok = a.newLabel();
         a.lea(x::esi, x::dword_ptr(x::ebp, 0x40));
@@ -1861,6 +1986,13 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.inc(x::esi);
         a.dec(x::ecx);
         a.jnz(dh_l);
+        if (x86_dos_lfanew + 0x60u <= buf_sz) {
+            for (uint32_t off : {0x08u, 0x1Cu, 0x54u, 0x5Cu}) {
+                a.xor_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_dos_lfanew + off)));
+                a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+                a.rol(x::eax, seal_hash_rot_);
+            }
+        }
         a.xor_(x::eax,
                x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
         a.cmp(x::eax,
@@ -1868,6 +2000,75 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.je(dh_ok);
         a.ud2();
         a.bind(dh_ok);
+    }
+
+    // Verify full reloc-free .text span manifest (DWORD+tail digest).
+    if (x86_mf_cnt > 0u && x86_mf_rva != 0u) {
+        asmjit::Label m_lp = a.newLabel(), m_dw = a.newLabel(), m_bc = a.newLabel();
+        asmjit::Label m_bl = a.newLabel(), m_nx = a.newLabel(), m_dn = a.newLabel(), m_ok = a.newLabel();
+        asmjit::Label m_bad = a.newLabel();
+        a.push(x::ebp);
+        a.push(static_cast<int32_t>(x86_mf_cnt));       // [esp+8]
+        a.push(static_cast<int32_t>(seal_hash_basis_)); // [esp+4] meta
+        a.push(static_cast<int32_t>(seal_hash_basis_)); // [esp+0] data fnv
+        a.lea(x::esi, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_mf_rva)));
+        a.bind(m_lp);
+        a.cmp(x::dword_ptr(x::esp, 8), 0);
+        a.je(m_dn);
+        a.mov(x::eax, x::dword_ptr(x::esi, 0));
+        a.mov(x::ecx, x::dword_ptr(x::esi, 4));
+        a.add(x::esi, 8);
+        a.mov(x::edx, x::dword_ptr(x::esp, 4));
+        a.xor_(x::edx, x::eax);
+        a.imul(x::edx, x::edx, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::edx, seal_hash_rot_);
+        a.xor_(x::edx, x::ecx);
+        a.imul(x::edx, x::edx, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::edx, seal_hash_rot_);
+        a.mov(x::dword_ptr(x::esp, 4), x::edx);
+        a.mov(x::edi, x::dword_ptr(x::esp, 12)); // img_base
+        a.add(x::edi, x::eax);
+        a.mov(x::eax, x::dword_ptr(x::esp, 0)); // data fnv
+        a.bind(m_dw);
+        a.cmp(x::ecx, 4);
+        a.jb(m_bc);
+        a.xor_(x::eax, x::dword_ptr(x::edi));
+        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::eax, seal_hash_rot_);
+        a.add(x::edi, 4);
+        a.sub(x::ecx, 4);
+        a.jmp(m_dw);
+        a.bind(m_bc);
+        a.test(x::ecx, x::ecx);
+        a.jz(m_nx);
+        a.bind(m_bl);
+        a.movzx(x::edx, x::byte_ptr(x::edi));
+        a.xor_(x::eax, x::edx);
+        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::eax, seal_hash_rot_);
+        a.inc(x::edi);
+        a.dec(x::ecx);
+        a.jnz(m_bl);
+        a.bind(m_nx);
+        a.mov(x::dword_ptr(x::esp, 0), x::eax);
+        a.dec(x::dword_ptr(x::esp, 8));
+        a.jmp(m_lp);
+        a.bind(m_dn);
+        a.pop(x::eax); // data fnv
+        a.pop(x::edx); // meta
+        a.add(x::esp, 4);
+        a.pop(x::ebp);
+        a.xor_(x::edx,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::edx, static_cast<int32_t>(x86_mf_meta ^ hdr.session_salt));
+        a.jne(m_bad);
+        a.xor_(x::eax,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::eax, static_cast<int32_t>(x86_mf_fnv ^ hdr.session_salt));
+        a.je(m_ok);
+        a.bind(m_bad);
+        a.ud2();
+        a.bind(m_ok);
     }
 
     // Fold sealed .text windows + DOS hash into win_mix (accumulated into [esp-4] via esi -> edi).

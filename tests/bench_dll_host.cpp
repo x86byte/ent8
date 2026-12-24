@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto f_digest = (fn_digest_t)GetProcAddress(h, "dll_compute_digest");
-    auto f_xform  = (fn_xform_t)GetProcAddress(h, "dll_transform_buffer");
+    auto f_xform = (fn_xform_t)GetProcAddress(h, "dll_transform_buffer");
     if (!f_digest || !f_xform) {
         fprintf(stderr, "GetProcAddress failed\n");
         FreeLibrary(h);
@@ -35,8 +35,8 @@ int main(int argc, char** argv) {
     for (uint32_t i = 0; i < 256; ++i)
         sum = sum * 31u + buf[i];
 
-    printf("digest1=%016llx digest2=%016llx crc=%08x sum=%08x\n",
-           (unsigned long long)d1, (unsigned long long)d2, crc, sum);
+    printf("digest1=%016llx digest2=%016llx crc=%08x sum=%08x\n", (unsigned long long)d1, (unsigned long long)d2, crc,
+           sum);
     FreeLibrary(h);
     return 0;
 }

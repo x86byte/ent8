@@ -478,6 +478,7 @@ class obfuscator {
         bool cfg_cleared = false;
         bool cet_preserved = false;
         bool authenticode_stripped = false;
+        bool is_rust = false;
     };
 
     explicit obfuscator(PeFile* pe);

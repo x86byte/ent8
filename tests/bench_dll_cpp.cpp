@@ -13,8 +13,7 @@ static uint64_t mix64(uint64_t x) {
     return x;
 }
 
-extern "C" __declspec(dllexport)
-uint64_t dll_compute_digest(uint64_t seed, uint32_t rounds) {
+extern "C" __declspec(dllexport) uint64_t dll_compute_digest(uint64_t seed, uint32_t rounds) {
     uint64_t acc = seed ^ g_init_cookie ^ 0x9E3779B97F4A7C15ULL;
     for (uint32_t i = 0; i < rounds; ++i) {
         uint32_t mode = (uint32_t)((acc ^ i) & 3u);
@@ -31,8 +30,7 @@ uint64_t dll_compute_digest(uint64_t seed, uint32_t rounds) {
     return acc;
 }
 
-extern "C" __declspec(dllexport)
-uint32_t dll_transform_buffer(uint8_t* buf, uint32_t len, uint32_t key) {
+extern "C" __declspec(dllexport) uint32_t dll_transform_buffer(uint8_t* buf, uint32_t len, uint32_t key) {
     uint32_t crc = 0x811C9DC5u ^ key;
     for (uint32_t i = 0; i < len; ++i) {
         uint8_t b = buf[i];

@@ -82,7 +82,23 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     ent8::oep::Plan oep_vm{};
     oep_vm.init_random();
     const bool is_dll_img = (fh->Characteristics & IMAGE_FILE_DLL) != 0;
-    auto oep_eng = oep_vm.emit_x64(oep_rt, oep_slots, true, opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE, !is_dll_img);
+    bool early_has_tls = false;
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS &&
+        opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress != 0) {
+        const uint32_t t_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
+        if (static_cast<uint64_t>(t_rva) + sizeof(IMAGE_TLS_DIRECTORY64) <= buf_sz64) {
+            uint64_t cb_va = 0;
+            memcpy(&cb_va, buf + t_rva + offsetof(IMAGE_TLS_DIRECTORY64, AddressOfCallBacks), sizeof(cb_va));
+            if (cb_va >= opt->ImageBase && (cb_va - opt->ImageBase) + sizeof(uint64_t) <= buf_sz64) {
+                uint64_t cb0 = 0;
+                memcpy(&cb0, buf + (cb_va - opt->ImageBase), sizeof(cb0));
+                if (cb0 != 0)
+                    early_has_tls = true;
+            }
+        }
+    }
+    auto oep_eng =
+        oep_vm.emit_x64(oep_rt, oep_slots, true, opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE, !is_dll_img, !early_has_tls);
     const uint32_t vm_code_sz = oep_eng.code_sz();
     const uint32_t vm_htab_sz = 256u * 4u;
     const uint32_t vm_sbox_sz = 512u;
@@ -3062,7 +3078,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         }
     }
     ent8::oep::Plan::patch_integrity_checks(oep_eng, epi_rva, epi_len, epi_fnv, prolog_len, prolog_fnv);
-    ent8::oep::Plan::patch_decoy_fnv(oep_eng, oep_vm.hash_decoy_ndata(buf + ndata_rva, oep_slots));
+    ent8::oep::Plan::patch_decoy_fnv(oep_eng, oep_vm.hash_decoy_ndata(buf + ndata_rva, oep_slots, !early_has_tls));
     memcpy(buf + vm_code_rva, oep_eng.code.data(), oep_eng.code.size());
 
     // Seal table-driven OEP VM handler table, encrypted S-boxes, bytecode, masked RVAs, and split target shares.

@@ -110,6 +110,7 @@ target_link_libraries(ent8_lib PUBLIC
     Zydis
     asmjit::asmjit
     raw_pdb
+    bcrypt
 )
 
 add_executable(ent8 src/Driver/Ent8Main.cpp)

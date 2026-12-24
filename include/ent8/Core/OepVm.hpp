@@ -248,7 +248,7 @@ namespace ent8::oep {
             patch_u32_end(eng.code, eng.prolog_fnv_imm_end, prolog_fnv);
         }
 
-        static uint64_t decoy_dword_mask(const ScatteredSlots& slots) {
+        static uint64_t decoy_dword_mask(const ScatteredSlots& slots, bool seal_tls_slots = false) {
             uint64_t mask = ~0ULL;
             auto clear_slot = [&](uint32_t off) {
                 const uint32_t idx = off >> 2;
@@ -259,8 +259,10 @@ namespace ent8::oep {
                 clear_slot(slots.key_offs[i]);
                 clear_slot(slots.ep_acc_offs[i]);
                 clear_slot(slots.ep_aux_offs[i]);
-                clear_slot(slots.tls_acc_offs[i]);
-                clear_slot(slots.tls_aux_offs[i]);
+                if (!seal_tls_slots) {
+                    clear_slot(slots.tls_acc_offs[i]);
+                    clear_slot(slots.tls_aux_offs[i]);
+                }
             }
             clear_slot(slots.vm_code_off);
             clear_slot(slots.vm_htab_off);
@@ -270,8 +272,9 @@ namespace ent8::oep {
             return mask;
         }
 
-        uint32_t hash_decoy_ndata(const uint8_t* ndata0, const ScatteredSlots& slots) const {
-            const uint64_t mask = decoy_dword_mask(slots);
+        uint32_t hash_decoy_ndata(const uint8_t* ndata0, const ScatteredSlots& slots,
+                                  bool seal_tls_slots = false) const {
+            const uint64_t mask = decoy_dword_mask(slots, seal_tls_slots);
             uint32_t h = 2166136261u ^ tag_dom;
             for (uint32_t i = 0; i < 64u; ++i) {
                 if ((mask & (1ULL << i)) == 0ULL)
@@ -1067,7 +1070,7 @@ namespace ent8::oep {
         //   stack before call: [rsp+0]=mode_flag, [rsp+8]=bad_delta, [rsp+16]=ndata_rva
         // Returns resolved target RVA in eax (wipes frame and faults with ud2 on tamper).
         EmittedEngine emit_x64(asmjit::JitRuntime& rt, const ScatteredSlots& slots, bool has_tls,
-                               bool is_native = false, bool allow_wipe = false) const {
+                               bool is_native = false, bool allow_wipe = false, bool seal_tls_slots = false) const {
             namespace x = asmjit::x86;
             asmjit::CodeHolder ch;
             ch.init(rt.environment());
@@ -1873,7 +1876,7 @@ namespace ent8::oep {
             }
 
             // Seal all unused/decoy DWORDs (and resolver_off) in .ent80[0..256) so flipping any byte fails closed.
-            const uint64_t dmask64 = decoy_dword_mask(slots);
+            const uint64_t dmask64 = decoy_dword_mask(slots, seal_tls_slots);
             a.mov(x::edx, 0x66778899);
             const size_t x64_decoy_fnv_end = ch.textSection()->buffer().size();
             asmjit::Label skip_dec64 = a.newLabel();
@@ -2002,7 +2005,7 @@ namespace ent8::oep {
         //   cdecl pushed args: image_base, win_mix, tail_fnv, vm_fnv, mode_flag, bad_delta, ndata_rva
         // Returns resolved target RVA in eax (wipes frame and faults with ud2 on tamper).
         EmittedEngine emit_x86(asmjit::JitRuntime&, const ScatteredSlots& slots, bool is_native = false,
-                               bool allow_wipe = false) const {
+                               bool allow_wipe = false, bool seal_tls_slots = false) const {
             namespace x = asmjit::x86;
             asmjit::CodeHolder ch;
             ch.init(asmjit::Environment(asmjit::Arch::kX86));
@@ -2780,7 +2783,7 @@ namespace ent8::oep {
             }
 
             // Seal all unused/decoy DWORDs in .ent80[0..256) so flipping any byte fails closed.
-            const uint64_t dmask32 = decoy_dword_mask(slots);
+            const uint64_t dmask32 = decoy_dword_mask(slots, seal_tls_slots);
             const uint32_t dm_lo = static_cast<uint32_t>(dmask32 & 0xFFFFFFFFu);
             const uint32_t dm_hi = static_cast<uint32_t>(dmask32 >> 32);
             a.mov(x::eax, 0x66778899);

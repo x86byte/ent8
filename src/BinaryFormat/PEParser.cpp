@@ -578,12 +578,31 @@ void PeFile::save(const string& out_path, PIMAGE_SECTION_HEADER new_section, uin
     if (size_of_image() > buf_.size())
         throw runtime_error("PeFile::save: SizeOfImage exceeds backing image buffer");
     const filesystem::path out_fpath = ent8_path_from_utf8(out_path);
-    ofstream ofs(out_fpath, ios::binary | ios::trunc);
-    if (!ofs)
-        throw runtime_error("PeFile::save: cannot open output: " + out_path);
-    vector<char> io_buf(1024u * 1024u);
-    ofs.rdbuf()->pubsetbuf(io_buf.data(), (streamsize)io_buf.size());
-    if (!ofs.write(reinterpret_cast<char*>(buf_.data()), size_of_image()))
-        throw runtime_error("PeFile::save: write failed");
-    ofs.close();
+    const filesystem::path tmp_fpath =
+        out_fpath.wstring() + L".ent8_tmp_" + to_wstring(GetCurrentProcessId()) + L".tmp";
+    {
+        ofstream ofs(tmp_fpath, ios::binary | ios::trunc);
+        if (!ofs)
+            throw runtime_error("PeFile::save: cannot open temp output: " + out_path);
+        vector<char> io_buf(1024u * 1024u);
+        ofs.rdbuf()->pubsetbuf(io_buf.data(), (streamsize)io_buf.size());
+        if (!ofs.write(reinterpret_cast<char*>(buf_.data()), size_of_image()) || !ofs.flush()) {
+            ofs.close();
+            error_code ec;
+            filesystem::remove(tmp_fpath, ec);
+            throw runtime_error("PeFile::save: write failed");
+        }
+        ofs.close();
+        if (ofs.fail()) {
+            error_code ec;
+            filesystem::remove(tmp_fpath, ec);
+            throw runtime_error("PeFile::save: close failed");
+        }
+    }
+    if (!MoveFileExW(tmp_fpath.c_str(), out_fpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD err = GetLastError();
+        error_code ec;
+        filesystem::remove(tmp_fpath, ec);
+        throw runtime_error("PeFile::save: atomic rename failed (err=" + to_string(err) + ")");
+    }
 }

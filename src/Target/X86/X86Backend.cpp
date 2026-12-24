@@ -1456,7 +1456,27 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         str_cnt = 0;
     }
 
-    // Pre-compute x86 full DOS header + immutable NT/OptionalHeader32 + section table digest
+    // Break verbatim TimeDateStamp correlation, rename .00cfg to .ent83+ watermark, and keep .reloc mapped.
+    const char* x86_cfg_name = ".00cfg";
+    char x86_cfg_buf[8]{};
+    if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
+        pe->file_hdr()->TimeDateStamp = (ent8_rand32() | 1u);
+        if (auto* cfg_s = pe->section(".00cfg")) {
+            for (int ci = 3; ci <= 9; ++ci) {
+                snprintf(x86_cfg_buf, sizeof(x86_cfg_buf), ".ent8%d", ci);
+                if (!pe->section(x86_cfg_buf)) {
+                    memset(cfg_s->Name, 0, sizeof(cfg_s->Name));
+                    memcpy(cfg_s->Name, x86_cfg_buf, strlen(x86_cfg_buf));
+                    x86_cfg_name = x86_cfg_buf;
+                    break;
+                }
+            }
+        }
+        if (auto* rel_s = pe->section(".reloc"))
+            rel_s->Characteristics &= ~IMAGE_SCN_MEM_DISCARDABLE;
+    }
+
+    // Pre-compute x86 full DOS header + immutable NT/OptionalHeader32 + DataDirs + section table digest
     // BEFORE emitting the stub so the stub can verify them at load time.
     const uint32_t x86_dos_lfanew = static_cast<uint32_t>(pe->dos()->e_lfanew);
     uint32_t x86_dos_hash = seal_hash_basis_;
@@ -1476,6 +1496,19 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             memcpy(&dw, buf + x86_dos_lfanew + no, 4u);
             x86_mix32(x86_dos_hash, dw);
         }
+        const uint32_t ndd = pe->num_data_dirs();
+        for (uint32_t di = 0u; di < 16u; ++di) {
+            if (di == IMAGE_DIRECTORY_ENTRY_SECURITY)
+                continue;
+            if (di < ndd) {
+                const auto dd = pe->data_dir(di);
+                x86_mix32(x86_dos_hash, dd.VirtualAddress);
+                x86_mix32(x86_dos_hash, dd.Size);
+            } else {
+                x86_mix32(x86_dos_hash, 0u);
+                x86_mix32(x86_dos_hash, 0u);
+            }
+        }
         auto* sh0 = pe->first_section();
         const int nsec0 = min(pe->section_count(), 96);
         for (int si = 0; si < nsec0; ++si) {
@@ -1490,9 +1523,21 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             }
             x86_mix32(x86_dos_hash, sh0[si].VirtualAddress);
             x86_mix32(x86_dos_hash, sh0[si].PointerToRawData);
+            x86_mix32(x86_dos_hash, sh0[si].PointerToRelocations);
+            x86_mix32(x86_dos_hash, sh0[si].PointerToLinenumbers);
+            x86_mix32(x86_dos_hash, static_cast<uint32_t>(sh0[si].NumberOfRelocations) |
+                                        (static_cast<uint32_t>(sh0[si].NumberOfLinenumbers) << 16));
             x86_mix32(x86_dos_hash, sh0[si].Characteristics);
         }
     }
+    const uint32_t x86_hdr_pad_start = x86_dos_lfanew + 24u + pe->file_hdr()->SizeOfOptionalHeader +
+                                       static_cast<uint32_t>(pe->section_count()) * sizeof(IMAGE_SECTION_HEADER);
+    const uint32_t x86_hdr_pad_end = min<uint32_t>(buf_sz, pe->size_of_headers());
+    const uint32_t x86_hdr_pad_len = (x86_hdr_pad_end > x86_hdr_pad_start) ? (x86_hdr_pad_end - x86_hdr_pad_start) : 0u;
+    const uint32_t x86_hdr_pad_fnv = (x86_hdr_pad_len > 0u)
+                                         ? x86_fnv1a_span(buf + x86_hdr_pad_start, x86_hdr_pad_len, seal_hash_basis_,
+                                                          seal_hash_prime_, seal_hash_rot_)
+                                         : 0u;
     uint32_t x86_tramp_fnv = seal_hash_basis_;
     uint32_t x86_tramp_key_obf = 0u;
     if (x86_tramp_rva != 0u && x86_tramp_cnt > 0u) {
@@ -1600,33 +1645,120 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     const uint32_t x86_gap_len = PE_NDATA_TABLES_OFFSET - PE_NDATA_EXT_SEAL_OFF;
     const uint32_t x86_gap_fnv =
         x86_fnv1a_span(buf + x86_gap_off, x86_gap_len, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
+    const uint32_t x86_tbl_chk_len =
+        (x86_nd_limit > PE_NDATA_TABLES_OFFSET) ? (x86_nd_limit - PE_NDATA_TABLES_OFFSET) : 0u;
+    const uint32_t x86_tbl_chk_fnv = (x86_tbl_chk_len > 0u)
+                                         ? x86_fnv1a_span(buf + ndata_rva + PE_NDATA_TABLES_OFFSET, x86_tbl_chk_len,
+                                                          seal_hash_basis_, seal_hash_prime_, seal_hash_rot_)
+                                         : 0u;
+    uint32_t x86_e80_tail_off = 0u, x86_e80_tail_len = 0u, x86_e80_tail_fnv = 0u;
+    if (x86_tramp_off > 0u) {
+        const uint32_t after_tramp = x86_tramp_off + x86_tramp_cnt * 4u;
+        if (sec_keys->SizeOfRawData > after_tramp &&
+            static_cast<uint64_t>(ndata_rva) + sec_keys->SizeOfRawData <= buf_sz) {
+            x86_e80_tail_off = after_tramp;
+            x86_e80_tail_len = sec_keys->SizeOfRawData - after_tramp;
+            x86_e80_tail_fnv = x86_fnv1a_span(buf + ndata_rva + x86_e80_tail_off, x86_e80_tail_len, seal_hash_basis_,
+                                              seal_hash_prime_, seal_hash_rot_);
+        }
+    }
+    const uint32_t x86_e81_tail_len = (sec_stub->SizeOfRawData > 8192u) ? (sec_stub->SizeOfRawData - 8192u) : 0u;
+    const uint32_t x86_e81_tail_fnv =
+        (x86_e81_tail_len > 0u && static_cast<uint64_t>(sec_stub->VirtualAddress) + sec_stub->SizeOfRawData <= buf_sz)
+            ? x86_fnv1a_span(buf + sec_stub->VirtualAddress + 8192u, x86_e81_tail_len, seal_hash_basis_,
+                             seal_hash_prime_, seal_hash_rot_)
+            : 0u;
 
-    // Build full reloc/table-free .rdata manifest verified once inside init_go before string decryption.
+    // Build full reloc/table-free immutable section manifest verified once inside init_go before string decryption.
     struct X86RdSpan {
         uint32_t rva;
         uint32_t len;
     };
 
+    vector<pair<uint32_t, uint32_t>> x86_rd_excl;
+    for (uint32_t rr : orig_hl_rvas)
+        x86_rd_excl.emplace_back(rr, rr + 4u);
+    for (uint32_t tr : x86_tramp_imm_rvas)
+        x86_rd_excl.emplace_back(tr, tr + 4u);
+    auto x86_push_excl = [&](uint32_t s, uint32_t sz) {
+        if (s == 0u || sz == 0u)
+            return;
+        const uint32_t e = min<uint32_t>(buf_sz, s + sz);
+        if (e > s)
+            x86_rd_excl.emplace_back(s, e);
+    };
+    for (uint32_t di :
+         {static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IAT), static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT),
+          static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_TLS),
+          static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT)}) {
+        if (pe->num_data_dirs() > di) {
+            const auto dd = pe->data_dir(di);
+            x86_push_excl(dd.VirtualAddress, dd.Size);
+        }
+    }
+    if (pe->num_data_dirs() > IMAGE_DIRECTORY_ENTRY_IMPORT) {
+        const auto imp_dd = pe->data_dir(IMAGE_DIRECTORY_ENTRY_IMPORT);
+        if (imp_dd.VirtualAddress != 0u) {
+            const uint32_t iend = imp_dd.Size ? min<uint32_t>(buf_sz, imp_dd.VirtualAddress + imp_dd.Size) : buf_sz;
+            for (uint32_t off = imp_dd.VirtualAddress; off + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= iend;
+                 off += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+                const auto* dsc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(buf + off);
+                if (!dsc->Name && !dsc->FirstThunk)
+                    break;
+                if (dsc->FirstThunk && dsc->FirstThunk < buf_sz) {
+                    uint32_t n = 0;
+                    while (static_cast<uint64_t>(dsc->FirstThunk) + (static_cast<uint64_t>(n) + 1u) * 4u <= buf_sz) {
+                        uint32_t tv = 0;
+                        memcpy(&tv, buf + dsc->FirstThunk + n * 4u, 4u);
+                        ++n;
+                        if (tv == 0u)
+                            break;
+                    }
+                    x86_push_excl(dsc->FirstThunk, n * 4u);
+                }
+            }
+        }
+    }
+    if (pe->num_data_dirs() > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
+        const auto lc_dd = pe->data_dir(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG);
+        if (lc_dd.VirtualAddress != 0u && lc_dd.Size >= 0x40u &&
+            static_cast<uint64_t>(lc_dd.VirtualAddress) + 0x40u <= buf_sz) {
+            uint32_t sc_va = 0u;
+            memcpy(&sc_va, buf + lc_dd.VirtualAddress + 0x3Cu, 4u);
+            const uint32_t img_base32 = pe->opt_hdr32()->ImageBase;
+            if (sc_va >= img_base32 && (sc_va - img_base32) + 8u <= buf_sz)
+                x86_push_excl(sc_va - img_base32, 8u);
+        }
+    }
+    sort(x86_rd_excl.begin(), x86_rd_excl.end());
+
     vector<X86RdSpan> x86_rd_spans;
-    if (auto* rd_s = pe->section(".rdata")) {
-        const uint32_t rs = rd_s->VirtualAddress;
-        const uint32_t re = min<uint32_t>(buf_sz, rs + min(rd_s->Misc.VirtualSize, rd_s->SizeOfRawData));
-        uint32_t cur = rs;
-        while (cur < re && x86_rd_spans.size() < 8192u) {
-            auto it = upper_bound(x86_relocs.begin(), x86_relocs.end(), cur,
-                                  [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
-            if (it != x86_relocs.begin() && (it - 1)->second > cur) {
-                cur = (it - 1)->second;
+    vector<const char*> x86_ro_secs = {".rdata", ".pdata", ".xdata", ".idata", ".tls", x86_cfg_name, ".reloc"};
+    if (!x86_is_dll && pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE)
+        x86_ro_secs.push_back(".data");
+    for (const char* snm : x86_ro_secs) {
+        if (auto* rd_s = pe->section(snm)) {
+            if ((rd_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0u || rd_s->VirtualAddress >= buf_sz)
                 continue;
+            const uint32_t rs = rd_s->VirtualAddress;
+            const uint32_t re = min<uint32_t>(buf_sz, rs + rd_s->SizeOfRawData);
+            uint32_t cur = rs;
+            while (cur < re && x86_rd_spans.size() < 8192u) {
+                auto it = upper_bound(x86_rd_excl.begin(), x86_rd_excl.end(), cur,
+                                      [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+                if (it != x86_rd_excl.begin() && (it - 1)->second > cur) {
+                    cur = (it - 1)->second;
+                    continue;
+                }
+                const uint32_t seg_end = (it != x86_rd_excl.end() && it->first < re) ? it->first : re;
+                if (seg_end > cur) {
+                    if (!x86_rd_spans.empty() && x86_rd_spans.back().rva + x86_rd_spans.back().len == cur)
+                        x86_rd_spans.back().len += (seg_end - cur);
+                    else
+                        x86_rd_spans.push_back({cur, seg_end - cur});
+                }
+                cur = (seg_end < re) ? seg_end : re;
             }
-            const uint32_t seg_end = (it != x86_relocs.end() && it->first < re) ? it->first : re;
-            if (seg_end > cur) {
-                if (!x86_rd_spans.empty() && x86_rd_spans.back().rva + x86_rd_spans.back().len == cur)
-                    x86_rd_spans.back().len += (seg_end - cur);
-                else
-                    x86_rd_spans.push_back({cur, seg_end - cur});
-            }
-            cur = (seg_end < re) ? seg_end : re;
         }
     }
     uint32_t x86_rd_rva = 0u, x86_rd_cnt = 0u, x86_rd_meta = seal_hash_basis_, x86_rd_fnv = seal_hash_basis_;
@@ -1693,11 +1825,17 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.bind(dbg_ok);
     }
 
-    // Atomic 0 -> 2 -> 1 init guard (safe for EXE and DLL DllMain re-entry).
+    // Atomic 0 -> 2 -> 1 init guard (safe for EXE/DLL re-entry; rejects corrupt states & bounds spin).
     asmjit::Label init_wait = a.newLabel(), init_go = a.newLabel(), init_skip = a.newLabel();
+    asmjit::Label init_bad = a.newLabel();
     asmjit::Label resolver_lbl = a.newLabel();
     asmjit::Label nt_find_lbl = a.newLabel();
+    asmjit::Label x86_tf_slow_lbl = a.newLabel();
+    asmjit::Label x86_span_chk_lbl = a.newLabel();
+    size_t x86_sg_rva_end = 0, x86_sg_len_end = 0, x86_sg_fnv_end = 0;
+    size_t x86_ct_rva_end = 0, x86_ct_len_end = 0, x86_ct_fnv_end = 0;
     a.lea(x::edi, x::dword_ptr(x::ebp, (int32_t)(ndata_rva + PE_NDATA_INIT_FLAG_OFF)));
+    a.mov(x::edx, 0x00200000);
     a.bind(init_wait);
     a.xor_(x::eax, x::eax);
     a.mov(x::ecx, 2);
@@ -1705,9 +1843,71 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     a.jz(init_go);
     a.cmp(x::eax, 1);
     a.je(init_skip);
+    a.cmp(x::eax, 2);
+    a.jne(init_bad);
+    a.dec(x::edx);
+    a.jz(init_bad);
     a.pause();
     a.jmp(init_wait);
+    a.bind(init_bad);
+    a.ud2();
     a.bind(init_go);
+
+    if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
+        asmjit::Label tf_skip = a.newLabel(), tf_tsc_ok = a.newLabel(), tf_bad = a.newLabel();
+        a.jmp(tf_skip);
+        a.bind(x86_tf_slow_lbl);
+        a.push(x::eax);
+        a.push(x::ecx);
+        a.push(x::edx);
+        a.pushfd();
+        a.mov(x::eax, x::dword_ptr(x::esp));
+        a.test(x::eax, 0x100);
+        a.jnz(tf_bad);
+        a.rdtsc();
+        a.sub(x::eax, x::dword_ptr(x::esp, 20));
+        a.sbb(x::edx, x::dword_ptr(x::esp, 24));
+        a.jb(tf_tsc_ok);
+        a.test(x::edx, x::edx);
+        a.jnz(tf_bad);
+        a.cmp(x::eax, 0x40000000);
+        a.jae(tf_bad);
+        a.bind(tf_tsc_ok);
+        a.popfd();
+        a.pop(x::edx);
+        a.pop(x::ecx);
+        a.pop(x::eax);
+        a.ret();
+        a.bind(tf_bad);
+        a.ud2();
+        a.bind(tf_skip);
+    }
+    auto x86_loop_t0_begin = [&]() {
+        if (pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE)
+            return;
+        a.sub(x::esp, 8);
+        a.push(x::eax);
+        a.push(x::edx);
+        a.rdtsc();
+        a.mov(x::dword_ptr(x::esp, 8), x::eax);
+        a.mov(x::dword_ptr(x::esp, 12), x::edx);
+        a.pop(x::edx);
+        a.pop(x::eax);
+    };
+    auto x86_loop_t0_end = [&]() {
+        if (pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE)
+            return;
+        a.lea(x::esp, x::dword_ptr(x::esp, 8));
+    };
+    auto x86_emit_tf_trap = [&](const x::Gp& ctr32, uint32_t mask) {
+        if (pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE)
+            return;
+        asmjit::Label tf_ok = a.newLabel();
+        a.test(ctr32, static_cast<int32_t>(mask));
+        a.jnz(tf_ok);
+        a.call(x86_tf_slow_lbl);
+        a.bind(tf_ok);
+    };
 
     // Enforce strike==0 and poisoned pre-init tamper cookie before running one-time init.
     {
@@ -1725,46 +1925,77 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.bind(pi_ok);
     }
 
-    // Verify pre-stub padding and unused .ent80 gap before decryption.
+    // Shared compact span integrity helper (esi=rva, ecx=len, eax=expected_fnv^salt; ebp=image_base).
     {
-        asmjit::Label ps_l = a.newLabel(), ps_ok = a.newLabel();
-        a.lea(x::esi, x::dword_ptr(x::ebp, static_cast<int32_t>(sec_stub->VirtualAddress)));
-        a.mov(x::ecx, static_cast<int32_t>(x86_stub_off));
+        asmjit::Label sc_skip = a.newLabel(), sc_lp = a.newLabel(), sc_ret = a.newLabel();
+        a.jmp(sc_skip);
+        a.bind(x86_span_chk_lbl);
+        a.test(x::ecx, x::ecx);
+        a.jz(sc_ret);
+        a.push(x::eax);
+        a.add(x::esi, x::ebp);
         a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
-        a.bind(ps_l);
+        x86_loop_t0_begin();
+        a.bind(sc_lp);
+        x86_emit_tf_trap(x::ecx, 0x3FFu);
         a.movzx(x::edx, x::byte_ptr(x::esi));
         a.xor_(x::eax, x::edx);
         a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
         a.rol(x::eax, seal_hash_rot_);
         a.inc(x::esi);
         a.dec(x::ecx);
-        a.jnz(ps_l);
+        a.jnz(sc_lp);
+        x86_loop_t0_end();
+        if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
+            a.pushfd();
+            a.pop(x::edx);
+            a.and_(x::edx, 0x100);
+            a.xor_(x::eax, x::edx);
+        }
         a.xor_(x::eax,
                x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
-        a.cmp(x::eax, static_cast<int32_t>(x86_pre_stub_fnv ^ hdr.session_salt));
-        a.je(ps_ok);
+        a.pop(x::edx);
+        a.cmp(x::eax, x::edx);
+        a.je(sc_ret);
         a.ud2();
-        a.bind(ps_ok);
-
-        asmjit::Label gp_l = a.newLabel(), gp_ok = a.newLabel();
-        a.lea(x::esi, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_gap_off)));
-        a.mov(x::ecx, static_cast<int32_t>(x86_gap_len));
-        a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
-        a.bind(gp_l);
-        a.movzx(x::edx, x::byte_ptr(x::esi));
-        a.xor_(x::eax, x::edx);
-        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
-        a.rol(x::eax, seal_hash_rot_);
-        a.inc(x::esi);
-        a.dec(x::ecx);
-        a.jnz(gp_l);
-        a.xor_(x::eax,
-               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
-        a.cmp(x::eax, static_cast<int32_t>(x86_gap_fnv ^ hdr.session_salt));
-        a.je(gp_ok);
-        a.ud2();
-        a.bind(gp_ok);
+        a.bind(sc_ret);
+        a.ret();
+        a.bind(sc_skip);
     }
+    auto x86_emit_span_check = [&](uint32_t rva, uint32_t len, uint32_t fnv) {
+        if (len == 0u)
+            return;
+        a.mov(x::esi, static_cast<int32_t>(rva));
+        a.mov(x::ecx, static_cast<int32_t>(len));
+        a.mov(x::eax, static_cast<int32_t>(fnv ^ hdr.session_salt));
+        a.call(x86_span_chk_lbl);
+    };
+    if (x86_hdr_pad_len > 0u)
+        x86_emit_span_check(x86_hdr_pad_start, x86_hdr_pad_len, x86_hdr_pad_fnv);
+    x86_emit_span_check(sec_stub->VirtualAddress, x86_stub_off, x86_pre_stub_fnv);
+    x86_emit_span_check(x86_gap_off, x86_gap_len, x86_gap_fnv);
+    if (x86_tbl_chk_len > 0u)
+        x86_emit_span_check(ndata_rva + PE_NDATA_TABLES_OFFSET, x86_tbl_chk_len, x86_tbl_chk_fnv);
+    if (x86_e80_tail_len > 0u)
+        x86_emit_span_check(ndata_rva + x86_e80_tail_off, x86_e80_tail_len, x86_e80_tail_fnv);
+    if (x86_e81_tail_len > 0u)
+        x86_emit_span_check(sec_stub->VirtualAddress + 8192u, x86_e81_tail_len, x86_e81_tail_fnv);
+    // Patched after stub emission to seal [x86_stub_off + sb.size(), 8192).
+    a.mov(x::esi, 0x11223344);
+    x86_sg_rva_end = ch.textSection()->buffer().size();
+    a.mov(x::ecx, 0x22334455);
+    x86_sg_len_end = ch.textSection()->buffer().size();
+    a.mov(x::eax, 0x33445566);
+    x86_sg_fnv_end = ch.textSection()->buffer().size();
+    a.call(x86_span_chk_lbl);
+    // Patched after stub emission to seal .ent82 tail [total_size_used, sec_code->SizeOfRawData).
+    a.mov(x::esi, 0x11223344);
+    x86_ct_rva_end = ch.textSection()->buffer().size();
+    a.mov(x::ecx, 0x22334455);
+    x86_ct_len_end = ch.textSection()->buffer().size();
+    a.mov(x::eax, 0x33445566);
+    x86_ct_fnv_end = ch.textSection()->buffer().size();
+    a.call(x86_span_chk_lbl);
 
     // Verify full reloc/table-free .rdata manifest once before string decryption.
     if (x86_rd_cnt > 0u && x86_rd_rva != 0u) {
@@ -1793,9 +2024,11 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.mov(x::edi, x::dword_ptr(x::esp, 12));
         a.add(x::edi, x::eax);
         a.mov(x::eax, x::dword_ptr(x::esp, 0));
+        x86_loop_t0_begin();
         a.bind(rm_dw);
         a.cmp(x::ecx, 4);
         a.jb(rm_bc);
+        x86_emit_tf_trap(x::edi, 0x3FCu);
         a.xor_(x::eax, x::dword_ptr(x::edi));
         a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
         a.rol(x::eax, seal_hash_rot_);
@@ -1803,6 +2036,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.sub(x::ecx, 4);
         a.jmp(rm_dw);
         a.bind(rm_bc);
+        x86_loop_t0_end();
         a.test(x::ecx, x::ecx);
         a.jz(rm_nx);
         a.bind(rm_bl);
@@ -1841,13 +2075,16 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.lea(x::esi, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_tramp_rva)));
         a.mov(x::ecx, static_cast<int32_t>(x86_tramp_cnt));
         a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
+        x86_loop_t0_begin();
         a.bind(xt_h);
+        x86_emit_tf_trap(x::ecx, 0xFFu);
         a.xor_(x::eax, x::dword_ptr(x::esi));
         a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
         a.rol(x::eax, seal_hash_rot_);
         a.add(x::esi, 4);
         a.dec(x::ecx);
         a.jnz(xt_h);
+        x86_loop_t0_end();
         a.xor_(x::eax,
                x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
         a.cmp(x::eax, static_cast<int32_t>(x86_tramp_fnv ^ hdr.session_salt));
@@ -2264,7 +2501,9 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     a.lea(x::esi, x::dword_ptr(x::ebp, (int32_t)stub_rva));
     a.mov(x::ecx, (int32_t)hash_end_off);
     a.mov(x::eax, (int32_t)seal_hash_basis_);
+    x86_loop_t0_begin();
     a.bind(hash_l);
+    x86_emit_tf_trap(x::ecx, 0x3FFu);
     a.movzx(x::edx, x::byte_ptr(x::esi));
     a.xor_(x::eax, x::edx);
     a.imul(x::eax, x::eax, (int32_t)seal_hash_prime_);
@@ -2272,6 +2511,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     a.inc(x::esi);
     a.dec(x::ecx);
     a.jnz(hash_l);
+    x86_loop_t0_end();
     a.xor_(x::eax, x::dword_ptr(x::ebp, (int32_t)(ndata_seal_rva_ + offsetof(Ent8SealHeader, sealed_stub_fnv))));
     a.cmp(x::eax, (int32_t)seal_mask_mul_);
     a.je(hash_ok);
@@ -2327,7 +2567,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     };
     if (auto* txt_s = pe->section(".text")) {
         const uint32_t ts = txt_s->VirtualAddress;
-        const uint32_t te = min<uint32_t>(buf_sz, ts + min(txt_s->Misc.VirtualSize, txt_s->SizeOfRawData));
+        const uint32_t te = min<uint32_t>(buf_sz, ts + txt_s->SizeOfRawData);
         x86_append_spans(ts, te);
     }
     if (sec_code && x86_code_off >= 32u) {
@@ -2402,6 +2642,31 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             a.jmp(nt_lp);
             a.bind(nt_dn);
 
+            {
+                asmjit::Label dd_lp = a.newLabel(), dd_z = a.newLabel(), dd_nx = a.newLabel();
+                a.xor_(x::ecx, x::ecx);
+                a.bind(dd_lp);
+                a.cmp(x::ecx, IMAGE_DIRECTORY_ENTRY_SECURITY);
+                a.je(dd_nx);
+                a.xor_(x::edx, x::edx);
+                a.xor_(x::edi, x::edi);
+                a.cmp(x::ecx, x::dword_ptr(x::esi, 0x74));
+                a.jae(dd_z);
+                a.mov(x::edx, x::dword_ptr(x::esi, x::ecx, 3, 0x78));
+                a.mov(x::edi, x::dword_ptr(x::esi, x::ecx, 3, 0x7C));
+                a.bind(dd_z);
+                a.xor_(x::eax, x::edx);
+                a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+                a.rol(x::eax, seal_hash_rot_);
+                a.xor_(x::eax, x::edi);
+                a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+                a.rol(x::eax, seal_hash_rot_);
+                a.bind(dd_nx);
+                a.inc(x::ecx);
+                a.cmp(x::ecx, 16);
+                a.jb(dd_lp);
+            }
+
             asmjit::Label s_lp = a.newLabel(), s_dn = a.newLabel();
             a.movzx(x::ecx, x::word_ptr(x::esi, 0x06)); // NumberOfSections
             a.cmp(x::ecx, 96);
@@ -2430,7 +2695,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 }
                 a.bind(s_sk);
             }
-            for (int32_t foff : {12, 20, 36}) {
+            for (int32_t foff : {12, 20, 24, 28, 32, 36}) {
                 a.xor_(x::eax, x::dword_ptr(x::esi, foff));
                 a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
                 a.rol(x::eax, seal_hash_rot_);
@@ -2476,9 +2741,11 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.mov(x::edi, x::dword_ptr(x::esp, 12)); // img_base
         a.add(x::edi, x::eax);
         a.mov(x::eax, x::dword_ptr(x::esp, 0)); // data fnv
+        x86_loop_t0_begin();
         a.bind(m_dw);
         a.cmp(x::ecx, 4);
         a.jb(m_bc);
+        x86_emit_tf_trap(x::edi, 0x3FCu);
         a.xor_(x::eax, x::dword_ptr(x::edi));
         a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
         a.rol(x::eax, seal_hash_rot_);
@@ -2486,6 +2753,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.sub(x::ecx, 4);
         a.jmp(m_dw);
         a.bind(m_bc);
+        x86_loop_t0_end();
         a.test(x::ecx, x::ecx);
         a.jz(m_nx);
         a.bind(m_bl);
@@ -2544,7 +2812,9 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.add(x::esi, x::ebp);
         a.mov(x::ecx, x::dword_ptr(x::ebp, woff + 4));
         a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
+        x86_loop_t0_begin();
         a.bind(wh_l);
+        x86_emit_tf_trap(x::ecx, 0x3FFu);
         a.movzx(x::edx, x::byte_ptr(x::esi));
         a.xor_(x::eax, x::edx);
         a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
@@ -2552,6 +2822,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.inc(x::esi);
         a.dec(x::ecx);
         a.jnz(wh_l);
+        x86_loop_t0_end();
         a.xor_(x::edi, x::eax);
         a.imul(x::edi, x::edi, static_cast<int32_t>(seal_hash_prime_));
         a.rol(x::edi, seal_hash_rot_);
@@ -2831,12 +3102,45 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     if ((uint64_t)x86_stub_off + sb.size() > 8192u || (uint64_t)stub_rva + sb.size() > buf_sz)
         throw runtime_error("x86: entry stub exceeded 8192 bytes");
     memcpy(buf + stub_rva, sb.data(), sb.size());
+    {
+        const uint32_t stub_end = x86_stub_off + static_cast<uint32_t>(sb.size());
+        const uint32_t sg_rva = sec_stub->VirtualAddress + stub_end;
+        const uint32_t sg_len = (stub_end < 8192u) ? (8192u - stub_end) : 0u;
+        const uint32_t sg_fnv =
+            (sg_len > 0u) ? (x86_fnv1a_span(buf + sg_rva, sg_len, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_) ^
+                             hdr.session_salt)
+                          : 0u;
+        if (x86_sg_rva_end >= 4 && x86_sg_rva_end <= sb.size())
+            memcpy(buf + stub_rva + x86_sg_rva_end - 4, &sg_rva, 4);
+        if (x86_sg_len_end >= 4 && x86_sg_len_end <= sb.size())
+            memcpy(buf + stub_rva + x86_sg_len_end - 4, &sg_len, 4);
+        if (x86_sg_fnv_end >= 4 && x86_sg_fnv_end <= sb.size())
+            memcpy(buf + stub_rva + x86_sg_fnv_end - 4, &sg_fnv, 4);
+
+        const uint32_t sec_align = max<uint32_t>(pe->section_alignment(), 1u);
+        const uint32_t trimmed_code = (total_size_used + sec_align - 1u) & ~(sec_align - 1u);
+        const uint32_t ct_rva = sec_code->VirtualAddress + total_size_used;
+        const uint32_t ct_len = (trimmed_code > total_size_used && trimmed_code <= sec_code->SizeOfRawData &&
+                                 static_cast<uint64_t>(sec_code->VirtualAddress) + trimmed_code <= buf_sz)
+                                    ? (trimmed_code - total_size_used)
+                                    : 0u;
+        const uint32_t ct_fnv =
+            (ct_len > 0u) ? (x86_fnv1a_span(buf + ct_rva, ct_len, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_) ^
+                             hdr.session_salt)
+                          : 0u;
+        if (x86_ct_rva_end >= 4 && x86_ct_rva_end <= sb.size())
+            memcpy(buf + stub_rva + x86_ct_rva_end - 4, &ct_rva, 4);
+        if (x86_ct_len_end >= 4 && x86_ct_len_end <= sb.size())
+            memcpy(buf + stub_rva + x86_ct_len_end - 4, &ct_len, 4);
+        if (x86_ct_fnv_end >= 4 && x86_ct_fnv_end <= sb.size())
+            memcpy(buf + stub_rva + x86_ct_fnv_end - 4, &ct_fnv, 4);
+    }
 
     // Patch stub epilogue/transfer tail & target prologue integrity checks into x86 OepVm before hashing it.
     const uint32_t x86_epi_len = (x86_xfer_end_off > hash_end_off) ? (x86_xfer_end_off - (uint32_t)hash_end_off) : 0u;
     const uint32_t x86_epi_rva = stub_rva + (uint32_t)hash_end_off;
     const uint32_t x86_epi_fnv =
-        (x86_epi_len > 0u) ? x86_oep_vm.hash_span_vm(sb.data() + hash_end_off, x86_epi_len) : 0u;
+        (x86_epi_len > 0u) ? x86_oep_vm.hash_span_vm(buf + stub_rva + hash_end_off, x86_epi_len) : 0u;
     uint32_t x86_prolog_len = 0u, x86_prolog_fnv = 0u;
     if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE && (uint64_t)orig_ep + 8u <= buf_sz) {
         bool hits_r = false;
@@ -2859,7 +3163,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     hdr.stub_rva = stub_rva;
     hdr.stub_len = (uint32_t)hash_end_off;
     const uint32_t real_hash =
-        x86_fnv1a_span(sb.data(), hash_end_off, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
+        x86_fnv1a_span(buf + stub_rva, hash_end_off, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
     const uint32_t real_vm_hash = x86_fnv1a_span(x86_oep_eng.code.data(), x86_oep_eng.code.size(), seal_hash_basis_,
                                                  seal_hash_prime_, seal_hash_rot_);
     uint32_t x86_state[8]{};

@@ -660,7 +660,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             });
 
             const uint32_t iat_tbl_bytes = (uint32_t)hidden_iats.size() * (uint32_t)sizeof(HiddenIatEntry);
-            const uint32_t keys_limit = (lazy_pool_start_ > 0) ? lazy_pool_start_ : sec_keys->SizeOfRawData;
+            uint32_t keys_limit = (lazy_pool_start_ > 0) ? lazy_pool_start_ : sec_keys->SizeOfRawData;
+            if (tramp_table_off_ > 0u && tramp_table_off_ < keys_limit)
+                keys_limit = tramp_table_off_;
             const uint32_t max_str_cap =
                 (keys_limit > PE_NDATA_TABLES_OFFSET + iat_tbl_bytes)
                     ? ((keys_limit - PE_NDATA_TABLES_OFFSET - iat_tbl_bytes) / (uint32_t)sizeof(EncStrEntry))
@@ -891,8 +893,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 if (fn.has_jumptables || fn.reloc_base_va == 0 || fn.size < 24u)
                     continue;
                 const uint32_t wrva = txt_s->VirtualAddress + fn.offset;
-                if (wrva < buf_sz64 && (buf[wrva] == 0xE9 || buf[wrva] == 0xEB))
-                    w_cands.push_back(fi);
+                if (wrva < buf_sz64) {
+                    const uint8_t b0 = buf[wrva];
+                    if (b0 == 0xE9 || b0 == 0xEB || b0 == 0xFF || b0 == 0x0F || b0 == 0x66 || b0 == 0x48 || b0 == 0x49)
+                        w_cands.push_back(fi);
+                }
             }
             sort(w_cands.begin(), w_cands.end(),
                  [&](size_t a, size_t b) { return functions[a].size > functions[b].size; });
@@ -1046,7 +1051,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             return;
         uint32_t cur = start;
         uint32_t added = 0u;
-        while (cur < end && added < max_bytes && full_spans.size() < 4096u) {
+        while (cur < end && added < max_bytes && full_spans.size() < 16384u) {
             auto it = upper_bound(excl_list.begin(), excl_list.end(), cur,
                                   [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
             if (it != excl_list.begin() && (it - 1)->second > cur) {
@@ -1139,6 +1144,24 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         mix32_hdr(real_win_mix, w_fnv);
     }
 
+    // Encrypt indirect trampoline slot table and bind its key to real_win_mix.
+    uint32_t tramp_tbl_fnv = seal_hash_basis_;
+    uint32_t tramp_key_obf = 0u;
+    if (tramp_table_rva_ != 0u && tramp_table_cnt_ > 0u &&
+        static_cast<uint64_t>(tramp_table_rva_) + static_cast<uint64_t>(tramp_table_cnt_) * 8u <= buf_sz64) {
+        tramp_key_obf = tramp_table_key_ ^ real_win_mix;
+        for (uint32_t ti = 0; ti < tramp_table_cnt_; ++ti) {
+            const uint32_t m = _rotl((tramp_table_key_ ^ (ti * tramp_table_mul_)) + tramp_table_add_, 11);
+            const uint32_t enc_lo = tramp_table_dsts_[ti] ^ m;
+            const uint32_t enc_hi = ent8_rand32();
+            const uint64_t slot_val = static_cast<uint64_t>(enc_lo) | (static_cast<uint64_t>(enc_hi) << 32);
+            memcpy(buf + tramp_table_rva_ + ti * 8u, &slot_val, 8u);
+            mix32_hdr(tramp_tbl_fnv, enc_lo);
+            mix32_hdr(tramp_tbl_fnv, enc_hi);
+        }
+        ro_restore_ranges.emplace_back(tramp_table_rva_, tramp_table_pages_sz_);
+    }
+
     // ---- 3. Polymorphic .ndata descriptor table encryption (3 selectable modes) ----
     uint8_t tbl_mode = (uint8_t)(ent8_rand32() % 3u);
     uint32_t tbl_key = (ent8_rand32() | 0x01010101u);
@@ -1180,7 +1203,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     memset(buf + ndata_seal_rva, 0, PE_NDATA_TABLES_OFFSET - PE_NDATA_SEAL_OFFSET);
     memcpy(buf + ndata_rva + PE_NDATA_EXT_SEAL_OFF, &ext_seal, sizeof(ext_seal));
     uint32_t nd_off = PE_NDATA_TABLES_OFFSET;
-    const uint32_t nd_limit = (lazy_pool_start_ > 0) ? lazy_pool_start_ : sec_keys->SizeOfRawData;
+    uint32_t nd_limit = (lazy_pool_start_ > 0) ? lazy_pool_start_ : sec_keys->SizeOfRawData;
+    if (tramp_table_off_ > 0u && tramp_table_off_ < nd_limit)
+        nd_limit = tramp_table_off_;
     if (iat_cnt > 0 && nd_off + iat_cnt * sizeof(HiddenIatEntry) <= nd_limit) {
         iat_tbl_rva = ndata_rva + nd_off;
         for (uint32_t idx = 0; idx < iat_cnt; ++idx) {
@@ -1991,6 +2016,44 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jmp(init_wait);
         a.bind(init_go);
 
+        if (tramp_table_rva_ != 0u && tramp_table_cnt_ > 0u) {
+            asmjit::Label tt_h = a.newLabel(), tt_ok = a.newLabel(), tt_d = a.newLabel();
+            a.lea(x86::rsi, x86::qword_ptr(x86::r11, static_cast<int32_t>(tramp_table_rva_)));
+            a.mov(x86::ecx, static_cast<int32_t>(tramp_table_cnt_ * 2u));
+            a.mov(x86::eax, static_cast<int32_t>(seal_hash_basis_));
+            a.bind(tt_h);
+            a.xor_(x86::eax, x86::dword_ptr(x86::rsi));
+            a.imul(x86::eax, x86::eax, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::eax, seal_hash_rot_);
+            a.add(x86::rsi, 4);
+            a.dec(x86::ecx);
+            a.jnz(tt_h);
+            a.xor_(x86::eax, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.cmp(x86::eax, static_cast<int32_t>(tramp_tbl_fnv ^ seal_hdr.session_salt));
+            a.je(tt_ok);
+            a.mov(x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, tamper_cookie))), 0);
+            a.lock().inc(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+            a.ud2();
+            a.bind(tt_ok);
+
+            a.lea(x86::rsi, x86::qword_ptr(x86::r11, static_cast<int32_t>(tramp_table_rva_)));
+            a.mov(x86::ebx, static_cast<int32_t>(tramp_key_obf));
+            a.xor_(x86::ebx, x86::r12d);
+            a.xor_(x86::r10d, x86::r10d);
+            a.bind(tt_d);
+            a.imul(x86::eax, x86::r10d, static_cast<int32_t>(tramp_table_mul_));
+            a.xor_(x86::eax, x86::ebx);
+            a.add(x86::eax, static_cast<int32_t>(tramp_table_add_));
+            a.rol(x86::eax, 11);
+            a.xor_(x86::eax, x86::dword_ptr(x86::rsi));
+            a.add(x86::rax, x86::r11);
+            a.mov(x86::qword_ptr(x86::rsi), x86::rax);
+            a.add(x86::rsi, 8);
+            a.inc(x86::r10d);
+            a.cmp(x86::r10d, static_cast<int32_t>(tramp_table_cnt_));
+            a.jb(tt_d);
+        }
+
         if (str_cnt > 0) {
             a.lea(x86::rsi, x86::qword_ptr(x86::r11, (int32_t)str_tbl_rva));
             a.xor_(x86::r10d, x86::r10d);
@@ -2546,7 +2609,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
 
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
-    if (ssz > 4096u || (uint64_t)stub_rva + ssz > buf_sz64 || ssz > sec_stub->SizeOfRawData)
+    if (ssz > 8192u || (uint64_t)stub_rva + ssz > buf_sz64 || ssz > sec_stub->SizeOfRawData)
         throw runtime_error("Entry stub exceeded reserved stub region");
     memcpy(buf + stub_rva, sb, ssz);
     if (has_tls && tls_thunk_rva != 0 && (uint64_t)cb_arr_rva + sizeof(uint64_t) <= buf_sz64) {
@@ -2614,11 +2677,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             vm_code_rva, vm_code_sz, oep_vm.insns.size(), ssz, full_stub_fnv, seal_hdr.win_count, real_hdr_hash);
 
     // Emit position-independent PEB + Export Table FNV-1a API resolver into .rsdata
-    // (after the entry stub, before kNullUnwindOffset=4096) so runtime checks can resolve
+    // (after the entry stub, before kNullUnwindOffset=8192) so runtime checks can resolve
     // kernel32/ntdll APIs dynamically without static .idata entries.
     const uint32_t resolver_rva = stub_rva + (uint32_t)((ssz + 15) & ~15ull);
     const uint64_t stub_limit =
-        min<uint64_t>(buf_sz64, (uint64_t)sec_stub->VirtualAddress + min<uint32_t>(4096u, sec_stub->SizeOfRawData));
+        min<uint64_t>(buf_sz64, (uint64_t)sec_stub->VirtualAddress + min<uint32_t>(8192u, sec_stub->SizeOfRawData));
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && (uint64_t)resolver_rva + 128u <= stub_limit) {
         asmjit::CodeHolder rch;
         rch.init(rt.environment());

@@ -563,6 +563,15 @@ class obfuscator {
     unordered_set<uint32_t> lazy_rewritten_rvas_;
     mutex lazy_mtx_;
     PIMAGE_SECTION_HEADER sec_code_ = nullptr;
+    PIMAGE_SECTION_HEADER sec_keys_ = nullptr;
+    uint32_t tramp_table_rva_ = 0;
+    uint32_t tramp_table_off_ = 0;
+    uint32_t tramp_table_pages_sz_ = 0;
+    uint32_t tramp_table_cnt_ = 0;
+    uint32_t tramp_table_key_ = 0;
+    uint32_t tramp_table_mul_ = 0;
+    uint32_t tramp_table_add_ = 0;
+    vector<uint32_t> tramp_table_dsts_;
     PIMAGE_SECTION_HEADER sec_stub_ = nullptr;
     uint8_t stub_prologue_mode_ = 0;
     vector<uint8_t> stub_prologue_bytes_;

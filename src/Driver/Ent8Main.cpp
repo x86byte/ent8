@@ -249,8 +249,12 @@ int wmain(int argc, wchar_t* argv[]) {
             static_cast<uint32_t>(max<uint64_t>(8u * 1024u * 1024u, min<uint64_t>(128u * 1024u * 1024u, scaled_textx))),
             0x10000u);
 
+        const uint64_t tramp_reserve = static_cast<uint64_t>(n_fns64) * (pe.is_x86() ? 4u : 8u) + 0x2000u;
+        const uint32_t keys_sz = PeFile::align_up(
+            PE_NDATA_SIZE + static_cast<uint32_t>(min<uint64_t>(tramp_reserve, 8u * 1024u * 1024u)), 0x1000u);
+
         const uint64_t total_reserve =
-            static_cast<uint64_t>(pe.buffer()->size()) + PE_NDATA_SIZE + rsdata_sz + textx_sz + 0x10000u;
+            static_cast<uint64_t>(pe.buffer()->size()) + keys_sz + rsdata_sz + textx_sz + 0x10000u;
         if (total_reserve <= 0x7FFFFFFFULL)
             pe.reserve_buffer(static_cast<uint32_t>(total_reserve));
 
@@ -285,7 +289,7 @@ int wmain(int argc, wchar_t* argv[]) {
             log_printf(MSG_INFO "%s size: %u KB  (%u functions × 12 bytes for .pdata)\n\n", stub_name.c_str(),
                        rsdata_sz / 1024, n_fns);
         }
-        pe.compact_section(keys_name, PE_NDATA_SIZE,
+        pe.compact_section(keys_name, keys_sz,
                            IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE | IMAGE_SCN_CNT_INITIALIZED_DATA);
         if (pe.section(keys_name) == nullptr)
             throw runtime_error("Failed to create key-store section");
@@ -306,7 +310,7 @@ int wmain(int argc, wchar_t* argv[]) {
             throw runtime_error("No functions available to protect (PDB missing and no .pdata entries)");
         log_printf(MSG_INFO "Sections created:\n");
         log_printf("    %-8s RVA=0x%08X  size=%uKB      (compact, key store)\n", keys_name.c_str(),
-                   sec_keys->VirtualAddress, static_cast<unsigned>(PE_NDATA_SIZE / 1024u));
+                   sec_keys->VirtualAddress, static_cast<unsigned>(keys_sz / 1024u));
         if (pe.is_x86()) {
             log_printf("    %-8s RVA=0x%08X  size=%uKB  (x86 stub)\n", stub_name.c_str(), sec_stub->VirtualAddress,
                        rsdata_sz / 1024);

@@ -1109,17 +1109,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 }
             }
         }
-        // 3. Seal pre-decrypt .rdata excluding loader-mutated tables (IAT/thunks/TLS/relocs).
-        if (auto* rd_s = pe->section(".rdata")) {
-            if ((rd_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u) {
-                const uint32_t rd_start = rd_s->VirtualAddress;
-                const uint32_t rd_span = min(rd_s->Misc.VirtualSize, rd_s->SizeOfRawData);
-                const uint32_t rd_end =
-                    static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(rd_start) + rd_span));
-                add_reloc_free_span(rd_start, rd_end, 2u * 1024u * 1024u, 5u, rdata_excl);
-            }
-        }
-        // 4. Add immutable .pdata/.xdata windows (<=4KB, flags=6) for post-init inline re-verification.
+        // 3. Always reserve immutable .pdata (original + rebuilt) and .xdata windows (<=4KB, flags=6)
+        // for deterministic post-init Variant C re-verification before filling remaining slots with .rdata.
         for (const char* pnm : {".pdata", ".xdata"}) {
             if (auto* ps = pe->section(pnm)) {
                 if ((ps->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u && ps->SizeOfRawData >= 16u) {
@@ -1127,6 +1118,21 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                         min<uint64_t>(buf_sz64, static_cast<uint64_t>(ps->VirtualAddress) + ps->SizeOfRawData));
                     add_reloc_free_span(ps->VirtualAddress, pe_end, 4096u, 6u, rdata_excl);
                 }
+            }
+        }
+        if (sec_stub->SizeOfRawData > 8192u + 16u) {
+            const uint32_t rp_len = min<uint32_t>(sec_stub->SizeOfRawData - 8192u, 4096u);
+            if (static_cast<uint64_t>(sec_stub->VirtualAddress) + 8192u + rp_len <= buf_sz64)
+                add_ext_window(sec_stub->VirtualAddress + 8192u, rp_len, 6u);
+        }
+        // 4. Fill remaining ExtSealTable slots with pre-decrypt .rdata (flags=5).
+        if (auto* rd_s = pe->section(".rdata")) {
+            if ((rd_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u) {
+                const uint32_t rd_start = rd_s->VirtualAddress;
+                const uint32_t rd_span = min(rd_s->Misc.VirtualSize, rd_s->SizeOfRawData);
+                const uint32_t rd_end =
+                    static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(rd_start) + rd_span));
+                add_reloc_free_span(rd_start, rd_end, 2u * 1024u * 1024u, 5u, rdata_excl);
             }
         }
     }

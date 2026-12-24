@@ -1672,7 +1672,7 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                 fn.reloc_base_va < (uint64_t)base)
                 continue;
             const uint64_t src_rva64 = (uint64_t)txt->VirtualAddress + fn.offset;
-            if (fn.size >= 6u && src_rva64 + 6ULL <= buf_size)
+            if (fn.size >= 5u && src_rva64 + 5ULL <= buf_size)
                 indir_fn_indices.push_back(fi);
         }
         const uint32_t tbl_end = (lazy_pool_start_ > 0u) ? lazy_pool_start_ : sec_keys_->SizeOfRawData;
@@ -1705,6 +1705,54 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
     fn_to_slot.reserve(indir_fn_indices.size());
     for (size_t i = 0; i < indir_fn_indices.size(); ++i)
         fn_to_slot[indir_fn_indices[i]] = slot_perm[i];
+
+    // Pre-allocate shuffled indirect FF 25 bounce thunks in sec_code for 5-byte functions
+    // so even 5-byte E9 trampolines never link straight to a relocated body on disk.
+    unordered_map<size_t, uint32_t> fn5_bounce_rva;
+    {
+        vector<size_t> f5_list;
+        for (size_t fi : indir_fn_indices) {
+            if (functions[fi].size == 5u)
+                f5_list.push_back(fi);
+        }
+        for (size_t i = f5_list.size(); i > 1u; --i) {
+            const size_t j = ent8_rand32() % i;
+            swap(f5_list[i - 1u], f5_list[j]);
+        }
+        uint32_t bcur = (total_size_used + 15u) & ~15u;
+        const uint32_t sec_lim = sec ? sec->SizeOfRawData : 0u;
+        for (size_t fi : f5_list) {
+            const uint32_t sidx = fn_to_slot[fi];
+            const uint32_t slot_rva = tramp_table_rva_ + sidx * static_cast<uint32_t>(sizeof(uint64_t));
+            const uint32_t pfx_kind = ent8_rand32() % 4u;
+            const uint32_t pfx_len = (pfx_kind == 1u) ? 1u : ((pfx_kind == 2u) ? 2u : ((pfx_kind == 3u) ? 3u : 0u));
+            const uint32_t thunk_sz = pfx_len + 6u;
+            if (!sec || bcur + thunk_sz > sec_lim || (uint64_t)sec->VirtualAddress + bcur + thunk_sz > buf_size)
+                break;
+            const uint32_t brva = sec->VirtualAddress + bcur;
+            const int64_t max_disp = (int64_t)slot_rva - (int64_t)(brva + pfx_len);
+            if (max_disp <= -0x7FFF0000LL || max_disp >= 0x7FFF0000LL)
+                continue;
+            if (pfx_len == 1u) {
+                base[brva] = 0x90u;
+            } else if (pfx_len == 2u) {
+                base[brva] = 0x66u;
+                base[brva + 1u] = 0x90u;
+            } else if (pfx_len == 3u) {
+                base[brva] = 0x0Fu;
+                base[brva + 1u] = 0x1Fu;
+                base[brva + 2u] = 0x00u;
+            }
+            const int32_t bdisp = static_cast<int32_t>((int64_t)slot_rva - (int64_t)(brva + pfx_len + 6u));
+            base[brva + pfx_len + 0u] = 0xFFu;
+            base[brva + pfx_len + 1u] = 0x25u;
+            memcpy(base + brva + pfx_len + 2u, &bdisp, 4u);
+            fn5_bounce_rva[fi] = brva;
+            bcur = (bcur + thunk_sz + 15u) & ~15u;
+        }
+        if (bcur > total_size_used)
+            total_size_used = bcur;
+    }
 
     int n_written = 0;
     int n_skipped = 0;
@@ -1787,7 +1835,15 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             const uint32_t sidx = slot_it->second;
             const uint32_t slot_rva = tramp_table_rva_ + sidx * static_cast<uint32_t>(sizeof(uint64_t));
             const int64_t max_disp = (int64_t)slot_rva - (int64_t)src_rva;
-            if (max_disp > -0x7FFF0000LL && max_disp < 0x7FFF0000LL) {
+            auto b_it = fn5_bounce_rva.find(fi);
+            if (b_it != fn5_bounce_rva.end()) {
+                tramp_table_dsts_[sidx] = dst_rva;
+                const int32_t disp = (int32_t)((int64_t)b_it->second - (int64_t)(src_rva + 5u));
+                base[src_rva] = 0xE9u;
+                *(int32_t*)(base + src_rva + 1u) = disp;
+                emitted_indir = true;
+                ++n_indirect;
+            } else if (fn.size >= 6u && max_disp > -0x7FFF0000LL && max_disp < 0x7FFF0000LL) {
                 tramp_table_dsts_[sidx] = dst_rva;
                 const uint32_t form = ent8_rand32() % 4u;
                 if (form == 1u && fn.size >= 14u && (uint64_t)src_rva + 14ULL <= buf_size) {
@@ -1939,6 +1995,15 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
         uint32_t begin_rva, end_rva, unwind_rva;
     };
 
+    unordered_set<uint32_t> relocated_orig_rvas;
+    if (txt) {
+        relocated_orig_rvas.reserve(functions.size());
+        for (const auto& fn : functions) {
+            if (fn.has_jumptables || fn.compacted_size == 0 || fn.reloc_base_va == 0 || fn.offset == (uint32_t)-1)
+                continue;
+            relocated_orig_rvas.insert(txt->VirtualAddress + fn.offset);
+        }
+    }
     vector<PdataEntry> entries;
     entries.reserve(functions.size() + 4096);
     {
@@ -1947,7 +2012,37 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
             old_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
             old_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
         }
+        // Preserve any relocated target referenced by an unrelocated UNW_FLAG_CHAININFO block.
+        unordered_set<uint32_t> chained_keep;
+        if (old_rva && old_sz && (uint64_t)old_rva < buf_size) {
+            uint32_t n = min<uint32_t>(old_sz, buf_size - old_rva) / 12u;
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint64_t ent_off = (uint64_t)old_rva + (uint64_t)i * 12u;
+                if (ent_off + 12ULL > buf_size)
+                    break;
+                auto* e = reinterpret_cast<const uint32_t*>(buf + ent_off);
+                if (e[0] == 0 || relocated_orig_rvas.count(e[0]))
+                    continue;
+                uint32_t u_rva = e[2];
+                for (int depth = 0; depth < 8 && u_rva != 0 && (uint64_t)u_rva + 4ULL <= buf_size; ++depth) {
+                    const uint8_t flags = buf[u_rva] >> 3;
+                    if ((flags & UNW_FLAG_CHAININFO) == 0)
+                        break;
+                    const uint8_t cnt = buf[u_rva + 2];
+                    const uint32_t align_cnt = (cnt + 1u) & ~1u;
+                    const uint64_t ch_off = (uint64_t)u_rva + 4ULL + (uint64_t)align_cnt * 2ULL;
+                    if (ch_off + 12ULL > buf_size)
+                        break;
+                    uint32_t cb = 0, cu = 0;
+                    memcpy(&cb, buf + ch_off, 4);
+                    memcpy(&cu, buf + ch_off + 8, 4);
+                    chained_keep.insert(cb);
+                    u_rva = cu;
+                }
+            }
+        }
         uint32_t orig_count = 0;
+        uint32_t scrubbed_count = 0;
         if (old_rva && old_sz && (uint64_t)old_rva < buf_size) {
             uint32_t n = min<uint32_t>(old_sz, buf_size - old_rva) / 12u;
             for (uint32_t i = 0; i < n; ++i) {
@@ -1957,11 +2052,16 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
                 auto* e = reinterpret_cast<uint32_t*>(buf + ent_off);
                 if (e[0] == 0)
                     continue;
+                if (relocated_orig_rvas.count(e[0]) && !chained_keep.count(e[0])) {
+                    ++scrubbed_count;
+                    continue;
+                }
                 entries.push_back({e[0], e[1], e[2]});
                 ++orig_count;
             }
         }
-        dbg_log("[dbg] emit_textx_pdata: copied %u original .text entries\n", orig_count);
+        dbg_log("[dbg] emit_textx_pdata: kept %u unrelocated, omitted %u relocated .text entries\n", orig_count,
+                scrubbed_count);
     }
     uint32_t textx_count = 0;
     for (const auto& fn : functions) {
@@ -2089,6 +2189,13 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
     if (count == 0) {
         println(MSG_WARN "emit_textx_pdata: no entries written");
         return;
+    }
+    // Scrub the superseded original .pdata section so old Begin/End ranges (including OEP)
+    // are no longer exposed on disk once DataDirectory[EXCEPTION] points to sec_stub.
+    if (auto* old_ps = pe->section(".pdata")) {
+        const uint32_t old_sz = old_ps->SizeOfRawData;
+        if (old_sz > 0u && static_cast<uint64_t>(old_ps->VirtualAddress) + old_sz <= buf_size)
+            memset(buf + old_ps->VirtualAddress, 0, old_sz);
     }
     if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
         opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = pdata_rva;

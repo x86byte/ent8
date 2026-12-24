@@ -313,27 +313,96 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
         a.jz(ok_lbl);
         a.cmp(x86::ecx, ENT8_EXT_SEAL_MAX_WINS);
         a.ja(fail_lbl);
+
+        // Deterministically verify every immutable .pdata/.xdata window (flags == 6, <=4KB) on the first
+        // 16 calls and every 16th call thereafter, and rotate across remaining post-init windows.
         a.mov(x86::eax, 1);
         a.lock().xadd(x86::dword_ptr(x86::r10, (int32_t)(PE_NDATA_CHK_CTR_OFF - PE_NDATA_SEAL_OFFSET)), x86::eax);
+        a.push(x86::rax); // [rsp] = counter snapshot
+        {
+            asmjit::Label f6_go = a.newLabel(), f6_lp = a.newLabel(), f6_next = a.newLabel();
+            asmjit::Label f6_done = a.newLabel(), f6_skip = a.newLabel(), f6_hash = a.newLabel();
+            a.cmp(x86::eax, 16);
+            a.jb(f6_go);
+            a.test(x86::eax, 0x0F);
+            a.jnz(f6_skip);
+            a.bind(f6_go);
+            a.push(x86::rcx); // [rsp] = ext_win_count, [rsp+8] = counter snapshot
+            a.xor_(x86::edx, x86::edx);
+            a.bind(f6_lp);
+            a.cmp(x86::edx, x86::dword_ptr(x86::rsp));
+            a.jae(f6_done);
+            a.mov(x86::r11, x86::rdx);
+            a.shl(x86::r11, 4);
+            a.cmp(x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 12), 6);
+            a.jne(f6_next);
+            a.mov(x86::ecx, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 4));
+            a.cmp(x86::ecx, 16);
+            a.jb(fail_lbl);
+            a.cmp(x86::ecx, 16384);
+            a.ja(f6_next);
+            a.push(x86::rdx);
+            a.mov(x86::r9d, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8));
+            a.add(x86::r9, x86::r8);
+            a.lea(x86::r11, x86::qword_ptr(x86::r9, x86::rcx));
+            a.mov(x86::eax, (int32_t)seal_hash_basis_);
+            a.bind(f6_hash);
+            a.movzx(x86::ecx, x86::byte_ptr(x86::r9));
+            a.xor_(x86::eax, x86::ecx);
+            a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+            a.rol(x86::eax, seal_hash_rot_);
+            a.inc(x86::r9);
+            a.cmp(x86::r9, x86::r11);
+            a.jb(f6_hash);
+            a.pop(x86::rdx);
+            a.mov(x86::ecx, x86::edx);
+            a.add(x86::ecx, (int32_t)(kSealDomWin + 16u));
+            a.xor_(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+            a.imul(x86::ecx, x86::ecx, (int32_t)seal_mask_mul_);
+            a.rol(x86::ecx, seal_hash_rot_);
+            a.xor_(x86::eax, x86::ecx);
+            a.mov(x86::r11, x86::rdx);
+            a.shl(x86::r11, 4);
+            a.cmp(x86::eax, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 8));
+            a.jne(fail_lbl);
+            a.bind(f6_next);
+            a.inc(x86::edx);
+            a.jmp(f6_lp);
+            a.bind(f6_done);
+            a.pop(x86::rcx);
+            a.bind(f6_skip);
+        }
+
+        // On early fail_lbl jumps, [rsp] still holds pushed value(s); emit_tamper_fail terminates immediately.
+        a.pop(x86::rax); // restore counter snapshot
         a.xor_(x86::edx, x86::edx);
-        a.div(x86::ecx); // edx = counter % ext_win_count
+        a.div(x86::ecx); // edx = start index
+        a.mov(x86::r9d, x86::ecx);
         a.mov(x86::ecx, x86::edx);
+        asmjit::Label rot_lp = a.newLabel(), rot_go = a.newLabel(), rot_nxt = a.newLabel();
+        a.xor_(x86::eax, x86::eax);
+        a.bind(rot_lp);
+        a.cmp(x86::eax, x86::r9d);
+        a.jae(ok_lbl);
         a.mov(x86::r11, x86::rcx);
         a.shl(x86::r11, 4);
-        // Skip pre-decryption .rdata spans (flags == 5) that init_go mutates when decrypting eager strings.
         a.cmp(x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 12), 5);
-        a.je(ok_lbl);
+        a.je(rot_nxt);
+        a.cmp(x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 12), 6);
+        a.je(rot_nxt);
+        a.cmp(x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 4), 16384);
+        a.jbe(rot_go);
+        a.bind(rot_nxt);
+        a.inc(x86::eax);
+        a.inc(x86::ecx);
+        a.cmp(x86::ecx, x86::r9d);
+        a.jb(rot_lp);
+        a.xor_(x86::ecx, x86::ecx);
+        a.jmp(rot_lp);
+        a.bind(rot_go);
         a.mov(x86::edx, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 4));
         a.cmp(x86::edx, 16);
         a.jb(fail_lbl);
-        a.cmp(x86::edx, 16384);
-        asmjit::Label ew_go = a.newLabel();
-        a.jbe(ew_go);
-        a.mov(x86::edx, 16384);
-        a.bind(ew_go);
-        // Only hash windows <= 16384B completely so masked_fnv matches exactly.
-        a.cmp(x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 4), 16384);
-        a.ja(ok_lbl);
         a.mov(x86::r9d, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8));
         a.add(x86::r9, x86::r8);
         a.lea(x86::r11, x86::qword_ptr(x86::r9, x86::rdx));

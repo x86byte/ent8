@@ -471,6 +471,7 @@ class obfuscator {
     struct ProtectionConfig {
         ProtectionProfile profile = ProtectionProfile::Balanced;
         bool skip_hot_loops = true;
+        bool watermark = false;
         vector<string> include_functions;
         vector<string> exclude_functions;
     };

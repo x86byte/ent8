@@ -130,8 +130,27 @@ namespace {
         constexpr uint32_t kDisarmed = kClean ^ 0x5A3C96C3u;
         const bool legacyOk = (unmasked == kClean || unmasked == kDisarmed);
         const bool wmOk = (k.name == ".ent80" && st.name == ".ent81" && cd.name == ".ent82");
-        return (legacyOk || (wmOk && salt != 0u && cookie != 0u && extWinCnt <= 12u)) && stubRva >= st.virtualAddress &&
-               stubRva < st.virtualAddress + 8192u && stubLen > 0 && winCnt > 0 && winCnt <= 16u;
+        uint32_t lf = 0, imgEp = 0;
+        const bool epOk =
+            readVal(buf, 0x3Cu, lf) && readVal(buf, static_cast<size_t>(lf) + 24u + 16u, imgEp) && (imgEp == stubRva);
+        bool winsValid = (epOk && salt != 0u && cookie != 0u && stubLen >= 64u && stubLen <= 8192u && winCnt >= 1u &&
+                          winCnt <= 16u && extWinCnt <= 12u);
+        if (winsValid) {
+            const uint32_t inlineWins = min<uint32_t>(winCnt, 4u);
+            for (uint32_t wi = 0; wi < inlineWins; ++wi) {
+                const size_t wOff = sealOff + 32u + static_cast<size_t>(wi) * 16u;
+                uint32_t wrva = 0, wlen = 0, wflags = 0;
+                if (!readVal(buf, wOff + 0u, wrva) || !readVal(buf, wOff + 4u, wlen) ||
+                    !readVal(buf, wOff + 12u, wflags) || wrva == 0u || wlen == 0u ||
+                    static_cast<uint64_t>(wrva) + wlen > static_cast<uint64_t>(buf.size()) || wflags > 7u) {
+                    winsValid = false;
+                    break;
+                }
+            }
+        }
+        return (legacyOk || winsValid || (wmOk && salt != 0u && cookie != 0u && extWinCnt <= 12u)) &&
+               stubRva >= st.virtualAddress && stubRva < st.virtualAddress + 8192u && stubLen > 0 && winCnt > 0 &&
+               winCnt <= 16u;
     }
 
     void detectLanguage(const QByteArray& buf, PeReport& rep) {
@@ -445,14 +464,14 @@ QStringList verifyProtectedPe(const QString& path) {
         lines << "PASS: No RSDS PDB path leak detected.";
     }
     if (rep.alreadyProtected) {
-        lines << "PASS: Valid ent8 seal header and .ent80/.ent81/.ent82 section layout verified.";
+        lines << "PASS: Valid ent8 seal header and protected section layout verified.";
     } else {
         lines << "FAIL: ent8 seal header not recognized.";
         ok = false;
     }
-    if (rep.is64) {
-        const auto* stub = static_cast<const PeSectionInfo*>(nullptr);
-        const auto* textx = static_cast<const PeSectionInfo*>(nullptr);
+    if (rep.is64 && rep.sections.size() >= 3) {
+        const auto* stub = &rep.sections[rep.sections.size() - 2];
+        const auto* textx = &rep.sections[rep.sections.size() - 1];
         for (const auto& s : rep.sections) {
             if (s.name == ".ent81")
                 stub = &s;

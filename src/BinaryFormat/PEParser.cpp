@@ -364,7 +364,31 @@ bool PeFile::is_already_protected() const {
     const bool watermarks_match = (strncmp(reinterpret_cast<const char*>(keys_sec.Name), ".ent80", 6) == 0 &&
                                    strncmp(reinterpret_cast<const char*>(stub_sec.Name), ".ent81", 6) == 0 &&
                                    strncmp(reinterpret_cast<const char*>(code_sec.Name), ".ent82", 6) == 0);
-    if ((legacy_cookie_ok ||
+    const uint32_t img_ep = is_x86() ? reinterpret_cast<const IMAGE_NT_HEADERS32*>(buf_.data() + dos_h->e_lfanew)
+                                           ->OptionalHeader.AddressOfEntryPoint
+                                     : reinterpret_cast<const IMAGE_NT_HEADERS64*>(buf_.data() + dos_h->e_lfanew)
+                                           ->OptionalHeader.AddressOfEntryPoint;
+    bool wins_valid = (win_cnt >= 1u && win_cnt <= 16u && stub_len >= 64u && stub_len <= 8192u && img_ep == stub_rva &&
+                       salt != 0u && cookie != 0u && ext_win_cnt <= ENT8_EXT_SEAL_MAX_WINS);
+    if (wins_valid) {
+        const uint32_t inline_wins = min<uint32_t>(win_cnt, 4u);
+        for (uint32_t wi = 0; wi < inline_wins; ++wi) {
+            const uint64_t w_off = seal_off + 32u + static_cast<uint64_t>(wi) * 16u;
+            if (w_off + 16u > buf_.size()) {
+                wins_valid = false;
+                break;
+            }
+            uint32_t wrva = 0, wlen = 0, wflags = 0;
+            memcpy(&wrva, buf_.data() + w_off + 0u, 4);
+            memcpy(&wlen, buf_.data() + w_off + 4u, 4);
+            memcpy(&wflags, buf_.data() + w_off + 12u, 4);
+            if (wrva == 0u || wlen == 0u || static_cast<uint64_t>(wrva) + wlen > buf_.size() || wflags > 7u) {
+                wins_valid = false;
+                break;
+            }
+        }
+    }
+    if ((legacy_cookie_ok || wins_valid ||
          (watermarks_match && salt != 0u && cookie != 0u && ext_win_cnt <= ENT8_EXT_SEAL_MAX_WINS)) &&
         stub_rva >= stub_sec.VirtualAddress && stub_rva < stub_sec.VirtualAddress + 8192u && stub_len > 0u &&
         win_cnt > 0u && win_cnt <= 16u) {

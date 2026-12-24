@@ -135,8 +135,8 @@ namespace {
             isMax ? "Loop-bearing functions included (max profile)" : "Hot loops skipped to preserve runtime speed";
 
         return {
-            {"Anti-Tamper", "ON", cOn, "Seals DOS/NT/section headers, .text, .rdata, stub tail, 64/64 .ent80"},
-            {"OEP VM", "ON", cOn, "3-stage OepVm, non-invertible ARX code mask, blinded return RVA"},
+            {"Anti-Tamper", "ON", cOn, "Seals DOS/NT/section headers, .text, .rdata, stub tail, metadata"},
+            {"OEP VM", "ON", cOn, "3-stage OepVm, encrypted on disk, zero-RWX exec, blinded return RVA"},
             {"CET Transfer", "ON", cOn, "Randomized indirect register transfer (rax / r10 / r11)"},
             {"Secret Wipe", wipeState, wipeColor, wipeDetail},
             {"Anti-Analysis", "ON", cOn, "Internal PEB, NtGlobalFlag, live RFLAGS.TF, RDTSC checks"},
@@ -148,7 +148,7 @@ namespace {
             {"Hot Loops", isMax ? "ON" : "SKIP", isMax ? cOn : cWarn, loopDetail},
             {"Debug Strip", "ON", cOn, "Removes CodeView/PDB path; preserves CET metadata"},
             {"Signature", sigState, sigColor, sigDetail},
-            {"Sections", "ON", cOn, ".ent80 / .ent81 / .ent82 with randomized slack"},
+            {"Sections", "ON", cOn, "Randomized per-build names (optional --watermark)"},
             {"Random / I/O", "ON", cOn, "BCryptGenRandom seed, atomic save, self-overwrite refusal"},
         };
     }
@@ -744,7 +744,7 @@ QWidget* MainWindow::buildOptionsView() {
     excludeEdit_->setPlaceholderText("Optional comma-separated function substrings");
     form->addRow("Exclude Filter:", excludeEdit_);
 
-    auto* wmLbl = new QLabel(".ent80  /  .ent81  /  .ent82  (randomized slack and entry offset)", cfgBox);
+    auto* wmLbl = new QLabel("Randomized per-build names (CLI --watermark restores .ent80/.ent81/.ent82)", cfgBox);
     wmLbl->setStyleSheet("color: #969696; font-family: \"Consolas\", monospace;");
     form->addRow("Sections:", wmLbl);
     root->addWidget(cfgBox);

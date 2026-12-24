@@ -1819,6 +1819,11 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                     memcpy(base + src_rva, mv, 3u);
                     write_ff25(src_rva + 3u, slot_rva);
                     fill_code_decoys(src_rva + 9u, poison_end);
+                } else if (fn.size >= 8u && (uint64_t)src_rva + 8ULL <= buf_size && (ent8_rand32() & 1u) != 0u) {
+                    base[src_rva] = 0x66u;
+                    base[src_rva + 1u] = 0x90u;
+                    write_ff25(src_rva + 2u, slot_rva);
+                    fill_code_decoys(src_rva + 8u, poison_end);
                 } else {
                     fill_code_decoys(src_rva + 6u, poison_end);
                     write_ff25(src_rva, slot_rva);
@@ -1828,8 +1833,8 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             }
         }
         if (!emitted_indir) {
-            const bool use_skip_wrap = (fn.size >= 12u && (uint64_t)src_rva + 12ULL <= buf_size);
-            if (use_skip_wrap) {
+            const uint32_t dform = ent8_rand32() % 4u;
+            if (dform == 1u && fn.size >= 9u && (uint64_t)src_rva + 9ULL <= buf_size) {
                 const uint32_t max_skip = min<uint32_t>(5u, fn.size - 7u);
                 const uint32_t skip = (max_skip > 2u) ? (2u + (ent8_rand32() % (max_skip - 1u))) : 2u;
                 const uint32_t jmp_off = 2u + skip;
@@ -1840,6 +1845,41 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                 base[src_rva + jmp_off] = 0xE9;
                 *(int32_t*)(base + src_rva + jmp_off + 1u) = disp;
                 fill_code_decoys(src_rva + jmp_off + 5u, poison_end);
+            } else if (dform == 2u && fn.size >= 8u && (uint64_t)src_rva + 8ULL <= buf_size) {
+                static const uint8_t kDnops[][5] = {
+                    {3, 0x0F, 0x1F, 0x00, 0x00},
+                    {4, 0x0F, 0x1F, 0x40, 0x00},
+                    {2, 0x66, 0x90, 0x00, 0x00},
+                };
+                uint32_t idx = ent8_rand32() % 3u;
+                while (fn.size < static_cast<uint32_t>(kDnops[idx][0]) + 5u)
+                    idx = 2u;
+                const auto& np = kDnops[idx];
+                const uint32_t pfx = np[0];
+                for (uint32_t k = 0; k < pfx; ++k)
+                    base[src_rva + k] = np[1u + k];
+                const int32_t disp = (int32_t)((int64_t)dst_rva - (int64_t)(src_rva + pfx + 5u));
+                base[src_rva + pfx] = 0xE9;
+                *(int32_t*)(base + src_rva + pfx + 1u) = disp;
+                fill_code_decoys(src_rva + pfx + 5u, poison_end);
+            } else if (dform == 3u && fn.size >= 7u && (uint64_t)src_rva + 7ULL <= buf_size) {
+                const uint32_t pfx = (fn.size >= 8u && (ent8_rand32() & 1u) != 0u) ? 2u : 1u;
+                if (pfx == 2u) {
+                    base[src_rva] = 0x66u;
+                    base[src_rva + 1u] = 0x90u;
+                } else {
+                    base[src_rva] = 0x90u;
+                }
+                const int32_t disp = (int32_t)((int64_t)dst_rva - (int64_t)(src_rva + pfx + 5u));
+                base[src_rva + pfx] = 0xE9;
+                *(int32_t*)(base + src_rva + pfx + 1u) = disp;
+                fill_code_decoys(src_rva + pfx + 5u, poison_end);
+            } else if (fn.size >= 6u && (uint64_t)src_rva + 6ULL <= buf_size && (ent8_rand32() & 1u) != 0u) {
+                base[src_rva] = 0x90u;
+                const int32_t disp = (int32_t)((int64_t)dst_rva - (int64_t)(src_rva + 6u));
+                base[src_rva + 1u] = 0xE9;
+                *(int32_t*)(base + src_rva + 2u) = disp;
+                fill_code_decoys(src_rva + 6u, poison_end);
             } else {
                 const int32_t disp = (int32_t)((int64_t)dst_rva - (int64_t)(src_rva + 5u));
                 fill_code_decoys(src_rva + 5u, poison_end);
@@ -2202,7 +2242,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     sec_keys_ = sec_keys;
     sec_code_ = sec_code;
     sec_stub_ = sec_stub;
-    stub_entry_off_ = sec_stub ? ((4u + (ent8_rand32() % 124u)) * 16u) : 0u;
+    stub_entry_off_ = sec_stub ? ((4u + (ent8_rand32() % 56u)) * 16u) : 0u;
     stub_prologue_mode_ = (uint8_t)(ent8_rand32() % 4u);
     stub_prologue_bytes_.clear();
     if (sec_stub) {

@@ -980,9 +980,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         if (e > s)
             rdata_excl.emplace_back(s, e);
     };
+    // Exclude only loader-mutated tables (IAT, FirstThunk arrays, delay-import, TLS, bound-import)
+    // so read-only import descriptors, ILTs, and DLL/symbol strings stay sealed.
     for (uint32_t di :
-         {static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IAT), static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IMPORT),
-          static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT), static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_TLS),
+         {static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IAT), static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT),
+          static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_TLS),
           static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT)}) {
         if (opt->NumberOfRvaAndSizes > di)
             push_excl(opt->DataDirectory[di].VirtualAddress, opt->DataDirectory[di].Size);
@@ -1157,7 +1159,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             if (auto* rd_s = pe->section(sec_nm)) {
                 if ((rd_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u && rd_s->VirtualAddress < buf_sz64) {
                     const uint32_t rd_start = rd_s->VirtualAddress;
-                    const uint32_t rd_span = min(rd_s->Misc.VirtualSize, rd_s->SizeOfRawData);
+                    const uint32_t rd_span = rd_s->SizeOfRawData;
                     const uint32_t rd_end =
                         static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(rd_start) + rd_span));
                     uint32_t cur = rd_start;
@@ -1335,8 +1337,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         str_cnt = 0;
     }
 
-    // Seal x64 .ndata descriptor tables, pre-stub padding, standalone resolver, and .pdata/.unwind metadata.
-    const uint32_t tables_chk_len = (nd_off > PE_NDATA_TABLES_OFFSET) ? (nd_off - PE_NDATA_TABLES_OFFSET) : 0u;
+    // Seal full ExtSealTable (including unused window slots + padding up to PE_NDATA_TABLES_OFFSET)
+    // and full .ent80 table+slack region up to nd_limit (before any mutable lazy pool or tramp table).
+    const uint32_t ext_blk_len = PE_NDATA_TABLES_OFFSET - PE_NDATA_EXT_SEAL_OFF;
+    const uint32_t ext_blk_fnv = fnv1a_span(buf + ndata_rva + PE_NDATA_EXT_SEAL_OFF, ext_blk_len);
+    const uint32_t tables_chk_len = (nd_limit > PE_NDATA_TABLES_OFFSET) ? (nd_limit - PE_NDATA_TABLES_OFFSET) : 0u;
     const uint32_t tables_chk_fnv =
         (tables_chk_len > 0u) ? fnv1a_span(buf + ndata_rva + PE_NDATA_TABLES_OFFSET, tables_chk_len) : 0u;
 
@@ -1491,7 +1496,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         if (ex_rva == sec_stub->VirtualAddress + 8200u && ex_sz > 0u) {
             const uint32_t avail = sec_stub->SizeOfRawData - 8192u;
             pdata_seal_rva = sec_stub->VirtualAddress + 8192u;
-            pdata_seal_len = min<uint32_t>(avail, 8u + ex_sz);
+            pdata_seal_len = avail;
             if (static_cast<uint64_t>(pdata_seal_rva) + pdata_seal_len <= buf_sz64)
                 pdata_seal_fnv = fnv1a_span(buf + pdata_seal_rva, pdata_seal_len);
             else
@@ -2177,6 +2182,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.bind(mf_lp);
             a.test(x86::r12d, x86::r12d);
             a.jz(mf_done);
+            if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+                a.pushfq();
+                a.pop(x86::rax);
+                a.and_(x86::eax, 0x100);
+                a.xor_(x86::r14d, x86::eax);
+            }
             a.mov(x86::eax, x86::dword_ptr(x86::rsi, 0)); // sp.rva
             a.mov(x86::ecx, x86::dword_ptr(x86::rsi, 4)); // sp.len
             a.add(x86::rsi, 8);
@@ -2334,6 +2345,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.inc(x86::rsi);
             a.dec(x86::ecx);
             a.jnz(sc_lp);
+            if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+                a.pushfq();
+                a.pop(x86::rdx);
+                a.and_(x86::edx, 0x100);
+                a.xor_(x86::eax, x86::edx);
+            }
             a.xor_(x86::eax, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
             a.cmp(x86::eax, static_cast<int32_t>(expected_fnv ^ seal_hdr.session_salt));
             a.je(sc_ok);
@@ -2342,6 +2359,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.ud2();
             a.bind(sc_ok);
         };
+        emit_seal_span_check(ndata_rva + PE_NDATA_EXT_SEAL_OFF, ext_blk_len, ext_blk_fnv);
         if (tables_chk_len > 0u)
             emit_seal_span_check(ndata_rva + PE_NDATA_TABLES_OFFSET, tables_chk_len, tables_chk_fnv);
         if (stub_entry_off_ > 0u)
@@ -2365,6 +2383,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.bind(rm_lp);
             a.test(x86::r12d, x86::r12d);
             a.jz(rm_dn);
+            if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+                a.pushfq();
+                a.pop(x86::rax);
+                a.and_(x86::eax, 0x100);
+                a.xor_(x86::r14d, x86::eax);
+            }
             a.mov(x86::eax, x86::dword_ptr(x86::rsi, 0));
             a.mov(x86::ecx, x86::dword_ptr(x86::rsi, 4));
             a.add(x86::rsi, 8);

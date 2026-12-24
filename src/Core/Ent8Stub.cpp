@@ -1126,6 +1126,73 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         }
     }
 
+    // Build full reloc/table-free .rdata manifest verified once inside init_go before string decryption.
+    vector<SpanEntry> rd_spans;
+    uint32_t rd_mf_rva = 0u, rd_mf_cnt = 0u, rd_mf_meta = seal_hash_basis_, rd_mf_fnv = seal_hash_basis_;
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && sec_textx) {
+        if (auto* rd_s = pe->section(".rdata")) {
+            if ((rd_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u && rd_s->VirtualAddress < buf_sz64) {
+                const uint32_t rd_start = rd_s->VirtualAddress;
+                const uint32_t rd_span = min(rd_s->Misc.VirtualSize, rd_s->SizeOfRawData);
+                const uint32_t rd_end =
+                    static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(rd_start) + rd_span));
+                uint32_t cur = rd_start;
+                uint32_t added = 0u;
+                const uint32_t rd_cap = 16u * 1024u * 1024u;
+                while (cur < rd_end && added < rd_cap && rd_spans.size() < 8192u) {
+                    auto it = upper_bound(rdata_excl.begin(), rdata_excl.end(), cur,
+                                          [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+                    if (it != rdata_excl.begin() && (it - 1)->second > cur) {
+                        cur = (it - 1)->second;
+                        continue;
+                    }
+                    const uint32_t seg_end = (it != rdata_excl.end() && it->first < rd_end) ? it->first : rd_end;
+                    if (seg_end > cur) {
+                        const uint32_t take = min<uint32_t>(seg_end - cur, rd_cap - added);
+                        if (!rd_spans.empty() && rd_spans.back().rva + rd_spans.back().len == cur)
+                            rd_spans.back().len += take;
+                        else
+                            rd_spans.push_back({cur, take});
+                        added += take;
+                    }
+                    cur = (seg_end < rd_end) ? seg_end : rd_end;
+                }
+            }
+        }
+        if (!rd_spans.empty()) {
+            const uint32_t rm_off = (total_size_used + 15u) & ~15u;
+            const uint32_t rm_bytes = static_cast<uint32_t>(rd_spans.size() * sizeof(SpanEntry));
+            if (rm_off + rm_bytes <= sec_textx->SizeOfRawData &&
+                static_cast<uint64_t>(sec_textx->VirtualAddress) + rm_off + rm_bytes <= buf_sz64) {
+                rd_mf_rva = sec_textx->VirtualAddress + rm_off;
+                rd_mf_cnt = static_cast<uint32_t>(rd_spans.size());
+                memcpy(buf + rd_mf_rva, rd_spans.data(), rm_bytes);
+                total_size_used = rm_off + rm_bytes;
+                for (const auto& sp : rd_spans) {
+                    mix32_hdr(rd_mf_meta, sp.rva);
+                    mix32_hdr(rd_mf_meta, sp.len);
+                    const uint8_t* p = buf + sp.rva;
+                    uint32_t rem = sp.len;
+                    while (rem >= 4u) {
+                        uint32_t dw = 0;
+                        memcpy(&dw, p, 4);
+                        rd_mf_fnv ^= dw;
+                        rd_mf_fnv *= seal_hash_prime_;
+                        rd_mf_fnv = _rotl(rd_mf_fnv, seal_hash_rot_);
+                        p += 4;
+                        rem -= 4u;
+                    }
+                    while (rem > 0u) {
+                        rd_mf_fnv ^= static_cast<uint32_t>(*p++);
+                        rd_mf_fnv *= seal_hash_prime_;
+                        rd_mf_fnv = _rotl(rd_mf_fnv, seal_hash_rot_);
+                        --rem;
+                    }
+                }
+            }
+        }
+    }
+
     uint32_t ext_meta_digest = seal_hash_basis_;
     for (uint32_t wi = 0; wi < ext_seal.win_count; ++wi) {
         mix32_hdr(ext_meta_digest, ext_seal.windows[wi].rva);
@@ -2245,6 +2312,71 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             emit_seal_span_check(resolver_rva_sealed, resolver_sz_sealed, resolver_fnv_sealed);
         if (pdata_seal_rva != 0u && pdata_seal_len > 0u)
             emit_seal_span_check(pdata_seal_rva, pdata_seal_len, pdata_seal_fnv);
+
+        if (rd_mf_cnt > 0u && rd_mf_rva != 0u) {
+            asmjit::Label rm_lp = a.newLabel(), rm_dw = a.newLabel(), rm_bc = a.newLabel();
+            asmjit::Label rm_bl = a.newLabel(), rm_nx = a.newLabel(), rm_dn = a.newLabel();
+            asmjit::Label rm_bad = a.newLabel(), rm_ok = a.newLabel();
+            a.push(x86::r12);
+            a.push(x86::r13);
+            a.push(x86::r14);
+            a.lea(x86::rsi, x86::qword_ptr(x86::r11, static_cast<int32_t>(rd_mf_rva)));
+            a.mov(x86::r12d, static_cast<int32_t>(rd_mf_cnt));
+            a.mov(x86::r13d, static_cast<int32_t>(seal_hash_basis_));
+            a.mov(x86::r14d, static_cast<int32_t>(seal_hash_basis_));
+            a.bind(rm_lp);
+            a.test(x86::r12d, x86::r12d);
+            a.jz(rm_dn);
+            a.mov(x86::eax, x86::dword_ptr(x86::rsi, 0));
+            a.mov(x86::ecx, x86::dword_ptr(x86::rsi, 4));
+            a.add(x86::rsi, 8);
+            a.xor_(x86::r13d, x86::eax);
+            a.imul(x86::r13d, x86::r13d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r13d, seal_hash_rot_);
+            a.xor_(x86::r13d, x86::ecx);
+            a.imul(x86::r13d, x86::r13d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r13d, seal_hash_rot_);
+            a.lea(x86::rdi, x86::qword_ptr(x86::r11, x86::rax));
+            a.bind(rm_dw);
+            a.cmp(x86::ecx, 4);
+            a.jb(rm_bc);
+            a.mov(x86::edx, x86::dword_ptr(x86::rdi));
+            a.xor_(x86::r14d, x86::edx);
+            a.imul(x86::r14d, x86::r14d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r14d, seal_hash_rot_);
+            a.add(x86::rdi, 4);
+            a.sub(x86::ecx, 4);
+            a.jmp(rm_dw);
+            a.bind(rm_bc);
+            a.test(x86::ecx, x86::ecx);
+            a.jz(rm_nx);
+            a.bind(rm_bl);
+            a.movzx(x86::edx, x86::byte_ptr(x86::rdi));
+            a.xor_(x86::r14d, x86::edx);
+            a.imul(x86::r14d, x86::r14d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r14d, seal_hash_rot_);
+            a.inc(x86::rdi);
+            a.dec(x86::ecx);
+            a.jnz(rm_bl);
+            a.bind(rm_nx);
+            a.dec(x86::r12d);
+            a.jmp(rm_lp);
+            a.bind(rm_dn);
+            a.xor_(x86::r13d, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.cmp(x86::r13d, static_cast<int32_t>(rd_mf_meta ^ seal_hdr.session_salt));
+            a.jne(rm_bad);
+            a.xor_(x86::r14d, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.cmp(x86::r14d, static_cast<int32_t>(rd_mf_fnv ^ seal_hdr.session_salt));
+            a.je(rm_ok);
+            a.bind(rm_bad);
+            a.mov(x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, tamper_cookie))), 0);
+            a.lock().inc(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+            a.ud2();
+            a.bind(rm_ok);
+            a.pop(x86::r14);
+            a.pop(x86::r13);
+            a.pop(x86::r12);
+        }
 
         if (tramp_table_rva_ != 0u && tramp_table_cnt_ > 0u) {
             asmjit::Label tt_h = a.newLabel(), tt_ok = a.newLabel(), tt_d = a.newLabel();

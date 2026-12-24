@@ -787,7 +787,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         }
     }
     mix32_hdr(real_hdr_hash, (uint32_t)fh->NumberOfSections);
+    mix32_hdr(real_hdr_hash, (uint32_t)fh->TimeDateStamp);
+    mix32_hdr(real_hdr_hash, opt->SizeOfCode);
     mix32_hdr(real_hdr_hash, opt->AddressOfEntryPoint);
+    mix32_hdr(real_hdr_hash, opt->SizeOfHeaders);
+    mix32_hdr(real_hdr_hash, (uint32_t)opt->Subsystem | ((uint32_t)opt->DllCharacteristics << 16));
     if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT) {
         mix32_hdr(real_hdr_hash, opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
         mix32_hdr(real_hdr_hash, opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size);
@@ -1025,6 +1029,87 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 const uint32_t rd_end =
                     static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(rd_start) + rd_span));
                 add_reloc_free_span(rd_start, rd_end, 2u * 1024u * 1024u, 5u, rdata_excl);
+            }
+        }
+    }
+
+    // Build full reloc-free integrity manifest covering 100% of .text (every trampoline) and .textx.
+    struct SpanEntry {
+        uint32_t rva;
+        uint32_t len;
+    };
+
+    vector<SpanEntry> full_spans;
+    auto append_excl_spans = [&](uint32_t start, uint32_t end, uint32_t max_bytes,
+                                 const vector<pair<uint32_t, uint32_t>>& excl_list) {
+        if (end <= start)
+            return;
+        uint32_t cur = start;
+        uint32_t added = 0u;
+        while (cur < end && added < max_bytes && full_spans.size() < 4096u) {
+            auto it = upper_bound(excl_list.begin(), excl_list.end(), cur,
+                                  [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+            if (it != excl_list.begin() && (it - 1)->second > cur) {
+                cur = (it - 1)->second;
+                continue;
+            }
+            const uint32_t seg_end = (it != excl_list.end() && it->first < end) ? it->first : end;
+            if (seg_end > cur) {
+                const uint32_t take = min<uint32_t>(seg_end - cur, max_bytes - added);
+                if (!full_spans.empty() && full_spans.back().rva + full_spans.back().len == cur)
+                    full_spans.back().len += take;
+                else
+                    full_spans.push_back({cur, take});
+                added += take;
+            }
+            cur = (seg_end < end) ? seg_end : end;
+        }
+    };
+    const uint32_t full_code_cap =
+        (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE) ? (2u * 1024u * 1024u) : (32u * 1024u * 1024u);
+    if (auto* txt_s = pe->section(".text")) {
+        if ((txt_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u && txt_s->VirtualAddress < buf_sz64) {
+            const uint32_t txt_span = min(txt_s->Misc.VirtualSize, txt_s->SizeOfRawData);
+            const uint32_t txt_end =
+                static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(txt_s->VirtualAddress) + txt_span));
+            append_excl_spans(txt_s->VirtualAddress, txt_end, full_code_cap, rdata_excl);
+        }
+    }
+    if (sec_textx && code_sealed_end >= 64u) {
+        const uint32_t tx_end = static_cast<uint32_t>(
+            min<uint64_t>(buf_sz64, static_cast<uint64_t>(sec_textx->VirtualAddress) + code_sealed_end));
+        append_excl_spans(sec_textx->VirtualAddress, tx_end, full_code_cap, active_relocs);
+    }
+    uint32_t manifest_rva = 0u, manifest_cnt = 0u, manifest_meta = seal_hash_basis_, manifest_fnv = seal_hash_basis_;
+    if (!full_spans.empty() && sec_textx) {
+        const uint32_t m_off = (total_size_used + 15u) & ~15u;
+        const uint32_t m_bytes = static_cast<uint32_t>(full_spans.size() * sizeof(SpanEntry));
+        if (m_off + m_bytes <= sec_textx->SizeOfRawData &&
+            static_cast<uint64_t>(sec_textx->VirtualAddress) + m_off + m_bytes <= buf_sz64) {
+            manifest_rva = sec_textx->VirtualAddress + m_off;
+            manifest_cnt = static_cast<uint32_t>(full_spans.size());
+            memcpy(buf + manifest_rva, full_spans.data(), m_bytes);
+            total_size_used = m_off + m_bytes;
+            for (const auto& sp : full_spans) {
+                mix32_hdr(manifest_meta, sp.rva);
+                mix32_hdr(manifest_meta, sp.len);
+                const uint8_t* p = buf + sp.rva;
+                uint32_t rem = sp.len;
+                while (rem >= 4u) {
+                    uint32_t dw = 0;
+                    memcpy(&dw, p, 4);
+                    manifest_fnv ^= dw;
+                    manifest_fnv *= seal_hash_prime_;
+                    manifest_fnv = _rotl(manifest_fnv, seal_hash_rot_);
+                    p += 4;
+                    rem -= 4u;
+                }
+                while (rem > 0u) {
+                    manifest_fnv ^= static_cast<uint32_t>(*p++);
+                    manifest_fnv *= seal_hash_prime_;
+                    manifest_fnv = _rotl(manifest_fnv, seal_hash_rot_);
+                    --rem;
+                }
             }
         }
     }
@@ -1524,7 +1609,15 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.mov(x86::r14d, x86::edx);
         mix_r32(x86::edx);
 
-        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x28));
+        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x08)); // TimeDateStamp
+        mix_r32(x86::edx);
+        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x1C)); // SizeOfCode
+        mix_r32(x86::edx);
+        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x28)); // AddressOfEntryPoint
+        mix_r32(x86::edx);
+        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x54)); // SizeOfHeaders
+        mix_r32(x86::edx);
+        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x5C)); // Subsystem | (DllCharacteristics << 16)
         mix_r32(x86::edx);
 
         a.xor_(x86::edx, x86::edx);
@@ -1750,6 +1843,73 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.inc(x86::ebx);
             a.jmp(ew_lp);
             a.bind(ew_done);
+        }
+
+        // Verify full reloc-free .text/.textx span manifest and combined DWORD+tail digest.
+        if (manifest_cnt > 0u && manifest_rva != 0u) {
+            asmjit::Label mf_lp = a.newLabel(), mf_bad = a.newLabel(), mf_dw = a.newLabel();
+            asmjit::Label mf_b_chk = a.newLabel(), mf_b_lp = a.newLabel(), mf_next = a.newLabel(),
+                          mf_done = a.newLabel();
+            a.push(x86::r12);
+            a.push(x86::r13);
+            a.push(x86::r14);
+            a.lea(x86::rsi, x86::qword_ptr(x86::r11, static_cast<int32_t>(manifest_rva)));
+            a.mov(x86::r12d, static_cast<int32_t>(manifest_cnt));
+            a.mov(x86::r13d, static_cast<int32_t>(seal_hash_basis_)); // meta
+            a.mov(x86::r14d, static_cast<int32_t>(seal_hash_basis_)); // data fnv
+            a.bind(mf_lp);
+            a.test(x86::r12d, x86::r12d);
+            a.jz(mf_done);
+            a.mov(x86::eax, x86::dword_ptr(x86::rsi, 0)); // sp.rva
+            a.mov(x86::ecx, x86::dword_ptr(x86::rsi, 4)); // sp.len
+            a.add(x86::rsi, 8);
+            a.xor_(x86::r13d, x86::eax);
+            a.imul(x86::r13d, x86::r13d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r13d, seal_hash_rot_);
+            a.xor_(x86::r13d, x86::ecx);
+            a.imul(x86::r13d, x86::r13d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r13d, seal_hash_rot_);
+            a.lea(x86::rdi, x86::qword_ptr(x86::r11, x86::rax));
+            a.bind(mf_dw);
+            a.cmp(x86::ecx, 4);
+            a.jb(mf_b_chk);
+            a.mov(x86::edx, x86::dword_ptr(x86::rdi));
+            a.xor_(x86::r14d, x86::edx);
+            a.imul(x86::r14d, x86::r14d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r14d, seal_hash_rot_);
+            a.add(x86::rdi, 4);
+            a.sub(x86::ecx, 4);
+            a.jmp(mf_dw);
+            a.bind(mf_b_chk);
+            a.test(x86::ecx, x86::ecx);
+            a.jz(mf_next);
+            a.bind(mf_b_lp);
+            a.movzx(x86::edx, x86::byte_ptr(x86::rdi));
+            a.xor_(x86::r14d, x86::edx);
+            a.imul(x86::r14d, x86::r14d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r14d, seal_hash_rot_);
+            a.inc(x86::rdi);
+            a.dec(x86::ecx);
+            a.jnz(mf_b_lp);
+            a.bind(mf_next);
+            a.dec(x86::r12d);
+            a.jmp(mf_lp);
+            a.bind(mf_done);
+            a.xor_(x86::r13d, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.cmp(x86::r13d, static_cast<int32_t>(manifest_meta ^ seal_hdr.session_salt));
+            a.jne(mf_bad);
+            a.xor_(x86::r14d, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.cmp(x86::r14d, static_cast<int32_t>(manifest_fnv ^ seal_hdr.session_salt));
+            asmjit::Label mf_ok = a.newLabel();
+            a.je(mf_ok);
+            a.bind(mf_bad);
+            a.mov(x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, tamper_cookie))), 0);
+            a.lock().inc(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+            a.ud2();
+            a.bind(mf_ok);
+            a.pop(x86::r14);
+            a.pop(x86::r13);
+            a.pop(x86::r12);
         }
 
         asmjit::Label ck_bad = a.newLabel();

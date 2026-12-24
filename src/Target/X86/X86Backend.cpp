@@ -2853,6 +2853,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     }
     ent8::oep::Plan::patch_integrity_checks(x86_oep_eng, x86_epi_rva, x86_epi_len, x86_epi_fnv, x86_prolog_len,
                                             x86_prolog_fnv);
+    ent8::oep::Plan::patch_decoy_fnv(x86_oep_eng, x86_oep_vm.hash_decoy_ndata(buf + ndata_rva, x86_oep_slots));
     memcpy(buf + x86_code_rva, x86_oep_eng.code.data(), x86_oep_eng.code.size());
 
     hdr.stub_rva = stub_rva;

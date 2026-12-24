@@ -1381,8 +1381,11 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                             entries.emplace_back(lazy_helper_rva_, 0ULL);
                         if (lazy_eph_helper_rva_ > 0 && lazy_eph_helper_rva_ < bsz)
                             entries.emplace_back(lazy_eph_helper_rva_, 0ULL);
-                        if (sec_stub_ && sec_stub_->VirtualAddress > 0 && sec_stub_->VirtualAddress < bsz)
-                            entries.emplace_back(sec_stub_->VirtualAddress, 0ULL);
+                        if (sec_stub_) {
+                            const uint32_t ep_cfg_rva = sec_stub_->VirtualAddress + stub_entry_off_;
+                            if (ep_cfg_rva > 0 && ep_cfg_rva < bsz)
+                                entries.emplace_back(ep_cfg_rva, 0ULL);
+                        }
                         sort(entries.begin(), entries.end(),
                              [](const auto& a, const auto& b) { return a.first < b.first; });
                         vector<pair<uint32_t, uint64_t>> dedup;
@@ -2193,10 +2196,11 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     sec_keys_ = sec_keys;
     sec_code_ = sec_code;
     sec_stub_ = sec_stub;
+    stub_entry_off_ = sec_stub ? ((4u + (ent8_rand32() % 124u)) * 16u) : 0u;
     stub_prologue_mode_ = (uint8_t)(ent8_rand32() % 4u);
     stub_prologue_bytes_.clear();
     if (sec_stub) {
-        const uint32_t stub_rva0 = sec_stub->VirtualAddress;
+        const uint32_t stub_rva0 = sec_stub->VirtualAddress + stub_entry_off_;
         if (stub_prologue_mode_ == 0u) {
             const int32_t disp = -(int32_t)(stub_rva0 + 7u);
             stub_prologue_bytes_ = {

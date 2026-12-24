@@ -767,7 +767,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     last_enc_strings = (uint32_t)enc_strings.size();
 
     // ---- 2b. Compute PE Structural Hash & Immutable Sealed Code Windows ----
-    const uint32_t stub_rva = sec_stub->VirtualAddress;
+    const uint32_t stub_rva = sec_stub->VirtualAddress + stub_entry_off_;
     const uint32_t stub_base = stub_rva + 5u;
     const uint32_t ndata_seal_rva = ndata_rva + PE_NDATA_SEAL_OFFSET;
     constexpr uint32_t kPreInitCookiePoison = 0x5A3C96C3u;
@@ -2609,8 +2609,26 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
 
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
-    if (ssz > 8192u || (uint64_t)stub_rva + ssz > buf_sz64 || ssz > sec_stub->SizeOfRawData)
+    if ((uint64_t)stub_entry_off_ + ssz > 8192u || (uint64_t)stub_rva + ssz > buf_sz64 ||
+        (uint64_t)stub_entry_off_ + ssz > sec_stub->SizeOfRawData)
         throw runtime_error("Entry stub exceeded reserved stub region");
+    for (uint32_t p = 0; p < stub_entry_off_;) {
+        const uint32_t rem = stub_entry_off_ - p;
+        const uint32_t pick = ent8_rand32() % 4u;
+        if (pick == 0u && rem >= 3u) {
+            buf[sec_stub->VirtualAddress + p] = 0x0F;
+            buf[sec_stub->VirtualAddress + p + 1u] = 0x1F;
+            buf[sec_stub->VirtualAddress + p + 2u] = 0x00;
+            p += 3u;
+        } else if (pick == 1u && rem >= 2u) {
+            buf[sec_stub->VirtualAddress + p] = 0x66;
+            buf[sec_stub->VirtualAddress + p + 1u] = 0x90;
+            p += 2u;
+        } else {
+            buf[sec_stub->VirtualAddress + p] = (ent8_rand32() & 1u) ? 0xCCu : 0x90u;
+            ++p;
+        }
+    }
     memcpy(buf + stub_rva, sb, ssz);
     if (has_tls && tls_thunk_rva != 0 && (uint64_t)cb_arr_rva + sizeof(uint64_t) <= buf_sz64) {
         const uint64_t patched_cb0 = opt->ImageBase + (uint64_t)tls_thunk_rva;

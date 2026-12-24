@@ -236,10 +236,10 @@ int wmain(int argc, wchar_t* argv[]) {
         const uint64_t n_fns64 = functions.size();
         const uint64_t pdata_mul = pe.is_x86() ? 0u : ((pe.type() == PeType::SYS) ? 1u : 2u);
         const uint64_t raw_rs64 =
-            pe.is_x86() ? PE_RSDATA_INIT : (PE_RSDATA_OVERHEAD + (n_fns64 * pdata_mul + 64u) * PE_RSDATA_ENTRY_SIZE);
-        uint32_t rsdata_sz = PE_RSDATA_INIT;
-        while (rsdata_sz < raw_rs64 && rsdata_sz < (1u << 29))
-            rsdata_sz <<= 1;
+            pe.is_x86() ? 0xC000u : (PE_RSDATA_OVERHEAD + (n_fns64 * pdata_mul + 64u) * PE_RSDATA_ENTRY_SIZE);
+        const uint32_t rsdata_slack = (1u + (ent8_rand32() % 16u)) * 0x1000u;
+        const uint64_t rs_base = min<uint64_t>(max<uint64_t>(raw_rs64, 0xC000u), (1u << 29) - rsdata_slack);
+        const uint32_t rsdata_sz = PeFile::align_up(static_cast<uint32_t>(rs_base) + rsdata_slack, 0x1000u);
         uint32_t n_fns = static_cast<uint32_t>(min<uint64_t>(n_fns64, 0xFFFFFFFFULL));
 
         auto* orig_txt = pe.section(".text");
@@ -250,8 +250,10 @@ int wmain(int argc, wchar_t* argv[]) {
             0x10000u);
 
         const uint64_t tramp_reserve = static_cast<uint64_t>(n_fns64) * (pe.is_x86() ? 4u : 8u) + 0x2000u;
+        const uint32_t keys_slack = (1u + (ent8_rand32() % 16u)) * 0x1000u;
         const uint32_t keys_sz = PeFile::align_up(
-            PE_NDATA_SIZE + static_cast<uint32_t>(min<uint64_t>(tramp_reserve, 8u * 1024u * 1024u)), 0x1000u);
+            PE_NDATA_SIZE + static_cast<uint32_t>(min<uint64_t>(tramp_reserve, 8u * 1024u * 1024u)) + keys_slack,
+            0x1000u);
 
         const uint64_t total_reserve =
             static_cast<uint64_t>(pe.buffer()->size()) + keys_sz + rsdata_sz + textx_sz + 0x10000u;

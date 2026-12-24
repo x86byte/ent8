@@ -1447,9 +1447,13 @@ void MainWindow::showAboutDialog() {
     box.setWindowTitle("About ent8");
     box.setIconPixmap(QPixmap(":/ent8.png").scaled(64, 64, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     box.setText("ent8 Software Protection v1.0.0");
-    box.setInformativeText("Windows PE x64 / x86 Protection\n"
+    box.setInformativeText("Bin2bin Windows PE x64 x86 protector for C, C++, and Rust binaries (EXE, DLL, SYS).\n\n"
+                           "Provides 3-stage OEP virtualization, integrity sealing and anti-tamper, "
+                           "CET-safe indirect entry transfer, anti-analysis checks, encrypted jump tables, "
+                           "string encryption, and import hiding.\n\n"
                            "Copyright (c) 2026 x86byte\n"
-                           "Licensed under GNU Affero General Public License v3.0 (AGPL-3.0).");
+                           "License: GNU Affero General Public License v3.0 (AGPL-3.0)\n"
+                           "Source: https://github.com/x86byte/ent8");
     box.exec();
 }
 

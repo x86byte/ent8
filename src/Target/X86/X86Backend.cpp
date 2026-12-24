@@ -23,7 +23,11 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#ifdef _WIN32
 #include <intrin.h>
+#else
+#include "ent8/BinaryFormat/WinDefs.hpp"
+#endif
 #include <map>
 #include <numeric>
 #include <set>
@@ -31,7 +35,9 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifdef _WIN32
 #include <Windows.h>
+#endif
 
 using namespace std;
 

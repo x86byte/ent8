@@ -16,7 +16,10 @@
  */
 
 #include "ent8/Support/PDBParser.hpp"
-#include <Windows.h>
+#include "ent8/BinaryFormat/WinDefs.hpp"
+#ifndef _WIN32
+#include <fstream>
+#endif
 #include <filesystem>
 #include <algorithm>
 #include <stdexcept>
@@ -380,6 +383,7 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
 
     // pdata_fns is sorted ascending by offset and deduplicated.
 
+#ifdef _WIN32
     const wstring pdb_wpath = ent8_utf8_to_wide(pdb_path);
     HANDLE hFile = CreateFileW(pdb_wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (hFile == INVALID_HANDLE_VALUE)
@@ -403,6 +407,22 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
         CloseHandle(hFile);
         throw runtime_error("Failed to map PDB file");
     }
+#else
+    vector<uint8_t> pdb_bytes;
+    {
+        ifstream fin(ent8_path_from_utf8(pdb_path), ios::binary | ios::ate);
+        if (!fin)
+            throw runtime_error("Failed to open PDB: " + pdb_path);
+        const auto sz = fin.tellg();
+        if (sz <= 0)
+            throw runtime_error("Invalid PDB file size: " + pdb_path);
+        pdb_bytes.resize(static_cast<size_t>(sz));
+        fin.seekg(0);
+        if (!fin.read(reinterpret_cast<char*>(pdb_bytes.data()), sz))
+            throw runtime_error("Failed to read PDB: " + pdb_path);
+    }
+    const void* mapped_data = pdb_bytes.data();
+#endif
 
     vector<FuncInfo> functions;
 
@@ -601,15 +621,19 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
             }
         }
     } catch (...) {
+#ifdef _WIN32
         UnmapViewOfFile(mapped_data);
         CloseHandle(hMap);
         CloseHandle(hFile);
+#endif
         throw;
     }
 
+#ifdef _WIN32
     UnmapViewOfFile(mapped_data);
     CloseHandle(hMap);
     CloseHandle(hFile);
+#endif
     used_pdb_ = true;
     source_label_ = "PDB";
     return functions;

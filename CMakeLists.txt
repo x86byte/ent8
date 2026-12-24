@@ -1,10 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(ent8 LANGUAGES CXX)
 
-if(NOT WIN32)
-    message(FATAL_ERROR "ent8 is Windows-only.")
-endif()
-
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -89,11 +85,13 @@ target_include_directories(ent8_lib PUBLIC
     ${CMAKE_SOURCE_DIR}/include
 )
 
-target_compile_definitions(ent8_lib PUBLIC
-    WIN32_LEAN_AND_MEAN
-    NOMINMAX
-    UNICODE _UNICODE
-)
+if(WIN32)
+    target_compile_definitions(ent8_lib PUBLIC
+        WIN32_LEAN_AND_MEAN
+        NOMINMAX
+        UNICODE _UNICODE
+    )
+endif()
 
 if(MSVC)
     target_compile_options(ent8_lib PUBLIC
@@ -104,16 +102,27 @@ if(MSVC)
         /bigobj
         /EHa
     )
+else()
+    find_package(Threads REQUIRED)
+    target_compile_options(ent8_lib PUBLIC
+        -Wall
+        -Wno-unused-parameter
+        -Wno-missing-field-initializers
+    )
 endif()
 
 target_link_libraries(ent8_lib PUBLIC
     Zydis
     asmjit::asmjit
     raw_pdb
-    bcrypt
 )
-
-add_executable(ent8 src/Driver/Ent8Main.cpp src/Driver/ent8.rc)
+if(WIN32)
+    target_link_libraries(ent8_lib PUBLIC bcrypt)
+    add_executable(ent8 src/Driver/Ent8Main.cpp src/Driver/ent8.rc)
+else()
+    target_link_libraries(ent8_lib PUBLIC Threads::Threads)
+    add_executable(ent8 src/Driver/Ent8Main.cpp)
+endif()
 target_link_libraries(ent8 PRIVATE ent8_lib)
 
 set_target_properties(ent8 PROPERTIES

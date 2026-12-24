@@ -24,9 +24,13 @@
 #include <algorithm>
 #include <random>
 #include <string>
+#ifdef _WIN32
 #include <intrin.h>
 #include <Windows.h>
 #include <eh.h>
+#else
+#include "ent8/BinaryFormat/WinDefs.hpp"
+#endif
 
 using namespace std;
 
@@ -2335,6 +2339,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
         run_x86(sec_code, sec_keys, sec_stub, patch_ep);
         return;
     }
+#ifdef _WIN32
     _set_se_translator([](unsigned int code, EXCEPTION_POINTERS* ep) {
         uintptr_t mod_base = (uintptr_t)GetModuleHandleW(nullptr);
         uintptr_t fault_ip = (ep && ep->ExceptionRecord) ? (uintptr_t)ep->ExceptionRecord->ExceptionAddress : 0;
@@ -2343,6 +2348,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
         snprintf(buf, sizeof(buf), "SEH exception (0x%08X @ +0x%llX)", code, (unsigned long long)rel_ip);
         throw runtime_error(buf);
     });
+#endif
     if (!index_reloc_refs())
         throw runtime_error("couldn't index relative references");
     ndata_seal_rva_ = sec_keys ? (sec_keys->VirtualAddress + PE_NDATA_SEAL_OFFSET) : 0u;
@@ -2529,6 +2535,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     mutex commit_mtx;
 
     auto worker_main = [&]() {
+#ifdef _WIN32
         _set_se_translator([](unsigned int code, EXCEPTION_POINTERS* ep) {
             uintptr_t mod_base = (uintptr_t)GetModuleHandleW(nullptr);
             uintptr_t fault_ip = (ep && ep->ExceptionRecord) ? (uintptr_t)ep->ExceptionRecord->ExceptionAddress : 0;
@@ -2537,6 +2544,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
             snprintf(buf, sizeof(buf), "SEH exception (0x%08X @ +0x%llX)", code, (unsigned long long)rel_ip);
             throw runtime_error(buf);
         });
+#endif
 
         vector<pair<int, cross_target_t>> local_cross;
         local_cross.reserve(16);

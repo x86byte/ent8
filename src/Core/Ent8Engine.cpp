@@ -2416,7 +2416,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
 
     struct FnWorkStats {
         int cff = 0, opaque = 0, dead = 0, fake_dep = 0, fake_cg = 0, fake_ctrl = 0;
-        int reg_pressure = 0, loop_obf = 0, data_corrupt = 0, dead_aa = 0;
+        int reg_pressure = 0, loop_obf = 0, loop_hoist = 0, data_corrupt = 0, dead_aa = 0;
         int mov = 0, add = 0, sub = 0, neg = 0, not_ = 0, incdec = 0;
         int xor_ = 0, and_ = 0, or_ = 0, mba = 0, vm = 0, lea = 0, reg_rand = 0;
         int junk = 0, widen = 0, ff = 0, anti_linear = 0, linear_junk = 0, mem_fence = 0, integrity = 0, timing = 0;
@@ -2433,6 +2433,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
             fake_ctrl += s.fake_ctrl;
             reg_pressure += s.reg_pressure;
             loop_obf += s.loop_obf;
+            loop_hoist += s.loop_hoist;
             data_corrupt += s.data_corrupt;
             dead_aa += s.dead_aa;
             mov += s.mov;
@@ -2586,6 +2587,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
             int& cnt_fake_ctrl = slot.fake_ctrl;
             int& cnt_reg_pressure = slot.reg_pressure;
             int& cnt_loop_obf = slot.loop_obf;
+            int& cnt_loop_hoist = slot.loop_hoist;
             int& cnt_data_corrupt = slot.data_corrupt;
             int& cnt_dead_aa = slot.dead_aa;
             int& cnt_mov = slot.mov;
@@ -2680,13 +2682,18 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                 bool complex_fn =
                     (fa && (int)fa->blocks.size() > 60) || (!targeted_fn && func->instructions.size() > 1500u);
 
-                const bool has_hot_loop = loop_budget && fa && fa->profile.has_loops;
+                const bool has_loop = fa && fa->profile.has_loops;
+                const bool compact_loop_fn = has_loop && fa && fa->blocks.size() <= 24u &&
+                                             func->instructions.size() <= 200u &&
+                                             config_.profile != ProtectionProfile::Light;
+                const bool skip_heavy_loop_fn = loop_budget && has_loop && !(compact_loop_fn || targeted_fn);
                 const size_t mb_limit = (config_.profile == ProtectionProfile::Max) ? 400u : 260u;
 
                 // 1. Multi-block intra-VM CFG lifting on eligible functions before CFF rewrites branches.
                 phase = "vm_multiblock";
                 bool did_vm_mb = false;
-                if (func->mutateobf && !budget_light && !complex_fn && !has_hot_loop &&
+                const bool skip_mb_loop = has_loop && (config_.profile != ProtectionProfile::Max) && !targeted_fn;
+                if (func->mutateobf && !budget_light && !complex_fn && !skip_heavy_loop_fn && !skip_mb_loop &&
                     func->instructions.size() < mb_limit && (targeted_fn || OBF_GATE(3))) {
                     did_vm_mb = vm_virtualize_multiblock(func);
                     if (did_vm_mb)
@@ -2695,7 +2702,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
 
                 // 1b. Control-flow flattening runs while instruction slots match FuncAnalysis 1:1.
                 phase = "cff";
-                bool allow_cff = !did_vm_mb && func->ctfflattening && !budget_light && !has_hot_loop &&
+                bool allow_cff = !did_vm_mb && func->ctfflattening && !budget_light && !skip_heavy_loop_fn &&
                                  func->instructions.size() < cff_instr_limit &&
                                  (!fa || fa->blocks.size() <= cff_block_limit);
                 if (allow_cff) {
@@ -2727,7 +2734,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             continue;
                         if (ii->rva == fa->blocks[ii->block_id].start_rva)
                             continue;
-                        const bool in_loop_pre = loop_budget && (ii->is_loop_body || ii->loop_depth >= 1);
+                        const bool in_loop_pre =
+                            (config_.profile != ProtectionProfile::Max) && (ii->is_loop_body || ii->loop_depth >= 1);
                         if (!in_loop_pre && fa->profile.do_opaque_pred && !ii->dead_in.empty()) {
                             const bool ep_focus = is_ep_function && ep_focus_blocks.count(ii->block_id) != 0;
                             if (ep_focus) {
@@ -2741,11 +2749,22 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                     }
                 }
 
+                // 3b. Dedicated loop preheader-hoisting pass (O(1) per loop invocation).
+                phase = "loop_preheaders";
+                if (fa && has_loop && !budget_light && !complex_fn && !loop_budget) {
+                    cnt_loop_hoist +=
+                        obfuscate_loop_preheaders(func, *fa, buf_base, fn_va_start, is_kernel, func->antidisassembly,
+                                                  cnt_opaque, cnt_integrity, cnt_anti_patch);
+                }
+
                 // 4. Single-replacement instruction mutation loop (never stacks replacements on one slot).
                 phase = "mutation_loop";
                 if (!complex_fn) {
                     int fn_vm_sites = 0;
+                    int fn_loop_vm_sites = 0;
                     const int fn_vm_cap = targeted_fn ? 64 : 6;
+                    const int fn_loop_vm_cap =
+                        (targeted_fn || config_.profile == ProtectionProfile::Max) ? fn_vm_cap : 2;
                     for (auto ins = func->instructions.begin(); ins != func->instructions.end(); ++ins) {
                         if (ins->runtime_address == 0)
                             continue;
@@ -2761,12 +2780,31 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                         const InstrInfo* ii = fa ? fa->get(ins->runtime_address - buf_base) : nullptr;
                         const bool is_block_head = (ii && ii->block_id >= 0 && ii->block_id < (int)fa->blocks.size() &&
                                                     ii->rva == fa->blocks[ii->block_id].start_rva);
-
-                        // At most one insert-before gadget per original non-head instruction (skip heavy gadgets inside
-                        // hot loops in Balanced mode).
-                        const bool in_hot_loop = loop_budget && ii && (ii->is_loop_body || ii->loop_depth >= 1);
+                        const bool is_loop_ins = ii && (ii->is_loop_body || ii->loop_depth >= 1);
+                        const bool in_hot_loop = loop_budget && is_loop_ins;
+                        const bool heavy_loop_skip = is_loop_ins && (config_.profile != ProtectionProfile::Max) &&
+                                                     (ii->loop_depth >= 2 || in_hot_loop);
                         bool inserted_before = false;
-                        if (!budget_light && !cap_heavy && !is_block_head && !fragile_point && !in_hot_loop) {
+
+                        // Tiered loop-body pass: always runs on loop bodies when not budget_light or loop_budget.
+                        if (!budget_light && !cap_heavy && !is_block_head && !fragile_point && is_loop_ins &&
+                            !in_hot_loop && func->mutateobf && ii) {
+                            const bool deep = (ii->loop_depth >= 2);
+                            const uint32_t loop_gate = deep ? 6u : 3u;
+                            if ((ent8_rand32() % loop_gate) == 0u && obfuscate_loop_instr(func, ins, *ii)) {
+                                ++cnt_loop_obf;
+                                inserted_before = true;
+                            } else if (!deep && config_.profile == ProtectionProfile::Max && OBF_GATE(10) &&
+                                       insert_fake_induction(func, ins, *ii)) {
+                                ++cnt_fake_ind;
+                                inserted_before = true;
+                            }
+                        }
+
+                        // At most one insert-before gadget per original non-head instruction (heavy scans stay
+                        // hoisted).
+                        if (!inserted_before && !budget_light && !cap_heavy && !is_block_head && !fragile_point &&
+                            !heavy_loop_skip) {
                             if (!inserted_before && func->antidisassembly && !ins->isjmpcall &&
                                 ins->raw_bytes[0] == 0xFF) {
                                 if ((ent8_rand32() & 1u) == 0u &&
@@ -2867,12 +2905,6 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                 } else if (func->mutateobf && OBF_GATE(35) && inject_dead_code(func, ins, *ii)) {
                                     ++cnt_dead;
                                     inserted_before = true;
-                                } else if (func->mutateobf && OBF_GATE(25) && obfuscate_loop_instr(func, ins, *ii)) {
-                                    ++cnt_loop_obf;
-                                    inserted_before = true;
-                                } else if (func->mutateobf && OBF_GATE(28) && insert_fake_induction(func, ins, *ii)) {
-                                    ++cnt_fake_ind;
-                                    inserted_before = true;
                                 } else if (allow_tamper && g_int && inject_code_integrity_check(func, ins, *ii)) {
                                     ++cnt_integrity;
                                     inserted_before = true;
@@ -2922,11 +2954,19 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                         }
 
                         // At most one instruction-replacement or expansion pass per original instruction.
-                        if (!budget_light && !in_hot_loop && func->mutateobf && !func->is_virtualized &&
-                            fn_vm_sites < fn_vm_cap && OBF_GATE(12)) {
+                        const bool allow_vm_in_loop =
+                            ii && ((config_.profile == ProtectionProfile::Max)
+                                       ? (ii->loop_depth == 1 && fn_loop_vm_sites < fn_loop_vm_cap)
+                                       : (targeted_fn && ii->loop_depth == 1 && fn_loop_vm_sites < fn_loop_vm_cap));
+                        const bool allow_vm_site = !budget_light && !in_hot_loop && func->mutateobf &&
+                                                   !func->is_virtualized && fn_vm_sites < fn_vm_cap &&
+                                                   (!is_loop_ins || allow_vm_in_loop);
+                        if (allow_vm_site && OBF_GATE(12)) {
                             if (vm_virtualize_sequence(func, ins)) {
                                 ++cnt_vm_ops;
                                 ++fn_vm_sites;
+                                if (is_loop_ins)
+                                    ++fn_loop_vm_sites;
                                 continue;
                             }
                         }
@@ -3313,6 +3353,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     dbg_log("  Fake ctrl dependence:     %d\n", total_stats.fake_ctrl);
     dbg_log("  Register pressure:        %d\n", total_stats.reg_pressure);
     dbg_log("  Loop obfuscations:        %d\n", total_stats.loop_obf);
+    dbg_log("  Loop preheader hoists:    %d\n", total_stats.loop_hoist);
     dbg_log("  Fake induction vars:      %d\n", total_stats.fake_ind);
     dbg_log("  Data corruption traps:    %d\n", total_stats.data_corrupt);
     dbg_log("  Dead-code anti-analysis:  %d\n", total_stats.dead_aa);
@@ -3341,6 +3382,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     summary_.fns_protected = static_cast<uint32_t>(cnt_fns_done);
     summary_.fns_flattened = static_cast<uint32_t>(total_stats.cff);
     summary_.fns_skipped = static_cast<uint32_t>(failed_or_skipped.size());
+    summary_.loops_obfuscated = static_cast<uint32_t>(total_stats.loop_obf + total_stats.fake_ind);
+    summary_.loop_hoisted = static_cast<uint32_t>(total_stats.loop_hoist);
     summary_.enc_strings = last_enc_strings;
     summary_.lazy_strings = last_lazy_strings;
     summary_.ephemeral_strings = last_ephemeral_strings;

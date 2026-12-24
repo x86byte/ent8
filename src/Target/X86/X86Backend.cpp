@@ -1586,6 +1586,15 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         }
         if (auto* rel_s = pe->section(".reloc"))
             rel_s->Characteristics &= ~IMAGE_SCN_MEM_DISCARDABLE;
+
+        // Embed visible ent8 ownership signature in the DOS stub [0x40..e_lfanew); covered by x86_dos_hash ->
+        // x86_tramp_key_obf / x86_win_mix key derivation so editing or removing any byte breaks runtime execution.
+        const uint32_t sig_lfanew = static_cast<uint32_t>(pe->dos()->e_lfanew);
+        static constexpr char kEnt8DosSig[] = "Protected by ent8 - x86byte";
+        if (sig_lfanew >= 0x80u && sig_lfanew < PE_HEADER_CAP && sig_lfanew <= buf_sz) {
+            memset(buf + 0x40u, 0, sig_lfanew - 0x40u);
+            memcpy(buf + 0x40u, kEnt8DosSig, sizeof(kEnt8DosSig));
+        }
     }
 
     // Pre-compute x86 full DOS header + immutable NT/OptionalHeader32 + DataDirs + section table digest

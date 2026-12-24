@@ -19,11 +19,31 @@
 
 #include <QApplication>
 #include <QIcon>
+#include <cstring>
 
 using namespace std;
 
+#ifdef ENT8_UNIFIED_GUI
+int ent8_cli_main(int argc, char* argv[]);
+#endif
+
 int main(int argc, char* argv[]) {
+    const char* initial_file = nullptr;
+#ifdef ENT8_UNIFIED_GUI
+    if (argc >= 2) {
+        if (strcmp(argv[1], "--gui") != 0)
+            return ent8_cli_main(argc, argv);
+        if (argc >= 3)
+            initial_file = argv[2];
+    }
+    int gui_argc = 1;
+    char* gui_argv[] = {argv[0], nullptr};
+    QApplication app(gui_argc, gui_argv);
+#else
+    if (argc >= 2)
+        initial_file = argv[1];
     QApplication app(argc, argv);
+#endif
     app.setApplicationName("ent8");
     app.setApplicationVersion("1.0.0");
     app.setOrganizationName("x86byte");
@@ -31,7 +51,7 @@ int main(int argc, char* argv[]) {
 
     MainWindow win;
     win.show();
-    if (argc >= 2)
-        win.loadBinary(QString::fromLocal8Bit(argv[1]));
+    if (initial_file)
+        win.loadBinary(QString::fromLocal8Bit(initial_file));
     return app.exec();
 }

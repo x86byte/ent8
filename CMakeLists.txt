@@ -114,12 +114,43 @@ target_link_libraries(ent8_lib PUBLIC
     asmjit::asmjit
     raw_pdb
 )
+option(ENT8_BUILD_GUI "Build unified Qt6 GUI into ent8 on non-Windows hosts" ON)
+
 if(WIN32)
     target_link_libraries(ent8_lib PUBLIC bcrypt)
     add_executable(ent8 src/Driver/Ent8Main.cpp src/Driver/ent8.rc)
 else()
     target_link_libraries(ent8_lib PUBLIC Threads::Threads)
-    add_executable(ent8 src/Driver/Ent8Main.cpp)
+    set(ENT8_HAVE_QT6 OFF)
+    if(ENT8_BUILD_GUI)
+        find_package(Qt6 QUIET COMPONENTS Widgets)
+        if(Qt6_FOUND)
+            set(ENT8_HAVE_QT6 ON)
+        else()
+            message(STATUS "Qt6 Widgets not found; building CLI-only ent8")
+        endif()
+    endif()
+    if(ENT8_HAVE_QT6)
+        add_executable(ent8
+            src/Driver/Ent8Main.cpp
+            gui/src/main.cpp
+            gui/src/MainWindow.hpp
+            gui/src/MainWindow.cpp
+            gui/src/PeInspector.hpp
+            gui/src/PeInspector.cpp
+            gui/resources/ent8.qrc
+        )
+        set_target_properties(ent8 PROPERTIES
+            AUTOMOC ON
+            AUTORCC ON
+            AUTOUIC ON
+        )
+        target_include_directories(ent8 PRIVATE ${CMAKE_SOURCE_DIR}/gui/src)
+        target_compile_definitions(ent8 PRIVATE ENT8_UNIFIED_GUI)
+        target_link_libraries(ent8 PRIVATE Qt6::Widgets)
+    else()
+        add_executable(ent8 src/Driver/Ent8Main.cpp)
+    endif()
 endif()
 target_link_libraries(ent8 PRIVATE ent8_lib)
 

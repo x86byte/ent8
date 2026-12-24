@@ -37,7 +37,7 @@ All dependencies (`Zydis`, `Zycore`, `AsmJit`, `raw_pdb`) are fetched automatica
 
 ### Linux
 
-Requirements: Linux x86-64, GCC 12+ or Clang 15+ (C++20), CMake 3.20 or newer, Ninja (or Make), and Git.
+Requirements: Linux x86-64, GCC 12+ or Clang 15+ (C++20), CMake 3.20 or newer, Ninja (or Make), and Git. Install `qt6-base-dev` (or pass `-DENT8_BUILD_GUI=OFF` for CLI-only) to include the Qt6 GUI in the single `ent8` binary.
 
 ```sh
 git clone https://github.com/x86byte/ent8.git
@@ -47,11 +47,13 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-The compiled binary is written to `build/bin/ent8`. Prebuilt Linux x86-64 binaries are also attached to the GitHub release page (`ent8-1.0.0-linux-x86_64.tar.gz`, dynamically linked against glibc 2.43; build from source on older distributions).
+When built with Qt6 Widgets, `build/bin/ent8` is a unified GUI and CLI executable matching the Windows GUI. Prebuilt Linux x86-64 releases (`ent8-1.0.0-linux-x86_64.tar.gz`) bundle the required Qt6 shared libraries and platform plugins so no installer or Qt6 package installation is required (dynamically linked against glibc 2.43; build from source on older distributions).
 
-On Linux, `ent8` protects Windows PE x64 and x86 binaries cross-platform (producing `.ent8.exe`, `.ent8.dll`, or `.ent8.sys` outputs):
+On Linux, launch the GUI with no arguments (or `--gui [file]`), or run CLI mode by passing options or a target PE file (`x64` or `x86`, producing `.ent8.exe`, `.ent8.dll`, or `.ent8.sys` outputs):
 
 ```sh
+./build/bin/ent8
+./build/bin/ent8 --gui target.exe
 ./build/bin/ent8 target.exe
 ./build/bin/ent8 --profile balanced -o out.ent8.exe target.exe
 ```
@@ -60,6 +62,7 @@ Note: Linux host builds skip live `GetModuleHandleA` export verification for x64
 
 Optional CLI flags:
 
+- `--gui [path]`: launch the graphical interface (optionally loading `<path>`)
 - `-o, --output <path>`: write protected PE to `<path>`
 - `--profile <mode>`: `light`, `balanced` (default), or `max`
 - `--include-fn <substr>` / `--exclude-fn <substr>`: filter functions by substring (repeatable)

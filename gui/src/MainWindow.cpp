@@ -734,7 +734,11 @@ QWidget* MainWindow::buildOptionsView() {
     engRow->setSpacing(4);
     engRow->addWidget(engineEdit_);
     engRow->addWidget(engBrowse);
+#ifdef _WIN32
     form->addRow("ent8.exe:", engRow);
+#else
+    form->addRow("ent8:", engRow);
+#endif
 
     includeEdit_ = new QLineEdit(cfgBox);
     includeEdit_->setPlaceholderText("Optional comma-separated function substrings");
@@ -848,10 +852,19 @@ void MainWindow::refreshAppliedLayers() {
 }
 
 QString MainWindow::defaultEnginePath() const {
+#ifdef ENT8_UNIFIED_GUI
+    return QCoreApplication::applicationFilePath();
+#elif defined(_WIN32)
     const QString adjacent = QDir(QCoreApplication::applicationDirPath()).filePath("ent8.exe");
     if (QFileInfo::exists(adjacent))
         return adjacent;
     return "ent8.exe";
+#else
+    const QString adjacent = QDir(QCoreApplication::applicationDirPath()).filePath("ent8");
+    if (QFileInfo::exists(adjacent))
+        return adjacent;
+    return "ent8";
+#endif
 }
 
 QString MainWindow::resolveOutputPath() const {
@@ -963,8 +976,12 @@ void MainWindow::browseOutput() {
 }
 
 void MainWindow::browseEngine() {
+#ifdef _WIN32
     const QString path =
         QFileDialog::getOpenFileName(this, "Select ent8.exe", engineEdit_->text(), "Executable (*.exe)");
+#else
+    const QString path = QFileDialog::getOpenFileName(this, "Select ent8", engineEdit_->text(), "All Files (*)");
+#endif
     if (!path.isEmpty())
         engineEdit_->setText(path);
 }
@@ -1309,11 +1326,21 @@ void MainWindow::startProtection() {
     if (!report_.valid || report_.alreadyProtected || report_.isDotNet)
         return;
     const QString engine = engineEdit_->text().trimmed();
-    if (engine.isEmpty() || (engine != "ent8.exe" && !QFileInfo::exists(engine))) {
+#ifdef _WIN32
+    const bool engineMissing = engine.isEmpty() || (engine != "ent8.exe" && !QFileInfo::exists(engine));
+    if (engineMissing) {
         QMessageBox::warning(this, "ent8", "Locate ent8.exe in Options before protecting.");
         navList_->setCurrentRow(2);
         return;
     }
+#else
+    const bool engineMissing = engine.isEmpty() || (engine != "ent8" && !QFileInfo::exists(engine));
+    if (engineMissing) {
+        QMessageBox::warning(this, "ent8", "Locate ent8 in Options before protecting.");
+        navList_->setCurrentRow(2);
+        return;
+    }
+#endif
 
     const QString outPath = resolveOutputPath();
     if (QFileInfo(outPath).canonicalFilePath().compare(QFileInfo(report_.filePath).canonicalFilePath(),

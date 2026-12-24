@@ -113,7 +113,7 @@ target_link_libraries(ent8_lib PUBLIC
     bcrypt
 )
 
-add_executable(ent8 src/Driver/Ent8Main.cpp)
+add_executable(ent8 src/Driver/Ent8Main.cpp src/Driver/ent8.rc)
 target_link_libraries(ent8 PRIVATE ent8_lib)
 
 set_target_properties(ent8 PROPERTIES

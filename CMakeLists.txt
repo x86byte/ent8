@@ -53,6 +53,8 @@ set(SOURCES
     src/Core/Ent8Engine.cpp
     src/Core/Ent8LazyStr.cpp
     src/Core/Ent8Stub.cpp
+    src/Core/Ent8Trampolines.cpp
+    src/Core/Ent8Transforms.cpp
     src/Analysis/BasicBlockDriver.cpp
     src/Analysis/SemanticBridge.cpp
     src/BinaryFormat/PEParser.cpp
@@ -60,6 +62,7 @@ set(SOURCES
     src/Target/Common/ControlFlow/BlockShuffle.cpp
     src/Target/Common/ControlFlow/CtrlFlatten.cpp
     src/Target/X86/X86Backend.cpp
+    src/Target/X86/X86Vm.cpp
     src/Target/X86/AntiAnalysis/AntiAnalysis.cpp
     src/Target/X86/AntiAnalysis/AntiDisasm.cpp
     src/Target/X86/AntiAnalysis/AntiLinear.cpp
@@ -136,6 +139,8 @@ else()
             gui/src/main.cpp
             gui/src/MainWindow.hpp
             gui/src/MainWindow.cpp
+            gui/src/MainWindowInfo.hpp
+            gui/src/MainWindowInfo.cpp
             gui/src/PeInspector.hpp
             gui/src/PeInspector.cpp
             gui/src/SplashScreen.hpp

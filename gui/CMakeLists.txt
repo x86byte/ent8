@@ -15,6 +15,8 @@ set(GUI_SOURCES
     src/main.cpp
     src/MainWindow.hpp
     src/MainWindow.cpp
+    src/MainWindowInfo.hpp
+    src/MainWindowInfo.cpp
     src/PeInspector.hpp
     src/PeInspector.cpp
     src/SplashScreen.hpp

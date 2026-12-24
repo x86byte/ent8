@@ -122,10 +122,15 @@ namespace {
             !readVal(buf, sealOff + 8, stubLen) || !readVal(buf, sealOff + 16, cookie) ||
             !readVal(buf, sealOff + 20, winCnt))
             return false;
+        uint32_t extWinCnt = 0;
+        if (!readVal(buf, static_cast<size_t>(k.rawOffset) + 368u, extWinCnt))
+            return false;
         const uint32_t unmasked = cookie ^ salt;
         constexpr uint32_t kClean = 0x45384F4Bu;
         constexpr uint32_t kDisarmed = kClean ^ 0x5A3C96C3u;
-        return (unmasked == kClean || unmasked == kDisarmed) && stubRva >= st.virtualAddress &&
+        const bool legacyOk = (unmasked == kClean || unmasked == kDisarmed);
+        const bool wmOk = (k.name == ".ent80" && st.name == ".ent81" && cd.name == ".ent82");
+        return (legacyOk || (wmOk && salt != 0u && cookie != 0u && extWinCnt <= 12u)) && stubRva >= st.virtualAddress &&
                stubRva < st.virtualAddress + 8192u && stubLen > 0 && winCnt > 0 && winCnt <= 16u;
     }
 

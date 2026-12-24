@@ -97,8 +97,10 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             }
         }
     }
-    auto oep_eng =
-        oep_vm.emit_x64(oep_rt, oep_slots, true, opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE, !is_dll_img, !early_has_tls);
+    const uint32_t cookie_ok = cookie_ok_;
+    const uint32_t cookie_poison = cookie_poison_;
+    auto oep_eng = oep_vm.emit_x64(oep_rt, oep_slots, true, opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE, !is_dll_img,
+                                   !early_has_tls, cookie_ok);
     const uint32_t vm_code_sz = oep_eng.code_sz();
     const uint32_t vm_htab_sz = 256u * 4u;
     const uint32_t vm_sbox_sz = 512u;
@@ -789,7 +791,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     const uint32_t stub_rva = sec_stub->VirtualAddress + stub_entry_off_;
     const uint32_t stub_base = stub_rva + 5u;
     const uint32_t ndata_seal_rva = ndata_rva + PE_NDATA_SEAL_OFFSET;
-    constexpr uint32_t kPreInitCookiePoison = 0x5A3C96C3u;
+    const uint32_t kPreInitCookiePoison = cookie_poison;
     pe->set_entry_rva(stub_rva);
 
     auto fnv1a_span = [&](const uint8_t* p, size_t n) -> uint32_t { return keyed_hash_span(p, n); };
@@ -811,6 +813,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 }
             }
         }
+        // Keep .reloc mapped read-only so init_go can authenticate it instead of relying on discarded pages.
+        if (auto* rel_s = pe->section(".reloc"))
+            rel_s->Characteristics &= ~IMAGE_SCN_MEM_DISCARDABLE;
     }
 
     uint32_t real_hdr_hash = seal_hash_basis_;
@@ -1165,11 +1170,27 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         }
     }
 
-    // Build full reloc/table-free .rdata/.pdata/.00cfg manifest verified once inside init_go before string decryption.
+    // Build full reloc/table-free immutable manifest verified once inside init_go before CRT/user code.
     vector<SpanEntry> rd_spans;
     uint32_t rd_mf_rva = 0u, rd_mf_cnt = 0u, rd_mf_meta = seal_hash_basis_, rd_mf_fnv = seal_hash_basis_;
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && sec_textx) {
-        for (const char* sec_nm : {".rdata", ".pdata", cfg_sec_name}) {
+        // Exclude LoadConfig SecurityCookie slot written by ntdll before EP runs.
+        if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
+            const uint32_t lc_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
+            const uint32_t lc_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
+            if (lc_rva != 0u && lc_sz >= 0x60u && static_cast<uint64_t>(lc_rva) + 0x60u <= buf_sz64) {
+                uint64_t sc_va = 0;
+                memcpy(&sc_va, buf + lc_rva + 0x58u, 8u);
+                if (sc_va >= opt->ImageBase && (sc_va - opt->ImageBase) + 16u <= buf_sz64)
+                    push_excl(static_cast<uint32_t>(sc_va - opt->ImageBase), 16u);
+            }
+        }
+        sort(rdata_excl.begin(), rdata_excl.end());
+        vector<const char*> ro_secs = {".rdata", ".pdata", cfg_sec_name, ".reloc"};
+        // On non-DLL, non-TLS EXEs, .data (minus SecurityCookie and relocs) is untouched before CRT/entry.
+        if (!is_dll_img && !early_has_tls)
+            ro_secs.push_back(".data");
+        for (const char* sec_nm : ro_secs) {
             if (auto* rd_s = pe->section(sec_nm)) {
                 if ((rd_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u && rd_s->VirtualAddress < buf_sz64) {
                     const uint32_t rd_start = rd_s->VirtualAddress;
@@ -1594,7 +1615,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jne(tls_bad);
         a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
         a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
-        a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+        a.cmp(x86::eax, (int32_t)cookie_ok);
         a.je(tls_fast_ok);
         a.bind(tls_bad);
         a.mov(x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
@@ -1874,9 +1895,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jne(pre_bad);
         a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
         a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
-        a.cmp(x86::eax, (int32_t)(ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison));
+        a.cmp(x86::eax, (int32_t)(cookie_ok ^ kPreInitCookiePoison));
         a.je(pre_ok);
-        a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+        a.cmp(x86::eax, (int32_t)cookie_ok);
         a.je(pre_ok);
         a.bind(pre_bad);
         a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
@@ -2259,9 +2280,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jne(ck_bad);
         a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
         a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
-        a.cmp(x86::eax, (int32_t)(ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison));
+        a.cmp(x86::eax, (int32_t)(cookie_ok ^ kPreInitCookiePoison));
         a.je(ck_ok);
-        a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+        a.cmp(x86::eax, (int32_t)cookie_ok);
         a.je(ck_ok);
         a.bind(ck_bad);
         a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
@@ -2775,14 +2796,14 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jne(arm_bad);
         a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
         a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
-        a.cmp(x86::eax, (int32_t)(ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison));
+        a.cmp(x86::eax, (int32_t)(cookie_ok ^ kPreInitCookiePoison));
         a.je(arm_ok);
         a.bind(arm_bad);
         a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
         a.lock().inc(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
         a.ud2();
         a.bind(arm_ok);
-        a.mov(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+        a.mov(x86::eax, (int32_t)cookie_ok);
         a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
         a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), x86::eax);
         a.mov(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
@@ -2796,7 +2817,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jne(arm_bad);
         a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)));
         a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
-        a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+        a.cmp(x86::eax, (int32_t)cookie_ok);
         a.je(post_ok);
         a.jmp(arm_bad);
         a.bind(post_ok);
@@ -2829,7 +2850,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.or_(x86::ebp, x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
         a.mov(x86::eax, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, tamper_cookie))));
         a.xor_(x86::eax, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
-        a.xor_(x86::eax, static_cast<int32_t>(ENT8_TAMPER_COOKIE_OK));
+        a.xor_(x86::eax, static_cast<int32_t>(cookie_ok));
         a.or_(x86::ebp, x86::eax);
         if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
             asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
@@ -3190,7 +3211,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     seal_hdr.stub_rva = stub_rva;
     seal_hdr.stub_len = (uint32_t)ssz;
     seal_hdr.sealed_stub_fnv = full_stub_fnv ^ seal_domain_mask(seal_hdr.session_salt, kSealDomStub);
-    seal_hdr.tamper_cookie = (ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison) ^ seal_hdr.session_salt;
+    seal_hdr.tamper_cookie = (cookie_ok ^ kPreInitCookiePoison) ^ seal_hdr.session_salt;
     seal_hdr.sealed_head_fnv = head_fnv ^ seal_domain_mask(seal_hdr.session_salt, kSealDomHead);
     seal_hdr.sealed_hdr_hash = real_hdr_hash ^ seal_domain_mask(seal_hdr.session_salt, kSealDomHdr);
     memcpy(buf + ndata_seal_rva, &seal_hdr, sizeof(seal_hdr));

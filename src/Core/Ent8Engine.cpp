@@ -59,6 +59,12 @@ obfuscator::obfuscator(PeFile* pe) : pe(pe) {
         seal_hash_prime_ ^= 0x02040810u;
     seal_mask_mul_ = (ent8_rand32() | 0x01000001u);
     seal_hash_rot_ = (uint8_t)(1u + (ent8_rand32() % 29u));
+    cookie_ok_ = (ent8_rand32() | 0x01010101u);
+    if (cookie_ok_ == ENT8_TAMPER_COOKIE_OK)
+        cookie_ok_ ^= 0x9E3779B9u;
+    cookie_poison_ = (ent8_rand32() | 0x01010101u);
+    if (cookie_poison_ == cookie_ok_ || cookie_poison_ == 0x5A3C96C3u)
+        cookie_poison_ ^= 0xA5A55A5Au;
 }
 
 uint32_t obfuscator::keyed_hash_span(const uint8_t* p, size_t n) const {
@@ -1822,10 +1828,10 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             }
         }
         if (!emitted_indir) {
-            const bool use_skip_wrap =
-                (fn.size >= 16u && (uint64_t)src_rva + 16ULL <= buf_size && (ent8_rand32() & 1u));
+            const bool use_skip_wrap = (fn.size >= 12u && (uint64_t)src_rva + 12ULL <= buf_size);
             if (use_skip_wrap) {
-                const uint32_t skip = 2u + (ent8_rand32() % 5u);
+                const uint32_t max_skip = min<uint32_t>(5u, fn.size - 7u);
+                const uint32_t skip = (max_skip > 2u) ? (2u + (ent8_rand32() % (max_skip - 1u))) : 2u;
                 const uint32_t jmp_off = 2u + skip;
                 const int32_t disp = (int32_t)((int64_t)dst_rva - (int64_t)(src_rva + jmp_off + 5u));
                 base[src_rva] = 0xEB;

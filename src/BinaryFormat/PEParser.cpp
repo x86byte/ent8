@@ -286,10 +286,18 @@ bool PeFile::is_already_protected() const {
     memcpy(&stub_len, buf_.data() + seal_off + 8u, 4);
     memcpy(&cookie, buf_.data() + seal_off + 16u, 4);
     memcpy(&win_cnt, buf_.data() + seal_off + 20u, 4);
+    uint32_t ext_win_cnt = 0;
+    memcpy(&ext_win_cnt, buf_.data() + static_cast<uint64_t>(keys_sec.VirtualAddress) + PE_NDATA_EXT_SEAL_OFF, 4);
     const uint32_t unmasked = cookie ^ salt;
     constexpr uint32_t kDisarmedCookie = ENT8_TAMPER_COOKIE_OK ^ 0x5A3C96C3u;
-    if ((unmasked == kDisarmedCookie || unmasked == ENT8_TAMPER_COOKIE_OK) && stub_rva >= stub_sec.VirtualAddress &&
-        stub_rva < stub_sec.VirtualAddress + 8192u && stub_len > 0u && win_cnt > 0u && win_cnt <= 16u) {
+    const bool legacy_cookie_ok = (unmasked == kDisarmedCookie || unmasked == ENT8_TAMPER_COOKIE_OK);
+    const bool watermarks_match = (strncmp(reinterpret_cast<const char*>(keys_sec.Name), ".ent80", 6) == 0 &&
+                                   strncmp(reinterpret_cast<const char*>(stub_sec.Name), ".ent81", 6) == 0 &&
+                                   strncmp(reinterpret_cast<const char*>(code_sec.Name), ".ent82", 6) == 0);
+    if ((legacy_cookie_ok ||
+         (watermarks_match && salt != 0u && cookie != 0u && ext_win_cnt <= ENT8_EXT_SEAL_MAX_WINS)) &&
+        stub_rva >= stub_sec.VirtualAddress && stub_rva < stub_sec.VirtualAddress + 8192u && stub_len > 0u &&
+        win_cnt > 0u && win_cnt <= 16u) {
         return true;
     }
     return false;

@@ -177,7 +177,7 @@ namespace {
 } // namespace
 
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
-    setWindowTitle("ent8 v1.0.0");
+    setWindowTitle("ent8 Software Protection");
     setWindowIcon(QIcon(":/ent8.png"));
     resize(1220, 760);
     setMinimumSize(940, 620);
@@ -349,7 +349,7 @@ void MainWindow::buildMenus() {
     connect(actOpenOutDir_, &QAction::triggered, this, &MainWindow::openOutputFolder);
 
     auto* helpMenu = menuBar()->addMenu("Help");
-    auto* actLic = helpMenu->addAction("License & Ownership Notice");
+    auto* actLic = helpMenu->addAction("License && Ownership Notice");
     connect(actLic, &QAction::triggered, this, &MainWindow::showLicenseDialog);
     auto* actAbout = helpMenu->addAction("About ent8");
     connect(actAbout, &QAction::triggered, this, &MainWindow::showAboutDialog);
@@ -425,7 +425,7 @@ QWidget* MainWindow::buildWelcomePage() {
     hdrLay->addSpacing(10);
     auto* titleCol = new QVBoxLayout();
     titleCol->setSpacing(2);
-    auto* title = new QLabel("ent8 Software Protection v1.0.0", hdr);
+    auto* title = new QLabel("ent8 Software Protection", hdr);
     title->setObjectName("welcomeTitle");
     auto* sub = new QLabel("Windows PE x64 / x86 Protector  |  Copyright (c) 2026 x86byte", hdr);
     sub->setObjectName("welcomeSub");
@@ -457,7 +457,7 @@ QWidget* MainWindow::buildWelcomePage() {
     auto* bOpen = new QPushButton("Open Binary...", box);
     bOpen->setObjectName("primaryBtn");
     auto* bProj = new QPushButton("Open Project...", box);
-    auto* bLic = new QPushButton("License & Notice", box);
+    auto* bLic = new QPushButton("License && Notice", box);
     auto* bAbout = new QPushButton("About ent8", box);
     connect(bOpen, &QPushButton::clicked, this, &MainWindow::openBinaryDialog);
     connect(bProj, &QPushButton::clicked, this, &MainWindow::openProjectDialog);

@@ -1403,7 +1403,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     ent8::oep::Plan x86_oep_vm{};
     x86_oep_vm.init_random();
     const bool x86_is_dll = (pe->file_hdr()->Characteristics & IMAGE_FILE_DLL) != 0;
-    const auto x86_oep_eng =
+    auto x86_oep_eng =
         x86_oep_vm.emit_x86(x86_oep_rt, x86_oep_slots, pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE, !x86_is_dll);
     const uint32_t x86_vm_code_sz = x86_oep_eng.code_sz();
     const uint32_t x86_vm_htab_sz = 256u * 4u;
@@ -2683,6 +2683,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.popfd();
         a.ret();
     }
+    const uint32_t x86_xfer_end_off = static_cast<uint32_t>(ch.textSection()->buffer().size());
 
     // Shared x86-32 PEB export resolver: ecx = keyed API hash; edx = 1 (ntdll only) or 0 (k32/kbase/ntdll).
     auto emit_x86_resolver = [&](asmjit::Label lbl, bool ntdll_only) {
@@ -2830,6 +2831,29 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     if ((uint64_t)x86_stub_off + sb.size() > 4096u || (uint64_t)stub_rva + sb.size() > buf_sz)
         throw runtime_error("x86: entry stub exceeded 4096 bytes");
     memcpy(buf + stub_rva, sb.data(), sb.size());
+
+    // Patch stub epilogue/transfer tail & target prologue integrity checks into x86 OepVm before hashing it.
+    const uint32_t x86_epi_len = (x86_xfer_end_off > hash_end_off) ? (x86_xfer_end_off - (uint32_t)hash_end_off) : 0u;
+    const uint32_t x86_epi_rva = stub_rva + (uint32_t)hash_end_off;
+    const uint32_t x86_epi_fnv =
+        (x86_epi_len > 0u) ? x86_oep_vm.hash_span_vm(sb.data() + hash_end_off, x86_epi_len) : 0u;
+    uint32_t x86_prolog_len = 0u, x86_prolog_fnv = 0u;
+    if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE && (uint64_t)orig_ep + 8u <= buf_sz) {
+        bool hits_r = false;
+        for (const auto& rr : x86_all_relocs) {
+            if (rr.first < orig_ep + 8u && rr.second > orig_ep) {
+                hits_r = true;
+                break;
+            }
+        }
+        if (!hits_r) {
+            x86_prolog_len = 8u;
+            x86_prolog_fnv = x86_oep_vm.hash_span_vm(buf + orig_ep, x86_prolog_len);
+        }
+    }
+    ent8::oep::Plan::patch_integrity_checks(x86_oep_eng, x86_epi_rva, x86_epi_len, x86_epi_fnv, x86_prolog_len,
+                                            x86_prolog_fnv);
+    memcpy(buf + x86_code_rva, x86_oep_eng.code.data(), x86_oep_eng.code.size());
 
     hdr.stub_rva = stub_rva;
     hdr.stub_len = (uint32_t)hash_end_off;

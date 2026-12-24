@@ -172,6 +172,11 @@ namespace ent8::oep {
     struct EmittedEngine {
         vector<uint8_t> code;
         vector<int32_t> raw_handler_offs; // indexed by physical opcode byte [0..255]
+        size_t epi_rva_imm_end = 0;
+        size_t epi_len_imm_end = 0;
+        size_t epi_fnv_imm_end = 0;
+        size_t prolog_len_imm_end = 0;
+        size_t prolog_fnv_imm_end = 0;
 
         uint32_t code_sz() const { return static_cast<uint32_t>(code.size()); }
     };
@@ -216,6 +221,30 @@ namespace ent8::oep {
 
         uint32_t compute_ret_blind(uint32_t win_mix, uint32_t tail_fnv, uint32_t vm_fnv) const {
             return _rotl((win_mix ^ tail_fnv ^ ret_blind_k0) * sp_mul, ret_blind_rot) ^ (vm_fnv + ret_blind_k1);
+        }
+
+        uint32_t hash_span_vm(const uint8_t* p, size_t n) const {
+            uint32_t h = 2166136261u ^ tag_dom;
+            for (size_t i = 0; i < n; ++i) {
+                h ^= p[i];
+                h *= sp_mul;
+                h = _rotl(h, sp_rot);
+            }
+            return h;
+        }
+
+        static void patch_u32_end(vector<uint8_t>& code, size_t end_off, uint32_t val) {
+            if (end_off >= 4u && end_off <= code.size())
+                memcpy(code.data() + end_off - 4u, &val, 4u);
+        }
+
+        static void patch_integrity_checks(EmittedEngine& eng, uint32_t epi_rva, uint32_t epi_len, uint32_t epi_fnv,
+                                           uint32_t prolog_len, uint32_t prolog_fnv) {
+            patch_u32_end(eng.code, eng.epi_rva_imm_end, epi_rva);
+            patch_u32_end(eng.code, eng.epi_len_imm_end, epi_len);
+            patch_u32_end(eng.code, eng.epi_fnv_imm_end, epi_fnv);
+            patch_u32_end(eng.code, eng.prolog_len_imm_end, prolog_len);
+            patch_u32_end(eng.code, eng.prolog_fnv_imm_end, prolog_fnv);
         }
 
         uint32_t compute_code_mask(uint32_t win_mix, uint32_t tail_fnv, uint32_t key_sh0) const {
@@ -505,6 +534,24 @@ namespace ent8::oep {
             const uint32_t after_b_idx = static_cast<uint32_t>(insns.size());
             insns[call_b_idx].imm = sub_b_idx;
             insns[jmp_after_b].imm = after_b_idx;
+
+            // Stage 3 subroutine with extra sponge mix, Feistel step, key ratchet, and stage gate.
+            push_insn(OP_KEY_RATCHET, 0, pr(R_SP3), 0, ent8_rand32());
+            const uint32_t call_c_idx = static_cast<uint32_t>(insns.size());
+            push_insn(OP_CALL, 0, 0, 0, 0u);
+            const uint32_t jmp_after_c = static_cast<uint32_t>(insns.size());
+            push_insn(OP_JMP, 0, 0, 0, 0u);
+
+            const uint32_t sub_c_idx = static_cast<uint32_t>(insns.size());
+            emit_invertible_block(6u + (ent8_rand32() % 4u), true);
+            push_insn(OP_MIX_SPONGE, 0, 0, 0, ent8_rand32());
+            push_insn(OP_FEISTEL_STEP, pr(R_ACC), pr(R_SP1), 2, round_keys[0] ^ round_keys[3]);
+            push_insn(OP_FEISTEL_STEP, pr(R_AUX), pr(R_SP2), 6, round_keys[1] ^ round_keys[2]);
+            push_insn(OP_RET, 0, 0, 0, ent8_rand32());
+
+            const uint32_t after_c_idx = static_cast<uint32_t>(insns.size());
+            insns[call_c_idx].imm = sub_c_idx;
+            insns[jmp_after_c].imm = after_c_idx;
 
             emit_invertible_block(10u + (ent8_rand32() % 5u), true);
             push_insn(OP_STAGE_GATE, 0, 0, 4, 0u);
@@ -1728,6 +1775,61 @@ namespace ent8::oep {
             a.mov(x::r13d, x::dword_ptr(x::rsp, frame::kVreg + pr(R_AUX) * 4));
             a.test(x::r12d, x::r12d);
             a.jz(trap_lbl);
+
+            // Verify stub epilogue/transfer tail bytes (closes gap past tail_hash_off).
+            a.mov(x::ecx, 0x11223344);
+            const size_t x64_epi_len_end = ch.textSection()->buffer().size();
+            asmjit::Label skip_epi64 = a.newLabel();
+            a.test(x::ecx, x::ecx);
+            a.jz(skip_epi64);
+            a.mov(x::eax, 0x22334455);
+            const size_t x64_epi_rva_end = ch.textSection()->buffer().size();
+            a.mov(x::rsi, x::qword_ptr(x::rsp, frame::kImgBase));
+            a.add(x::rsi, x::rax);
+            a.mov(x::eax, static_cast<int32_t>(2166136261u ^ tag_dom));
+            asmjit::Label epi64_lp = a.newLabel();
+            a.bind(epi64_lp);
+            a.movzx(x::edx, x::byte_ptr(x::rsi));
+            a.xor_(x::eax, x::edx);
+            a.imul(x::eax, x::eax, static_cast<int32_t>(sp_mul));
+            a.rol(x::eax, sp_rot);
+            a.inc(x::rsi);
+            a.dec(x::ecx);
+            a.jnz(epi64_lp);
+            a.xor_(x::eax, 0x33445566);
+            const size_t x64_epi_fnv_end = ch.textSection()->buffer().size();
+            a.or_(x::dword_ptr(x::rsp, frame::kBadDelta), x::eax);
+            a.bind(skip_epi64);
+
+            // Verify target entry prologue bytes when not running TLS callback (mode != 1).
+            size_t x64_prolog_len_end = 0;
+            size_t x64_prolog_fnv_end = 0;
+            if (!is_native) {
+                a.mov(x::ecx, 0x44556677);
+                x64_prolog_len_end = ch.textSection()->buffer().size();
+                asmjit::Label skip_pr64 = a.newLabel();
+                a.test(x::ecx, x::ecx);
+                a.jz(skip_pr64);
+                a.cmp(x::dword_ptr(x::rsp, frame::kMode), 1);
+                a.je(skip_pr64);
+                a.mov(x::esi, x::r12d);
+                a.add(x::rsi, x::qword_ptr(x::rsp, frame::kImgBase));
+                a.mov(x::eax, static_cast<int32_t>(2166136261u ^ tag_dom));
+                asmjit::Label pr64_lp = a.newLabel();
+                a.bind(pr64_lp);
+                a.movzx(x::edx, x::byte_ptr(x::rsi));
+                a.xor_(x::eax, x::edx);
+                a.imul(x::eax, x::eax, static_cast<int32_t>(sp_mul));
+                a.rol(x::eax, sp_rot);
+                a.inc(x::rsi);
+                a.dec(x::ecx);
+                a.jnz(pr64_lp);
+                a.xor_(x::eax, 0x55667788);
+                x64_prolog_fnv_end = ch.textSection()->buffer().size();
+                a.or_(x::dword_ptr(x::rsp, frame::kBadDelta), x::eax);
+                a.bind(skip_pr64);
+            }
+
             a.mov(x::eax, x::r12d);
             a.xor_(x::eax, x::dword_ptr(x::rsp, frame::kSponge + 24));
             a.rol(x::eax, 13);
@@ -1801,6 +1903,11 @@ namespace ent8::oep {
             EmittedEngine out{};
             const auto& buf = ch.textSection()->buffer();
             out.code.assign(buf.data(), buf.data() + buf.size());
+            out.epi_len_imm_end = x64_epi_len_end;
+            out.epi_rva_imm_end = x64_epi_rva_end;
+            out.epi_fnv_imm_end = x64_epi_fnv_end;
+            out.prolog_len_imm_end = x64_prolog_len_end;
+            out.prolog_fnv_imm_end = x64_prolog_fnv_end;
             const int32_t disp_off = static_cast<int32_t>(ch.labelOffsetFromBase(disp_base));
             const int32_t trap_rel = static_cast<int32_t>(ch.labelOffsetFromBase(trap_lbl)) - disp_off;
             out.raw_handler_offs.assign(256u, trap_rel);
@@ -2545,6 +2652,59 @@ namespace ent8::oep {
             a.mov(x::edi, x::dword_ptr(x::esp, frame::kVreg + pr(R_AUX) * 4));
             a.test(x::esi, x::esi);
             a.jz(trap_lbl);
+
+            // Verify stub epilogue/transfer tail bytes (closes gap past hash_end_off).
+            a.mov(x::ecx, 0x11223344);
+            const size_t x86_epi_len_end = ch.textSection()->buffer().size();
+            asmjit::Label skip_epi32 = a.newLabel();
+            a.test(x::ecx, x::ecx);
+            a.jz(skip_epi32);
+            a.mov(x::eax, 0x22334455);
+            const size_t x86_epi_rva_end = ch.textSection()->buffer().size();
+            a.add(x::eax, x::dword_ptr(x::esp, frame::kImgBase));
+            a.mov(x::ebx, x::eax);
+            a.mov(x::eax, static_cast<int32_t>(2166136261u ^ tag_dom));
+            asmjit::Label epi32_lp = a.newLabel();
+            a.bind(epi32_lp);
+            a.movzx(x::edx, x::byte_ptr(x::ebx));
+            a.xor_(x::eax, x::edx);
+            a.imul(x::eax, x::eax, static_cast<int32_t>(sp_mul));
+            a.rol(x::eax, sp_rot);
+            a.inc(x::ebx);
+            a.dec(x::ecx);
+            a.jnz(epi32_lp);
+            a.xor_(x::eax, 0x33445566);
+            const size_t x86_epi_fnv_end = ch.textSection()->buffer().size();
+            a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::eax);
+            a.bind(skip_epi32);
+
+            // Verify target entry prologue bytes on userland PE32 binaries.
+            size_t x86_prolog_len_end = 0;
+            size_t x86_prolog_fnv_end = 0;
+            if (!is_native) {
+                a.mov(x::ecx, 0x44556677);
+                x86_prolog_len_end = ch.textSection()->buffer().size();
+                asmjit::Label skip_pr32 = a.newLabel();
+                a.test(x::ecx, x::ecx);
+                a.jz(skip_pr32);
+                a.mov(x::ebx, x::esi);
+                a.add(x::ebx, x::dword_ptr(x::esp, frame::kImgBase));
+                a.mov(x::eax, static_cast<int32_t>(2166136261u ^ tag_dom));
+                asmjit::Label pr32_lp = a.newLabel();
+                a.bind(pr32_lp);
+                a.movzx(x::edx, x::byte_ptr(x::ebx));
+                a.xor_(x::eax, x::edx);
+                a.imul(x::eax, x::eax, static_cast<int32_t>(sp_mul));
+                a.rol(x::eax, sp_rot);
+                a.inc(x::ebx);
+                a.dec(x::ecx);
+                a.jnz(pr32_lp);
+                a.xor_(x::eax, 0x55667788);
+                x86_prolog_fnv_end = ch.textSection()->buffer().size();
+                a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::eax);
+                a.bind(skip_pr32);
+            }
+
             a.mov(x::eax, x::esi);
             a.xor_(x::eax, x::dword_ptr(x::esp, frame::kSponge + 24));
             a.rol(x::eax, 13);
@@ -2616,6 +2776,11 @@ namespace ent8::oep {
             EmittedEngine out{};
             const auto& buf = ch.textSection()->buffer();
             out.code.assign(buf.data(), buf.data() + buf.size());
+            out.epi_len_imm_end = x86_epi_len_end;
+            out.epi_rva_imm_end = x86_epi_rva_end;
+            out.epi_fnv_imm_end = x86_epi_fnv_end;
+            out.prolog_len_imm_end = x86_prolog_len_end;
+            out.prolog_fnv_imm_end = x86_prolog_fnv_end;
             const int32_t disp_off = static_cast<int32_t>(ch.labelOffsetFromBase(disp_base));
             const int32_t pic_off = static_cast<int32_t>(ch.labelOffsetFromBase(pic_lbl));
             const int32_t pic_delta = disp_off - pic_off;

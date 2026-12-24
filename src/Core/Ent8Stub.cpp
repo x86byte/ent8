@@ -82,8 +82,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     ent8::oep::Plan oep_vm{};
     oep_vm.init_random();
     const bool is_dll_img = (fh->Characteristics & IMAGE_FILE_DLL) != 0;
-    const auto oep_eng =
-        oep_vm.emit_x64(oep_rt, oep_slots, true, opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE, !is_dll_img);
+    auto oep_eng = oep_vm.emit_x64(oep_rt, oep_slots, true, opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE, !is_dll_img);
     const uint32_t vm_code_sz = oep_eng.code_sz();
     const uint32_t vm_htab_sz = 256u * 4u;
     const uint32_t vm_sbox_sz = 512u;
@@ -2896,6 +2895,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         }
         a.jmp(x86::rax);
     }
+    const uint32_t transfer_end_off = ch.textSection() ? (uint32_t)ch.textSection()->buffer().size() : 0u;
     if (iat_cnt > 0) {
         const uint32_t h_k32 = keyed_hash_cstr("kernel32.dll");
         const uint32_t h_kb = keyed_hash_cstr("kernelbase.dll");
@@ -3042,6 +3042,27 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         const uint64_t patched_cb0 = opt->ImageBase + (uint64_t)tls_thunk_rva;
         memcpy(buf + cb_arr_rva, &patched_cb0, sizeof(patched_cb0));
     }
+
+    // Patch stub epilogue/transfer tail & target prologue integrity checks into OepVm before hashing it.
+    const uint32_t epi_len = (transfer_end_off > tail_hash_off) ? (transfer_end_off - tail_hash_off) : 0u;
+    const uint32_t epi_rva = stub_rva + tail_hash_off;
+    const uint32_t epi_fnv = (epi_len > 0u) ? oep_vm.hash_span_vm(sb + tail_hash_off, epi_len) : 0u;
+    uint32_t prolog_len = 0u, prolog_fnv = 0u;
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && (uint64_t)target_ep + 8u <= buf_sz64) {
+        bool hits_r = false;
+        for (const auto& rr : active_relocs) {
+            if (rr.first < target_ep + 8u && rr.second > target_ep) {
+                hits_r = true;
+                break;
+            }
+        }
+        if (!hits_r) {
+            prolog_len = 8u;
+            prolog_fnv = oep_vm.hash_span_vm(buf + target_ep, prolog_len);
+        }
+    }
+    ent8::oep::Plan::patch_integrity_checks(oep_eng, epi_rva, epi_len, epi_fnv, prolog_len, prolog_fnv);
+    memcpy(buf + vm_code_rva, oep_eng.code.data(), oep_eng.code.size());
 
     // Seal table-driven OEP VM handler table, encrypted S-boxes, bytecode, masked RVAs, and split target shares.
     const uint32_t real_tail_fnv = fnv1a_span(sb, tail_hash_off);

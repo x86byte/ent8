@@ -16,6 +16,7 @@
  */
 
 #include "ent8/Core/Ent8Engine.hpp"
+#include "ent8/Core/OepVm.hpp"
 #include "ent8/Support/Ent8Macros.hpp"
 #include <algorithm>
 #include <cstring>
@@ -39,44 +40,73 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         return;
     }
 
-    /* ---- Multi-layer coupled key schedule + polymorphic entry cipher (3 modes) -- */
-    const uint32_t k1 = _rotl(static_cast<uint32_t>(opt->SizeOfStackCommit), 7) ^ ent8_rand32();
-    const uint32_t k2 = (opt->SizeOfCode + opt->CheckSum) ^ ent8_rand32();
-    const uint32_t k3 = _rotl(opt->SizeOfHeaders, 3) ^ ent8_rand32();
-    uint32_t sa = ((fh->TimeDateStamp + ent8_rand32()) & 0x1Eu) + 1u;
-    if (sa >= 32u)
-        sa = 7u;
-    const uint8_t ep_mode = (uint8_t)(ent8_rand32() % 3u);
-    uint32_t ep_mul = (ent8_rand32() | 1u) | 0x01000001u;
-    uint32_t ep_inv = 1u;
-    for (int ni = 0; ni < 5; ++ni)
-        ep_inv *= (2u - ep_mul * ep_inv);
-
-    uint32_t enc = 0u;
-    if (ep_mode == 0u) {
-        const uint32_t t1 = _rotl(orig_ep ^ k3, sa) + k1;
-        const uint32_t t2 = t1 ^ k2;
-        enc = (t2 + k1) ^ k2;
-    } else if (ep_mode == 1u) {
-        enc = _rotl((orig_ep * ep_mul) + k1, sa) ^ k2;
-    } else {
-        enc = ((_rotr(orig_ep + k2, sa) ^ k1) * ep_mul) + k3;
-    }
-
     const uint64_t buf_sz64 = pe->buffer()->size();
-    /* ---- Randomized ciphertext slot in [16..224] inside .ndata ---- */
     if (!sec_keys || !sec_stub || (uint64_t)sec_keys->VirtualAddress + PE_NDATA_TABLES_OFFSET > buf_sz64 ||
         sec_keys->SizeOfRawData < PE_NDATA_TABLES_OFFSET)
         throw runtime_error("inject_entry_trampoline: .ndata buffer out of bounds");
-    uint32_t hidden_off = 16u + ((ent8_rand32() % 52u) * 4u);
     const uint32_t ndata_rva = sec_keys->VirtualAddress;
-    const uint32_t hidden_off_rva = ndata_rva + hidden_off;
 
+    // Resolve directly to relocated .textx body when the entry function was relocated.
+    uint32_t target_ep = orig_ep;
+    if (auto* txt_s = pe->section(".text")) {
+        if (orig_ep >= txt_s->VirtualAddress &&
+            orig_ep < txt_s->VirtualAddress + max(txt_s->Misc.VirtualSize, txt_s->SizeOfRawData)) {
+            const uint32_t ep_off = orig_ep - txt_s->VirtualAddress;
+            for (const auto& fn : functions) {
+                if (fn.offset == ep_off && !fn.has_jumptables && fn.compacted_size > 0 &&
+                    fn.reloc_base_va >= reinterpret_cast<uint64_t>(buf)) {
+                    const uint64_t rel_rva = fn.reloc_base_va - reinterpret_cast<uint64_t>(buf);
+                    if (rel_rva > 0 && rel_rva < buf_sz64)
+                        target_ep = static_cast<uint32_t>(rel_rva);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Scatter secret key, EP, TLS, VM metadata, and resolver slots across randomized .ndata noise region.
     for (uint32_t d_off = 0; d_off < 256u; d_off += 4u) {
         uint32_t dj = ent8_rand32() ^ (d_off * 0x9E3779B9u);
         memcpy(buf + ndata_rva + d_off, &dj, sizeof(dj));
     }
-    memcpy(buf + hidden_off_rva, &enc, sizeof(enc));
+    const auto oep_slots = ent8::oep::pick_scattered_slots();
+    const uint32_t resolver_slot_off = oep_slots.resolver_off;
+    const array<uint32_t, 4> oep_key_shares = {ent8_rand32() | 0x01010101u, ent8_rand32() | 0x02040811u,
+                                               ent8_rand32() | 0x10204081u, ent8_rand32() | 0x80402011u};
+    for (size_t i = 0; i < 4; ++i)
+        memcpy(buf + ndata_rva + oep_slots.key_offs[i], &oep_key_shares[i], 4);
+
+    asmjit::JitRuntime oep_rt;
+    ent8::oep::Plan oep_vm{};
+    oep_vm.init_random();
+    const auto oep_eng = oep_vm.emit_x64(oep_rt, oep_slots, true);
+    const uint32_t vm_code_sz = oep_eng.code_sz();
+    const uint32_t vm_htab_sz = 256u * 4u;
+    const uint32_t vm_sbox_sz = 512u;
+    const uint32_t vm_bc_sz = oep_vm.bytecode_size();
+    uint32_t code_sealed_end = total_size_used;
+    uint32_t vm_code_rva = 0u, vm_htab_rva = 0u, vm_sbox_rva = 0u, vm_bc_rva = 0u;
+    if (sec_code_) {
+        const uint32_t code_off = (total_size_used + 15u) & ~15u;
+        const uint32_t htab_off = (code_off + vm_code_sz + 15u) & ~15u;
+        const uint32_t sbox_off = (htab_off + vm_htab_sz + 15u) & ~15u;
+        const uint32_t bc_off = (sbox_off + vm_sbox_sz + 15u) & ~15u;
+        const uint32_t end_off = bc_off + vm_bc_sz;
+        if (end_off <= sec_code_->SizeOfRawData &&
+            static_cast<uint64_t>(sec_code_->VirtualAddress) + end_off <= buf_sz64) {
+            code_sealed_end = code_off;
+            vm_code_rva = sec_code_->VirtualAddress + code_off;
+            vm_htab_rva = sec_code_->VirtualAddress + htab_off;
+            vm_sbox_rva = sec_code_->VirtualAddress + sbox_off;
+            vm_bc_rva = sec_code_->VirtualAddress + bc_off;
+            memcpy(buf + vm_code_rva, oep_eng.code.data(), oep_eng.code.size());
+            total_size_used = end_off;
+        } else {
+            throw runtime_error("inject_entry_trampoline: no space for OEP VM engine");
+        }
+    } else {
+        throw runtime_error("inject_entry_trampoline: missing code section for OEP VM engine");
+    }
 
     // ---- 1. Hide sensitive KERNEL32.dll imports in .idata ----
     struct HiddenIatEntry {
@@ -840,10 +870,10 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     };
 
     auto* sec_textx = sec_code_;
-    if (sec_textx && total_size_used >= 64u) {
+    if (sec_textx && code_sealed_end >= 64u) {
         const uint32_t max_w0 = (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE) ? (256u * 1024u) : (16u * 1024u * 1024u);
         const uint32_t raw_end = (uint32_t)min<uint64_t>(buf_sz64, (uint64_t)sec_textx->VirtualAddress +
-                                                                       min<uint32_t>(total_size_used, max_w0));
+                                                                       min<uint32_t>(code_sealed_end, max_w0));
         const uint32_t safe_end = clip_reloc_end(sec_textx->VirtualAddress, raw_end);
         if (safe_end > sec_textx->VirtualAddress + 32u)
             add_seal_window(sec_textx->VirtualAddress, safe_end - sec_textx->VirtualAddress, 1u);
@@ -966,12 +996,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     };
 
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
-        // 1. Seal .textx tail (including trailing section alignment pad against code-cave injection).
-        if (sec_textx && total_size_used >= 64u) {
-            const uint32_t aligned_used = PeFile::align_up(total_size_used, opt->SectionAlignment);
+        // 1. Seal .textx tail (up to OEP VM bytecode boundary; VM bytecode is self-authenticating via ratchet).
+        if (sec_textx && code_sealed_end >= 64u) {
             const uint32_t tx_end = static_cast<uint32_t>(
-                min<uint64_t>(buf_sz64, static_cast<uint64_t>(sec_textx->VirtualAddress) + aligned_used));
-            const uint32_t tx_tail_start = (aligned_used > 4096u) ? (tx_end - 4096u) : sec_textx->VirtualAddress;
+                min<uint64_t>(buf_sz64, static_cast<uint64_t>(sec_textx->VirtualAddress) + code_sealed_end));
+            const uint32_t tx_tail_start = (code_sealed_end > 4096u) ? (tx_end - 4096u) : sec_textx->VirtualAddress;
             const uint32_t tx_safe_end = clip_reloc_end(tx_tail_start, tx_end);
             if (tx_safe_end > tx_tail_start + 16u)
                 add_ext_window(tx_tail_start, tx_safe_end - tx_tail_start, 3u);
@@ -1179,8 +1208,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.lock().inc(x86::dword_ptr(x86::r10, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
         a.ud2();
         a.bind(tls_fast_ok);
-        a.lea(x86::rax, x86::qword_ptr(x86::r11, (int32_t)cb0_rva));
-        a.jmp(x86::rax);
+        // Route re-entrant TLS callbacks through the VM as well so cb0_rva never appears in plaintext.
+        a.jmp(tls_slow);
 
         a.bind(tls_slow);
         a.push(x86::rcx);
@@ -1219,12 +1248,6 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jz(ngf_ok);
         a.ud2();
         a.bind(ngf_ok);
-
-        asmjit::Label bp_ok = a.newLabel();
-        a.cmp(x86::byte_ptr(x86::r11, (int32_t)orig_ep), (int8_t)0xCC);
-        a.jne(bp_ok);
-        a.ud2();
-        a.bind(bp_ok);
 
         // Runtime ntdll ProcessDebugPort (class 7) & Hardware Breakpoint (Dr0..Dr3) check
         const uint32_t h_nt_qip = keyed_hash_cstr("NtQueryInformationProcess");
@@ -2135,46 +2158,74 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jb(th_loop);
     }
 
-    a.mov(x86::eax, x86::dword_ptr(x86::r11, (int32_t)hidden_off_rva));
-    a.xor_(x86::eax, x86::r12d);
-    a.xor_(x86::eax, x86::ebx);
-    if (ep_mode == 0u) {
-        a.xor_(x86::eax, (int32_t)k2);
-        a.sub(x86::eax, (int32_t)k1);
-        a.xor_(x86::eax, (int32_t)k2);
-        a.sub(x86::eax, (int32_t)k1);
-        a.ror(x86::eax, (uint8_t)sa);
-        a.xor_(x86::eax, (int32_t)k3);
-    } else if (ep_mode == 1u) {
-        a.xor_(x86::eax, (int32_t)k2);
-        a.ror(x86::eax, (uint8_t)sa);
-        a.sub(x86::eax, (int32_t)k1);
-        a.imul(x86::eax, x86::eax, (int32_t)ep_inv);
-    } else {
-        a.sub(x86::eax, (int32_t)k3);
-        a.imul(x86::eax, x86::eax, (int32_t)ep_inv);
-        a.xor_(x86::eax, (int32_t)k1);
-        a.rol(x86::eax, (uint8_t)sa);
-        a.sub(x86::eax, (int32_t)k2);
-    }
+    // Invoke table-driven OEP VM engine in .textx with (img_base, win_mix, tail_fnv, vm_fnv, mode, bad_delta,
+    // ndata_rva).
     {
-        asmjit::Label ok_ = a.newLabel();
+        // Compute branchless bad_delta -> ebp (0 when clean, non-zero if debugged or seal bypassed).
+        a.lea(x86::r15, x86::qword_ptr(x86::r11, static_cast<int32_t>(ndata_seal_rva)));
+        a.mov(x86::ebp, x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)));
+        a.xor_(x86::ebp, 1);
+        a.or_(x86::ebp, x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+        a.mov(x86::eax, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, tamper_cookie))));
+        a.xor_(x86::eax, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+        a.xor_(x86::eax, static_cast<int32_t>(ENT8_TAMPER_COOKIE_OK));
+        a.or_(x86::ebp, x86::eax);
+        if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+            asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
+            peb_m.setSegment(x86::gs);
+            a.mov(x86::rax, peb_m);
+            a.movzx(x86::ecx, x86::byte_ptr(x86::rax, 2));
+            a.or_(x86::ebp, x86::ecx);
+            a.mov(x86::ecx, x86::dword_ptr(x86::rax, 0xBC));
+            a.and_(x86::ecx, 0x70);
+            a.or_(x86::ebp, x86::ecx);
+        }
+
+        // Unmask vm_code_rva from scattered .ndata slot using (win_mix * sp_mul) ^ ptr_mask.
+        a.mov(x86::eax, x86::r12d);
+        a.imul(x86::eax, x86::eax, static_cast<int32_t>(oep_vm.sp_mul));
+        a.xor_(x86::eax, static_cast<int32_t>(oep_vm.ptr_mask));
+        a.xor_(x86::eax, x86::dword_ptr(x86::r11, static_cast<int32_t>(ndata_rva + oep_slots.vm_code_off)));
+        a.lea(x86::rsi, x86::qword_ptr(x86::r11, x86::rax)); // rsi = vm_code VA
+
+        // Hash entire VM engine code [0..vm_code_sz) into r9d.
+        asmjit::Label vmh_lp = a.newLabel();
+        a.mov(x86::r9d, static_cast<int32_t>(seal_hash_basis_));
+        a.xor_(x86::edx, x86::edx);
+        a.bind(vmh_lp);
+        a.movzx(x86::eax, x86::byte_ptr(x86::rsi, x86::rdx));
+        a.xor_(x86::r9d, x86::eax);
+        a.imul(x86::r9d, x86::r9d, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x86::r9d, seal_hash_rot_);
+        a.inc(x86::edx);
+        a.cmp(x86::edx, static_cast<int32_t>(vm_code_sz));
+        a.jb(vmh_lp);
+
+        // Save mode_flag in edi before pushing args.
+        a.xor_(x86::edi, x86::edi);
+        if (has_tls) {
+            a.mov(x86::edi, x86::dword_ptr(x86::rsp, 0));
+        }
+        a.push(x86::r11); // preserve image_base across VM call
+        a.push(static_cast<int32_t>(ndata_rva));
+        a.push(x86::rbp);
+        a.push(x86::rdi);
+        a.mov(x86::rcx, x86::r11);  // image_base
+        a.mov(x86::edx, x86::r12d); // win_mix
+        a.mov(x86::r8d, x86::ebx);  // tail_fnv
+        a.call(x86::rsi);           // returns resolved target RVA in eax
+        a.add(x86::rsp, 24);
+        a.pop(x86::r11); // restore image_base
         a.test(x86::eax, x86::eax);
-        a.jnz(ok_);
+        asmjit::Label vm_ok = a.newLabel();
+        a.jnz(vm_ok);
         a.ud2();
-        a.bind(ok_);
+        a.bind(vm_ok);
+        if (has_tls)
+            a.add(x86::rsp, 8); // discard saved mode slot
     }
 
-    if (has_tls) {
-        asmjit::Label target_is_ep = a.newLabel();
-        a.pop(x86::rcx);
-        a.test(x86::ecx, x86::ecx);
-        a.jz(target_is_ep);
-        a.xor_(x86::eax, (int32_t)(orig_ep ^ cb0_rva));
-        a.bind(target_is_ep);
-    }
-
-    // Restore caller entry registers and transfer to recovered OEP (or TLS callback)
+    // Restore caller entry registers and verify no software breakpoint at resolved target VA.
     a.pop(x86::r15);
     a.pop(x86::r14);
     a.pop(x86::r13);
@@ -2188,7 +2239,14 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     a.pop(x86::rdx);
     a.pop(x86::rcx);
 
-    a.add(x86::rax, x86::r11); // rax = image_base + ep
+    a.add(x86::rax, x86::r11); // rax = image_base + resolved_target_rva
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+        asmjit::Label target_ok = a.newLabel();
+        a.cmp(x86::byte_ptr(x86::rax), static_cast<int8_t>(0xCC));
+        a.jne(target_ok);
+        a.ud2();
+        a.bind(target_ok);
+    }
     a.jmp(x86::rax);
     if (iat_cnt > 0) {
         const uint32_t h_k32 = keyed_hash_cstr("kernel32.dll");
@@ -2336,10 +2394,50 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         memcpy(buf + cb_arr_rva, &patched_cb0, sizeof(patched_cb0));
     }
 
-    // Seal key-chained OEP ciphertext with real_win_mix ^ real_tail_fnv
+    // Seal table-driven OEP VM handler table, encrypted S-boxes, bytecode, masked RVAs, and split target shares.
     const uint32_t real_tail_fnv = fnv1a_span(sb, tail_hash_off);
-    const uint32_t final_enc = enc ^ real_win_mix ^ real_tail_fnv;
-    memcpy(buf + hidden_off_rva, &final_enc, sizeof(final_enc));
+    const uint32_t real_vm_fnv = fnv1a_span(oep_eng.code.data(), oep_eng.code.size());
+    uint32_t oep_state[8]{};
+    oep_vm.derive_state(real_win_mix, real_tail_fnv, real_vm_fnv, oep_key_shares, 0u, oep_state);
+    const auto oep_htab = oep_vm.emit_encrypted_htab(oep_eng.raw_handler_offs, oep_state);
+    const auto oep_sbox = oep_vm.emit_encrypted_sbox(oep_state);
+    const auto oep_bc = oep_vm.emit_bytecode(oep_state);
+    if (oep_htab.size() != vm_htab_sz || oep_sbox.size() != vm_sbox_sz || oep_bc.size() != vm_bc_sz)
+        throw runtime_error("OEP VM blob size mismatch");
+    memcpy(buf + vm_htab_rva, oep_htab.data(), oep_htab.size());
+    memcpy(buf + vm_sbox_rva, oep_sbox.data(), oep_sbox.size());
+    memcpy(buf + vm_bc_rva, oep_bc.data(), oep_bc.size());
+
+    const uint32_t masked_code_rva = vm_code_rva ^ ((real_win_mix * oep_vm.sp_mul) ^ oep_vm.ptr_mask);
+    const uint32_t masked_htab_rva = vm_htab_rva ^ oep_vm.ptr_mask ^ oep_state[2];
+    const uint32_t masked_sbox_rva = vm_sbox_rva ^ oep_vm.ptr_mask ^ oep_state[3];
+    const uint32_t masked_bc_rva = vm_bc_rva ^ oep_vm.ptr_mask ^ oep_state[4];
+    const uint32_t masked_bc_cnt = oep_vm.bytecode_count() ^ oep_vm.ptr_mask ^ oep_state[5];
+    memcpy(buf + ndata_rva + oep_slots.vm_code_off, &masked_code_rva, 4);
+    memcpy(buf + ndata_rva + oep_slots.vm_htab_off, &masked_htab_rva, 4);
+    memcpy(buf + ndata_rva + oep_slots.vm_sbox_off, &masked_sbox_rva, 4);
+    memcpy(buf + ndata_rva + oep_slots.vm_bc_off, &masked_bc_rva, 4);
+    memcpy(buf + ndata_rva + oep_slots.vm_bc_cnt_off, &masked_bc_cnt, 4);
+
+    const auto [ep_acc_sh, ep_aux_sh] = oep_vm.encode_target(target_ep, oep_state, 0u);
+    uint32_t ep_check = 0u;
+    if (!oep_vm.run_ref(oep_bc, oep_sbox, ep_acc_sh, ep_aux_sh, oep_state, 0u, ep_check) || ep_check != target_ep)
+        throw runtime_error("OEP VM reference check failed for entry target");
+    for (size_t i = 0; i < 4; ++i) {
+        memcpy(buf + ndata_rva + oep_slots.ep_acc_offs[i], &ep_acc_sh[i], 4);
+        memcpy(buf + ndata_rva + oep_slots.ep_aux_offs[i], &ep_aux_sh[i], 4);
+    }
+    if (has_tls) {
+        const auto [tls_acc_sh, tls_aux_sh] = oep_vm.encode_target(cb0_rva, oep_state, oep_vm.tls_dom);
+        uint32_t tls_check = 0u;
+        if (!oep_vm.run_ref(oep_bc, oep_sbox, tls_acc_sh, tls_aux_sh, oep_state, oep_vm.tls_dom, tls_check) ||
+            tls_check != cb0_rva)
+            throw runtime_error("OEP VM reference check failed for TLS target");
+        for (size_t i = 0; i < 4; ++i) {
+            memcpy(buf + ndata_rva + oep_slots.tls_acc_offs[i], &tls_acc_sh[i], 4);
+            memcpy(buf + ndata_rva + oep_slots.tls_aux_offs[i], &tls_aux_sh[i], 4);
+        }
+    }
 
     // Populate Ent8SealHeader in .ndata for cross-function runtime tamper checks
     const uint32_t full_stub_fnv = fnv1a_span(sb, ssz);
@@ -2352,8 +2450,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     seal_hdr.sealed_hdr_hash = real_hdr_hash ^ seal_domain_mask(seal_hdr.session_salt, kSealDomHdr);
     memcpy(buf + ndata_seal_rva, &seal_hdr, sizeof(seal_hdr));
 
-    dbg_log("[dbg] layered entry: hidden_off=%u stub_size=%zu stub_fnv=0x%08X windows=%u hdr=0x%08X\n", hidden_off, ssz,
-            full_stub_fnv, seal_hdr.win_count, real_hdr_hash);
+    dbg_log("[dbg] OEP VM: code_rva=0x%08X code_sz=%u insns=%zu stub_size=%zu stub_fnv=0x%08X windows=%u hdr=0x%08X\n",
+            vm_code_rva, vm_code_sz, oep_vm.insns.size(), ssz, full_stub_fnv, seal_hdr.win_count, real_hdr_hash);
 
     // Emit position-independent PEB + Export Table FNV-1a API resolver into .rsdata
     // (after the entry stub, before kNullUnwindOffset=4096) so runtime checks can resolve
@@ -2468,8 +2566,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         const size_t rsz = rch.textSection()->buffer().size();
         if (resolver_rva + rsz <= stub_limit) {
             memcpy(buf + resolver_rva, rb, rsz);
-            if (hidden_off + 12 <= sec_keys->SizeOfRawData) {
-                memcpy(buf + ndata_rva + hidden_off + 8, &resolver_rva, sizeof(resolver_rva));
+            if (resolver_slot_off + 4u <= sec_keys->SizeOfRawData) {
+                memcpy(buf + ndata_rva + resolver_slot_off, &resolver_rva, sizeof(resolver_rva));
             }
         }
     }

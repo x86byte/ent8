@@ -16,6 +16,7 @@
  */
 
 #include "ent8/Core/Ent8Engine.hpp"
+#include "ent8/Core/OepVm.hpp"
 #include "ent8/Support/Ent8Macros.hpp"
 #include <Zydis/Zydis.h>
 #include <algorithm>
@@ -1294,20 +1295,41 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         }
     }
 
-    // 9. Populate masked .ndata key store & OEP ciphertext.
+    // 9. Populate scattered .ndata key & OEP VM shares (zero plaintext EP/keys).
     const uint32_t ndata_rva = sec_keys->VirtualAddress;
     for (uint32_t d = 0; d < 256u; d += 4u) {
         uint32_t junk = ent8_rand32() ^ (d * 0x9E3779B9u);
         memcpy(buf + ndata_rva + d, &junk, sizeof(junk));
     }
-    const uint32_t hidden_off = 16u + ((ent8_rand32() % 52u) * 4u);
-    const uint32_t k1 = _rotl(opt->SizeOfStackCommit, 7) ^ ent8_rand32();
-    const uint32_t k2 = (opt->SizeOfCode + opt->CheckSum) ^ ent8_rand32();
-    uint32_t sa = ((fh->TimeDateStamp + ent8_rand32()) & 0x1Eu) + 1u;
-    if (sa >= 32u)
-        sa = 7u;
-    const uint32_t enc_ep = _rotl(orig_ep + k2, sa) ^ k1;
-    memcpy(buf + ndata_rva + hidden_off, &enc_ep, sizeof(enc_ep));
+    const auto x86_oep_slots = ent8::oep::pick_scattered_slots();
+    const array<uint32_t, 4> x86_key_shares = {ent8_rand32() | 0x01010101u, ent8_rand32() | 0x02040811u,
+                                               ent8_rand32() | 0x10204081u, ent8_rand32() | 0x80402011u};
+    for (size_t i = 0; i < 4; ++i)
+        memcpy(buf + ndata_rva + x86_oep_slots.key_offs[i], &x86_key_shares[i], 4);
+
+    asmjit::JitRuntime x86_oep_rt;
+    ent8::oep::Plan x86_oep_vm{};
+    x86_oep_vm.init_random();
+    const auto x86_oep_eng = x86_oep_vm.emit_x86(x86_oep_rt, x86_oep_slots);
+    const uint32_t x86_vm_code_sz = x86_oep_eng.code_sz();
+    const uint32_t x86_vm_htab_sz = 256u * 4u;
+    const uint32_t x86_vm_sbox_sz = 512u;
+    const uint32_t x86_bc_sz = x86_oep_vm.bytecode_size();
+    const uint32_t x86_code_off = (total_size_used + 15u) & ~15u;
+    const uint32_t x86_htab_off = (x86_code_off + x86_vm_code_sz + 15u) & ~15u;
+    const uint32_t x86_sbox_off = (x86_htab_off + x86_vm_htab_sz + 15u) & ~15u;
+    const uint32_t x86_bc_off = (x86_sbox_off + x86_vm_sbox_sz + 15u) & ~15u;
+    const uint32_t x86_end_off = x86_bc_off + x86_bc_sz;
+    if (x86_end_off > sec_code->SizeOfRawData ||
+        static_cast<uint64_t>(sec_code->VirtualAddress) + x86_end_off > buf_sz) {
+        throw runtime_error("x86: no space for OEP VM engine");
+    }
+    const uint32_t x86_code_rva = sec_code->VirtualAddress + x86_code_off;
+    const uint32_t x86_htab_rva = sec_code->VirtualAddress + x86_htab_off;
+    const uint32_t x86_sbox_rva = sec_code->VirtualAddress + x86_sbox_off;
+    const uint32_t x86_bc_rva = sec_code->VirtualAddress + x86_bc_off;
+    memcpy(buf + x86_code_rva, x86_oep_eng.code.data(), x86_oep_eng.code.size());
+    total_size_used = x86_end_off;
 
     memset(buf + ndata_seal_rva_, 0, PE_NDATA_TABLES_OFFSET - PE_NDATA_SEAL_OFFSET);
     const uint32_t tbl_k1 = ent8_rand32() | 0x01010101u;
@@ -1848,7 +1870,23 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.bind(dh_ok);
     }
 
+    // Fold sealed .text windows + DOS hash into win_mix (accumulated into [esp-4] via esi -> edi).
+    uint32_t x86_win_mix = x86_dos_hash ^ seal_hash_basis_;
+    for (uint32_t w = 0; w < hdr.win_count; ++w) {
+        if (hdr.windows[w].flags == 4u)
+            continue;
+        const uint32_t wfnv = x86_fnv1a_span(buf + hdr.windows[w].rva, hdr.windows[w].len, seal_hash_basis_,
+                                             seal_hash_prime_, seal_hash_rot_);
+        x86_win_mix ^= wfnv;
+        x86_win_mix = _rotl(x86_win_mix * seal_hash_prime_, seal_hash_rot_);
+    }
+
     // Verify sealed x86 .text windows always (pre-decrypt .rdata checked below only when init_flag==0).
+    a.push(x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, sealed_hdr_hash))));
+    a.pop(x::edi);
+    a.xor_(x::edi,
+           x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+    a.xor_(x::edi, static_cast<int32_t>(seal_hash_basis_));
     for (uint32_t w = 0; w < hdr.win_count; ++w) {
         if (hdr.windows[w].flags == 4u)
             continue;
@@ -1866,6 +1904,9 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.inc(x::esi);
         a.dec(x::ecx);
         a.jnz(wh_l);
+        a.xor_(x::edi, x::eax);
+        a.imul(x::edi, x::edi, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::edi, seal_hash_rot_);
         a.xor_(x::eax,
                x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
         a.cmp(x::eax, x::dword_ptr(x::ebp, woff + 8));
@@ -1874,16 +1915,94 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.bind(wh_ok);
     }
 
-    // Decrypt OEP, write into return slot at [esp+36], restore regs/flags, and ret to OEP!
-    a.mov(x::eax, x::dword_ptr(x::ebp, (int32_t)(ndata_rva + hidden_off)));
-    a.xor_(x::eax, (int32_t)k1);
-    a.ror(x::eax, sa);
-    a.sub(x::eax, (int32_t)k2);
-    a.add(x::eax, x::ebp);
-    a.mov(x::dword_ptr(x::esp, 36), x::eax);
-    a.popad();
-    a.popfd();
-    a.ret();
+    // Invoke 32-bit table-driven OEP VM engine in .textx.
+    {
+        a.push(x::ebp); // save image_base
+
+        // Re-hash stub[0..hash_end_off) into esi (without disturbing edi=win_mix, ebp=image_base).
+        asmjit::Label sh2_l = a.newLabel();
+        a.lea(x::ebx, x::dword_ptr(x::ebp, static_cast<int32_t>(stub_rva)));
+        a.mov(x::ecx, static_cast<int32_t>(hash_end_off));
+        a.mov(x::esi, static_cast<int32_t>(seal_hash_basis_));
+        a.bind(sh2_l);
+        a.movzx(x::edx, x::byte_ptr(x::ebx));
+        a.xor_(x::esi, x::edx);
+        a.imul(x::esi, x::esi, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::esi, seal_hash_rot_);
+        a.inc(x::ebx);
+        a.dec(x::ecx);
+        a.jnz(sh2_l);
+
+        // Compute branchless anti-debug bad_delta -> [esp-4] via push.
+        a.xor_(x::eax, x::eax);
+        if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
+            asmjit::x86::Mem peb_m = x::dword_ptr(0x30);
+            peb_m.setSegment(x::fs);
+            a.mov(x::ecx, peb_m);
+            a.movzx(x::edx, x::byte_ptr(x::ecx, 2));
+            a.or_(x::eax, x::edx);
+            a.mov(x::edx, x::dword_ptr(x::ecx, 0x68));
+            a.and_(x::edx, 0x70);
+            a.or_(x::eax, x::edx);
+        }
+        a.push(x::eax); // bad_delta temporarily at [esp]
+
+        // Unmask x86_code_rva from scattered .ndata slot using (win_mix * sp_mul) ^ ptr_mask.
+        a.mov(x::eax, x::edi);
+        a.imul(x::eax, x::eax, static_cast<int32_t>(x86_oep_vm.sp_mul));
+        a.xor_(x::eax, static_cast<int32_t>(x86_oep_vm.ptr_mask));
+        a.xor_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_rva + x86_oep_slots.vm_code_off)));
+        a.add(x::eax, x::ebp); // eax = vm_code VA
+        a.push(x::eax);        // save vm_code VA at [esp], bad_delta at [esp+4], img_base at [esp+8]
+
+        // Hash entire VM engine code [0..x86_vm_code_sz) into edx.
+        asmjit::Label vmh32_l = a.newLabel();
+        a.mov(x::ebx, x::eax);
+        a.mov(x::ecx, static_cast<int32_t>(x86_vm_code_sz));
+        a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
+        a.bind(vmh32_l);
+        a.movzx(x::edx, x::byte_ptr(x::ebx));
+        a.xor_(x::eax, x::edx);
+        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::eax, seal_hash_rot_);
+        a.inc(x::ebx);
+        a.dec(x::ecx);
+        a.jnz(vmh32_l);
+
+        // Save vm_fnv in ebx, pop vm_code VA into ecx, bad_delta into edx.
+        a.mov(x::ebx, x::eax); // vm_fnv
+        a.pop(x::ecx);         // vm_code VA
+        a.pop(x::edx);         // bad_delta
+
+        // Push cdecl args: ndata_rva, bad_delta, mode_flag(0), vm_fnv, tail_fnv, win_mix, image_base.
+        a.push(static_cast<int32_t>(ndata_rva));
+        a.push(x::edx);
+        a.push(0);
+        a.push(x::ebx);
+        a.push(x::esi);
+        a.push(x::edi);
+        a.push(x::ebp);
+        a.call(x::ecx);
+        a.add(x::esp, 28);
+        a.pop(x::ebp); // restore image_base
+        asmjit::Label vm32_ok = a.newLabel();
+        a.test(x::eax, x::eax);
+        a.jnz(vm32_ok);
+        a.ud2();
+        a.bind(vm32_ok);
+        a.add(x::eax, x::ebp);
+        if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
+            asmjit::Label x86_t_ok = a.newLabel();
+            a.cmp(x::byte_ptr(x::eax), static_cast<int8_t>(0xCC));
+            a.jne(x86_t_ok);
+            a.ud2();
+            a.bind(x86_t_ok);
+        }
+        a.mov(x::dword_ptr(x::esp, 36), x::eax);
+        a.popad();
+        a.popfd();
+        a.ret();
+    }
 
     // Shared x86-32 PEB export resolver: ecx = keyed API hash; edx = 1 (ntdll only) or 0 (k32/kbase/ntdll).
     auto emit_x86_resolver = [&](asmjit::Label lbl, bool ntdll_only) {
@@ -2036,6 +2155,38 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     hdr.stub_len = (uint32_t)hash_end_off;
     const uint32_t real_hash =
         x86_fnv1a_span(sb.data(), hash_end_off, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
+    const uint32_t real_vm_hash = x86_fnv1a_span(x86_oep_eng.code.data(), x86_oep_eng.code.size(), seal_hash_basis_,
+                                                 seal_hash_prime_, seal_hash_rot_);
+    uint32_t x86_state[8]{};
+    x86_oep_vm.derive_state(x86_win_mix, real_hash, real_vm_hash, x86_key_shares, 0u, x86_state);
+    const auto x86_htab = x86_oep_vm.emit_encrypted_htab(x86_oep_eng.raw_handler_offs, x86_state);
+    const auto x86_sbox = x86_oep_vm.emit_encrypted_sbox(x86_state);
+    const auto x86_bc = x86_oep_vm.emit_bytecode(x86_state);
+    if (x86_htab.size() != x86_vm_htab_sz || x86_sbox.size() != x86_vm_sbox_sz || x86_bc.size() != x86_bc_sz)
+        throw runtime_error("x86: OEP VM blob size mismatch");
+    memcpy(buf + x86_htab_rva, x86_htab.data(), x86_htab.size());
+    memcpy(buf + x86_sbox_rva, x86_sbox.data(), x86_sbox.size());
+    memcpy(buf + x86_bc_rva, x86_bc.data(), x86_bc.size());
+
+    const uint32_t x86_masked_code = x86_code_rva ^ ((x86_win_mix * x86_oep_vm.sp_mul) ^ x86_oep_vm.ptr_mask);
+    const uint32_t x86_masked_htab = x86_htab_rva ^ x86_oep_vm.ptr_mask ^ x86_state[2];
+    const uint32_t x86_masked_sbox = x86_sbox_rva ^ x86_oep_vm.ptr_mask ^ x86_state[3];
+    const uint32_t x86_masked_bc = x86_bc_rva ^ x86_oep_vm.ptr_mask ^ x86_state[4];
+    const uint32_t x86_masked_cnt = x86_oep_vm.bytecode_count() ^ x86_oep_vm.ptr_mask ^ x86_state[5];
+    memcpy(buf + ndata_rva + x86_oep_slots.vm_code_off, &x86_masked_code, 4);
+    memcpy(buf + ndata_rva + x86_oep_slots.vm_htab_off, &x86_masked_htab, 4);
+    memcpy(buf + ndata_rva + x86_oep_slots.vm_sbox_off, &x86_masked_sbox, 4);
+    memcpy(buf + ndata_rva + x86_oep_slots.vm_bc_off, &x86_masked_bc, 4);
+    memcpy(buf + ndata_rva + x86_oep_slots.vm_bc_cnt_off, &x86_masked_cnt, 4);
+
+    const auto [x86_acc_sh, x86_aux_sh] = x86_oep_vm.encode_target(orig_ep, x86_state, 0u);
+    uint32_t x86_check = 0u;
+    if (!x86_oep_vm.run_ref(x86_bc, x86_sbox, x86_acc_sh, x86_aux_sh, x86_state, 0u, x86_check) || x86_check != orig_ep)
+        throw runtime_error("x86: OEP VM reference check failed");
+    for (size_t i = 0; i < 4; ++i) {
+        memcpy(buf + ndata_rva + x86_oep_slots.ep_acc_offs[i], &x86_acc_sh[i], 4);
+        memcpy(buf + ndata_rva + x86_oep_slots.ep_aux_offs[i], &x86_aux_sh[i], 4);
+    }
     hdr.sealed_stub_fnv = real_hash ^ seal_mask_mul_;
     hdr.tamper_cookie = ENT8_TAMPER_COOKIE_OK ^ hdr.session_salt;
     memcpy(buf + ndata_seal_rva_, &hdr, sizeof(hdr));

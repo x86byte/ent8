@@ -1192,9 +1192,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             }
         }
         sort(rdata_excl.begin(), rdata_excl.end());
-        vector<const char*> ro_secs = {".rdata", ".pdata", cfg_sec_name, ".reloc"};
-        // On non-DLL, non-TLS EXEs, .data (minus SecurityCookie and relocs) is untouched before CRT/entry.
-        if (!is_dll_img && !early_has_tls)
+        vector<const char*> ro_secs = {".rdata", ".pdata", ".xdata", ".idata", ".tls", cfg_sec_name, ".reloc"};
+        // On non-DLL EXEs, .data (minus SecurityCookie and relocs) is untouched before init_go runs.
+        if (!is_dll_img)
             ro_secs.push_back(".data");
         for (const char* sec_nm : ro_secs) {
             if (auto* rd_s = pe->section(sec_nm)) {

@@ -162,6 +162,76 @@ PeFile::PeFile(const string& path) : path_(path) {
         }
     }
 
+    // Strip trailing unreferenced discardable COFF long-name debug sections (e.g. DWARF /4, /19, ...).
+    {
+        auto* fh_buf = reinterpret_cast<PIMAGE_FILE_HEADER>(buf_.data() + dos_raw->e_lfanew + sizeof(DWORD));
+        const uint16_t subsys =
+            is_amd64 ? reinterpret_cast<PIMAGE_NT_HEADERS64>(buf_.data() + dos_raw->e_lfanew)->OptionalHeader.Subsystem
+                     : reinterpret_cast<PIMAGE_NT_HEADERS32>(buf_.data() + dos_raw->e_lfanew)->OptionalHeader.Subsystem;
+        const uint32_t sec_align = is_amd64 ? reinterpret_cast<PIMAGE_NT_HEADERS64>(buf_.data() + dos_raw->e_lfanew)
+                                                  ->OptionalHeader.SectionAlignment
+                                            : reinterpret_cast<PIMAGE_NT_HEADERS32>(buf_.data() + dos_raw->e_lfanew)
+                                                  ->OptionalHeader.SectionAlignment;
+        const uint32_t ep_in = is_amd64 ? reinterpret_cast<PIMAGE_NT_HEADERS64>(buf_.data() + dos_raw->e_lfanew)
+                                              ->OptionalHeader.AddressOfEntryPoint
+                                        : reinterpret_cast<PIMAGE_NT_HEADERS32>(buf_.data() + dos_raw->e_lfanew)
+                                              ->OptionalHeader.AddressOfEntryPoint;
+        if (subsys != IMAGE_SUBSYSTEM_NATIVE && sec_align > 0u) {
+            auto* sh_buf =
+                reinterpret_cast<PIMAGE_SECTION_HEADER>(buf_.data() + dos_raw->e_lfanew + sizeof(DWORD) +
+                                                        sizeof(IMAGE_FILE_HEADER) + fh_buf->SizeOfOptionalHeader);
+            auto overlaps_any_dir = [&](uint64_t s, uint64_t e) -> bool {
+                const uint32_t nd = min<uint32_t>(n_data_dirs, IMAGE_NUMBEROF_DIRECTORY_ENTRIES);
+                for (uint32_t di = 0; di < nd; ++di) {
+                    const auto dd = is_amd64 ? reinterpret_cast<PIMAGE_NT_HEADERS64>(buf_.data() + dos_raw->e_lfanew)
+                                                   ->OptionalHeader.DataDirectory[di]
+                                             : reinterpret_cast<PIMAGE_NT_HEADERS32>(buf_.data() + dos_raw->e_lfanew)
+                                                   ->OptionalHeader.DataDirectory[di];
+                    if (dd.VirtualAddress && dd.Size && s < static_cast<uint64_t>(dd.VirtualAddress) + dd.Size &&
+                        e > static_cast<uint64_t>(dd.VirtualAddress))
+                        return true;
+                }
+                return false;
+            };
+            bool stripped_any = false;
+            while (fh_buf->NumberOfSections > 1) {
+                const size_t idx = fh_buf->NumberOfSections - 1;
+                auto& s = sh_buf[idx];
+                bool is_coff_long = (s.Name[0] == '/' && s.Name[1] >= '0' && s.Name[1] <= '9');
+                for (size_t k = 2; is_coff_long && k < 8 && s.Name[k] != '\0'; ++k)
+                    is_coff_long = (s.Name[k] >= '0' && s.Name[k] <= '9');
+                const bool discardable_ro = (s.Characteristics & IMAGE_SCN_MEM_DISCARDABLE) != 0u &&
+                                            (s.Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE)) == 0u;
+                const uint64_t s_start = s.VirtualAddress;
+                const uint64_t s_span = max<uint32_t>(s.Misc.VirtualSize, s.SizeOfRawData);
+                const uint64_t s_end = s_start + s_span;
+                const bool has_ep = (ep_in >= s_start && ep_in < s_end);
+                if (!is_coff_long || !discardable_ro || has_ep || overlaps_any_dir(s_start, s_end))
+                    break;
+                memset(&s, 0, sizeof(IMAGE_SECTION_HEADER));
+                --fh_buf->NumberOfSections;
+                stripped_any = true;
+            }
+            if (stripped_any) {
+                const auto& last = sh_buf[fh_buf->NumberOfSections - 1];
+                const uint64_t raw_end = static_cast<uint64_t>(last.VirtualAddress) +
+                                         max<uint32_t>(last.Misc.VirtualSize, last.SizeOfRawData);
+                const uint64_t aligned = (raw_end + sec_align - 1u) & ~(static_cast<uint64_t>(sec_align) - 1u);
+                if (aligned >= hdr_bytes && aligned <= buf_.size()) {
+                    buf_.resize(static_cast<size_t>(aligned));
+                    if (is_amd64)
+                        reinterpret_cast<PIMAGE_NT_HEADERS64>(buf_.data() + dos_raw->e_lfanew)
+                            ->OptionalHeader.SizeOfImage = static_cast<uint32_t>(aligned);
+                    else
+                        reinterpret_cast<PIMAGE_NT_HEADERS32>(buf_.data() + dos_raw->e_lfanew)
+                            ->OptionalHeader.SizeOfImage = static_cast<uint32_t>(aligned);
+                }
+                fh_buf->PointerToSymbolTable = 0;
+                fh_buf->NumberOfSymbols = 0;
+            }
+        }
+    }
+
     release_raw();
     detect_arch();
     detect_type();

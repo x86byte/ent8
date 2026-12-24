@@ -2331,10 +2331,28 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
 
     dbg_log("[dbg] obfuscation loop: starting (%zu functions)\n", functions.size());
 
+    auto is_fn_filtered_out = [&](const function_t& fn) -> bool {
+        const bool is_ep = ep_in_text && fn.offset <= ep_text_off && ep_text_off < (fn.offset + fn.size);
+        if (is_ep)
+            return false;
+        for (const auto& pat : config_.exclude_functions) {
+            if (!pat.empty() && fn.name.find(pat) != string::npos)
+                return true;
+        }
+        if (!config_.include_functions.empty()) {
+            for (const auto& pat : config_.include_functions) {
+                if (!pat.empty() && fn.name.find(pat) != string::npos)
+                    return false;
+            }
+            return true;
+        }
+        return false;
+    };
+
     vector<size_t> work_indices;
     work_indices.reserve(functions.size());
     for (size_t fi = 0; fi < functions.size(); ++fi) {
-        if (!functions[fi].has_jumptables && !functions[fi].pre_insns.empty())
+        if (!functions[fi].has_jumptables && !functions[fi].pre_insns.empty() && !is_fn_filtered_out(functions[fi]))
             work_indices.push_back(fi);
     }
 
@@ -2387,7 +2405,9 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                 continue;
             }
             const bool budget_light =
+                (config_.profile == ProtectionProfile::Light) ||
                 (textx_cap > 0 && approx_consumed.load(memory_order_relaxed) >= (textx_cap * 88u) / 100u);
+            const bool loop_budget = (config_.profile != ProtectionProfile::Max) && config_.skip_hot_loops;
 
             const char* phase = "rehydrate";
             if (!rehydrate_function(*func)) {
@@ -2499,11 +2519,14 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                 bool complex_fn =
                     (fa && (int)fa->blocks.size() > 60) || (!targeted_fn && func->instructions.size() > 1500u);
 
+                const bool has_hot_loop = loop_budget && fa && fa->profile.has_loops;
+                const size_t mb_limit = (config_.profile == ProtectionProfile::Max) ? 400u : 260u;
+
                 // 1. Multi-block intra-VM CFG lifting on eligible functions before CFF rewrites branches.
                 phase = "vm_multiblock";
                 bool did_vm_mb = false;
-                if (func->mutateobf && !budget_light && !complex_fn && func->instructions.size() < 400u &&
-                    (targeted_fn || OBF_GATE(3))) {
+                if (func->mutateobf && !budget_light && !complex_fn && !has_hot_loop &&
+                    func->instructions.size() < mb_limit && (targeted_fn || OBF_GATE(3))) {
                     did_vm_mb = vm_virtualize_multiblock(func);
                     if (did_vm_mb)
                         ++cnt_vm_ops;
@@ -2511,7 +2534,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
 
                 // 1b. Control-flow flattening runs while instruction slots match FuncAnalysis 1:1.
                 phase = "cff";
-                bool allow_cff = !did_vm_mb && func->ctfflattening && !budget_light &&
+                bool allow_cff = !did_vm_mb && func->ctfflattening && !budget_light && !has_hot_loop &&
                                  func->instructions.size() < cff_instr_limit &&
                                  (!fa || fa->blocks.size() <= cff_block_limit);
                 if (allow_cff) {
@@ -2543,7 +2566,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             continue;
                         if (ii->rva == fa->blocks[ii->block_id].start_rva)
                             continue;
-                        if (fa->profile.do_opaque_pred && !ii->dead_in.empty()) {
+                        const bool in_loop_pre = loop_budget && (ii->is_loop_body || ii->loop_depth >= 1);
+                        if (!in_loop_pre && fa->profile.do_opaque_pred && !ii->dead_in.empty()) {
                             const bool ep_focus = is_ep_function && ep_focus_blocks.count(ii->block_id) != 0;
                             if (ep_focus) {
                                 if (insert_opaque_predicate(func, ins, *ii))
@@ -2577,9 +2601,11 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                         const bool is_block_head = (ii && ii->block_id >= 0 && ii->block_id < (int)fa->blocks.size() &&
                                                     ii->rva == fa->blocks[ii->block_id].start_rva);
 
-                        // At most one insert-before gadget per original non-head instruction.
+                        // At most one insert-before gadget per original non-head instruction (skip heavy gadgets inside
+                        // hot loops in Balanced mode).
+                        const bool in_hot_loop = loop_budget && ii && (ii->is_loop_body || ii->loop_depth >= 1);
                         bool inserted_before = false;
-                        if (!budget_light && !cap_heavy && !is_block_head && !fragile_point) {
+                        if (!budget_light && !cap_heavy && !is_block_head && !fragile_point && !in_hot_loop) {
                             if (!inserted_before && func->antidisassembly && !ins->isjmpcall &&
                                 ins->raw_bytes[0] == 0xFF) {
                                 if ((ent8_rand32() & 1u) == 0u &&
@@ -2735,8 +2761,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                         }
 
                         // At most one instruction-replacement or expansion pass per original instruction.
-                        if (!budget_light && func->mutateobf && !func->is_virtualized && fn_vm_sites < fn_vm_cap &&
-                            OBF_GATE(12)) {
+                        if (!budget_light && !in_hot_loop && func->mutateobf && !func->is_virtualized &&
+                            fn_vm_sites < fn_vm_cap && OBF_GATE(12)) {
                             if (vm_virtualize_sequence(func, ins)) {
                                 ++cnt_vm_ops;
                                 ++fn_vm_sites;

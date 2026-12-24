@@ -462,6 +462,19 @@ class obfuscator {
         Ent8WindowSeal windows[4];
     };
 
+    enum class ProtectionProfile : uint8_t {
+        Light = 0,
+        Balanced = 1,
+        Max = 2,
+    };
+
+    struct ProtectionConfig {
+        ProtectionProfile profile = ProtectionProfile::Balanced;
+        bool skip_hot_loops = true;
+        vector<string> include_functions;
+        vector<string> exclude_functions;
+    };
+
     struct ProtectionSummary {
         uint32_t fns_total = 0;
         uint32_t fns_protected = 0;
@@ -488,6 +501,10 @@ class obfuscator {
     void run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
                  bool patch_ep);
     uint32_t get_added_size();
+
+    void set_config(const ProtectionConfig& cfg) { config_ = cfg; }
+
+    const ProtectionConfig& config() const { return config_; }
 
     const ProtectionSummary& summary() const { return summary_; }
 
@@ -546,6 +563,7 @@ class obfuscator {
     uint32_t last_ephemeral_strings = 0;
     uint32_t last_hidden_imports = 0;
     ProtectionSummary summary_{};
+    ProtectionConfig config_{};
     uint32_t ndata_seal_rva_ = 0;
     uint32_t lazy_pool_start_ = 0;
     uint32_t lazy_helper_rva_ = 0;

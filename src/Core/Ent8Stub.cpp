@@ -797,11 +797,21 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     auto fnv1a_span = [&](const uint8_t* p, size_t n) -> uint32_t { return keyed_hash_span(p, n); };
     auto mix32_hdr = [&](uint32_t& h, uint32_t v) { keyed_mix32(h, v); };
 
-    // Break verbatim TimeDateStamp correlation with the original PE and rename .00cfg to .ent83+ watermark.
+    // Break verbatim TimeDateStamp correlation with the original PE, rename .00cfg to .ent83+ watermark,
+    // and expand SizeOfHeaders to cover disk padding up to the first section so hdr_pad seals 100% of page 0.
     const char* cfg_sec_name = ".00cfg";
     char cfg_buf[8]{};
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
         const_cast<IMAGE_FILE_HEADER&>(nt->FileHeader).TimeDateStamp = (ent8_rand32() | 1u);
+        uint32_t min_sec_va = UINT32_MAX;
+        auto* sh_all = IMAGE_FIRST_SECTION(nt);
+        for (WORD si = 0; si < fh->NumberOfSections; ++si) {
+            if (sh_all[si].SizeOfRawData > 0u && sh_all[si].VirtualAddress < min_sec_va)
+                min_sec_va = sh_all[si].VirtualAddress;
+        }
+        if (min_sec_va != UINT32_MAX && min_sec_va > opt->SizeOfHeaders &&
+            static_cast<uint64_t>(min_sec_va) <= buf_sz64)
+            pe->set_size_of_headers(min_sec_va);
         if (auto* cfg_s = pe->section(".00cfg")) {
             for (int ci = 3; ci <= 9; ++ci) {
                 snprintf(cfg_buf, sizeof(cfg_buf), ".ent8%d", ci);
@@ -1091,6 +1101,16 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 const uint32_t rd_end =
                     static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(rd_start) + rd_span));
                 add_reloc_free_span(rd_start, rd_end, 2u * 1024u * 1024u, 5u, rdata_excl);
+            }
+        }
+        // 4. Add immutable .pdata/.xdata windows (<=4KB, flags=6) for post-init inline re-verification.
+        for (const char* pnm : {".pdata", ".xdata"}) {
+            if (auto* ps = pe->section(pnm)) {
+                if ((ps->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u && ps->SizeOfRawData >= 16u) {
+                    const uint32_t pe_end = static_cast<uint32_t>(
+                        min<uint64_t>(buf_sz64, static_cast<uint64_t>(ps->VirtualAddress) + ps->SizeOfRawData));
+                    add_reloc_free_span(ps->VirtualAddress, pe_end, 4096u, 6u, rdata_excl);
+                }
             }
         }
     }
@@ -2521,6 +2541,48 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             const uint32_t lg_len = lazy_slot_start_ - lazy_desc_end_;
             const uint32_t lg_fnv = fnv1a_span(buf + ndata_rva + lazy_desc_end_, lg_len);
             emit_seal_span_check(ndata_rva + lazy_desc_end_, lg_len, lg_fnv);
+        }
+        // Seal immutable fields of every LazyStrDesc (skipping only mutable state dword at +20).
+        if (lazy_pool_start_ > 0u && lazy_desc_end_ > lazy_pool_start_ &&
+            static_cast<uint64_t>(ndata_rva) + lazy_desc_end_ <= buf_sz64) {
+            uint32_t ld_fnv = seal_hash_basis_;
+            uint32_t ld_cnt = 0u;
+            for (uint32_t off = lazy_pool_start_; off + 24u <= lazy_desc_end_; off += 24u) {
+                for (uint32_t f = 0u; f < 5u; ++f) {
+                    uint32_t dw = 0u;
+                    memcpy(&dw, buf + ndata_rva + off + f * 4u, 4u);
+                    mix32_hdr(ld_fnv, dw);
+                }
+                ++ld_cnt;
+            }
+            if (ld_cnt > 0u) {
+                asmjit::Label ld_lp = a.newLabel(), ld_in = a.newLabel(), ld_ok = a.newLabel();
+                a.lea(x86::rsi, x86::qword_ptr(x86::r11, static_cast<int32_t>(ndata_rva + lazy_pool_start_)));
+                a.mov(x86::ecx, static_cast<int32_t>(ld_cnt));
+                a.mov(x86::eax, static_cast<int32_t>(seal_hash_basis_));
+                a.bind(ld_lp);
+                a.xor_(x86::edi, x86::edi);
+                a.bind(ld_in);
+                a.mov(x86::edx, x86::dword_ptr(x86::rsi, x86::rdi, 2));
+                a.xor_(x86::eax, x86::edx);
+                a.imul(x86::eax, x86::eax, static_cast<int32_t>(seal_hash_prime_));
+                a.rol(x86::eax, seal_hash_rot_);
+                a.inc(x86::edi);
+                a.cmp(x86::edi, 5);
+                a.jb(ld_in);
+                a.add(x86::rsi, 24);
+                a.dec(x86::ecx);
+                a.jnz(ld_lp);
+                a.xor_(x86::eax,
+                       x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+                a.cmp(x86::eax, static_cast<int32_t>(ld_fnv ^ seal_hdr.session_salt));
+                a.je(ld_ok);
+                a.mov(x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, tamper_cookie))), 0);
+                a.lock().inc(
+                    x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+                a.ud2();
+                a.bind(ld_ok);
+            }
         }
         if (stub_entry_off_ > 0u)
             emit_seal_span_check(sec_stub->VirtualAddress, stub_entry_off_, pre_stub_fnv);

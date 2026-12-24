@@ -189,7 +189,8 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
 
     emit_seal_cookie_check(a, x86::r10, fail_lbl, cookie_ok_);
 
-    if ((ent8_rand32() % 2u) == 0u) {
+    const uint32_t ci_pick = ent8_rand32() % 3u;
+    if (ci_pick == 0u) {
         // Variant A: Full .rsdata entry stub keyed hash verification + PE MZ check
         asmjit::Label s_loop = a.newLabel();
         a.cmp(x86::word_ptr(x86::r8), 0x5A4D);
@@ -213,7 +214,7 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
         a.xor_(x86::eax, x86::edx);
         a.cmp(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, sealed_stub_fnv)));
         a.jne(fail_lbl);
-    } else {
+    } else if (ci_pick == 1u) {
         // Variant B: .rsdata 128B prologue keyed hash + multi-window (.text trampolines & periodic .textx) check
         asmjit::Label h_cap = a.newLabel(), h_loop = a.newLabel();
         a.cmp(x86::ecx, 128);
@@ -291,6 +292,70 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
         a.inc(x86::ecx);
         a.cmp(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, win_count)));
         a.jb(w_loop);
+    } else {
+        // Variant C: Post-init ExtSealTable (.rdata/.pdata/.text) window re-verification + anti-debug check.
+        if (!is_kernel) {
+            x86::Mem peb_m = x86::qword_ptr(0x60);
+            peb_m.setSegment(x86::gs);
+            a.mov(x86::rax, peb_m);
+            a.cmp(x86::byte_ptr(x86::rax, 2), 0);
+            a.jne(fail_lbl);
+            a.test(x86::dword_ptr(x86::rax, 0xBC), 0x70);
+            a.jnz(fail_lbl);
+            a.pushfq();
+            a.pop(x86::rax);
+            a.test(x86::eax, 0x100);
+            a.jnz(fail_lbl);
+        }
+        const int32_t ext_rel = static_cast<int32_t>(PE_NDATA_EXT_SEAL_OFF - PE_NDATA_SEAL_OFFSET);
+        a.mov(x86::ecx, x86::dword_ptr(x86::r10, ext_rel));
+        a.test(x86::ecx, x86::ecx);
+        a.jz(ok_lbl);
+        a.cmp(x86::ecx, ENT8_EXT_SEAL_MAX_WINS);
+        a.ja(fail_lbl);
+        a.mov(x86::eax, 1);
+        a.lock().xadd(x86::dword_ptr(x86::r10, (int32_t)(PE_NDATA_CHK_CTR_OFF - PE_NDATA_SEAL_OFFSET)), x86::eax);
+        a.xor_(x86::edx, x86::edx);
+        a.div(x86::ecx); // edx = counter % ext_win_count
+        a.mov(x86::ecx, x86::edx);
+        a.mov(x86::r11, x86::rcx);
+        a.shl(x86::r11, 4);
+        // Skip pre-decryption .rdata spans (flags == 5) that init_go mutates when decrypting eager strings.
+        a.cmp(x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 12), 5);
+        a.je(ok_lbl);
+        a.mov(x86::edx, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 4));
+        a.cmp(x86::edx, 16);
+        a.jb(fail_lbl);
+        a.cmp(x86::edx, 16384);
+        asmjit::Label ew_go = a.newLabel();
+        a.jbe(ew_go);
+        a.mov(x86::edx, 16384);
+        a.bind(ew_go);
+        // Only hash windows <= 16384B completely so masked_fnv matches exactly.
+        a.cmp(x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 4), 16384);
+        a.ja(ok_lbl);
+        a.mov(x86::r9d, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8));
+        a.add(x86::r9, x86::r8);
+        a.lea(x86::r11, x86::qword_ptr(x86::r9, x86::rdx));
+        a.mov(x86::eax, (int32_t)seal_hash_basis_);
+        asmjit::Label ew_lp = a.newLabel();
+        a.bind(ew_lp);
+        a.movzx(x86::edx, x86::byte_ptr(x86::r9));
+        a.xor_(x86::eax, x86::edx);
+        a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+        a.rol(x86::eax, seal_hash_rot_);
+        a.inc(x86::r9);
+        a.cmp(x86::r9, x86::r11);
+        a.jb(ew_lp);
+        a.lea(x86::edx, x86::dword_ptr(x86::rcx, (int32_t)(kSealDomWin + 16u)));
+        a.xor_(x86::edx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
+        a.rol(x86::edx, seal_hash_rot_);
+        a.xor_(x86::eax, x86::edx);
+        a.mov(x86::r11, x86::rcx);
+        a.shl(x86::r11, 4);
+        a.cmp(x86::eax, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 8));
+        a.jne(fail_lbl);
     }
 
     a.jmp(ok_lbl);
@@ -305,10 +370,29 @@ bool obfuscator::insert_timing_check(vector<obfuscator::function_t>::iterator& f
     if ((ent8_rand32() % 30u) != 0u)
         return false;
     (void)info;
+    const bool is_kernel = (pe && pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
     PolyFrameState pf = emit_poly_frame_save(a, {x86::rax, x86::rcx, x86::rdx});
+    if (!is_kernel) {
+        x86::Mem peb_m = x86::qword_ptr(0x60);
+        peb_m.setSegment(x86::gs);
+        a.mov(x86::rax, peb_m);
+        a.cmp(x86::byte_ptr(x86::rax, 2), 0);
+        asmjit::Label dbg_bad = a.newLabel();
+        a.jne(dbg_bad);
+        a.test(x86::dword_ptr(x86::rax, 0xBC), 0x70);
+        a.jnz(dbg_bad);
+        a.pushfq();
+        a.pop(x86::rax);
+        a.test(x86::eax, 0x100);
+        asmjit::Label dbg_ok = a.newLabel();
+        a.jz(dbg_ok);
+        a.bind(dbg_bad);
+        a.ud2();
+        a.bind(dbg_ok);
+    }
     a.rdtsc();
     a.shl(x86::rdx, 32);
     a.or_(x86::rax, x86::rdx);

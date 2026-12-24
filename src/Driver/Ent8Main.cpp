@@ -83,9 +83,12 @@ static void log_printf(const char* fmt, ...) {
 static void print_usage() {
     println("Usage: ent8.exe [options] <target.exe|target.dll|target.sys>");
     println("Options:");
-    println("  -o, --output <path>   Write protected PE to <path>");
-    println("  -v, --version         Show version and exit");
-    println("  -h, --help            Show this help message\n");
+    println("  -o, --output <path>       Write protected PE to <path>");
+    println("  --profile <mode>          Protection profile: light, balanced, max (default: balanced)");
+    println("  --include-fn <substr>     Include only functions matching substring (repeatable)");
+    println("  --exclude-fn <substr>     Exclude functions matching substring (repeatable)");
+    println("  -v, --version             Show version and exit");
+    println("  -h, --help                Show this help message\n");
 }
 
 static bool probe_output_writable(const fs::path& out_path, string& err_out) {
@@ -160,6 +163,8 @@ int wmain(int argc, wchar_t* argv[]) {
     }
     string binary_path;
     string output_path_override;
+    obfuscator::ProtectionConfig prot_cfg{};
+    string profile_name = "balanced";
     for (int i = 1; i < argc; ++i) {
         const wstring warg = argv[i];
         const string arg = ent8_wide_to_utf8(warg);
@@ -177,6 +182,41 @@ int wmain(int argc, wchar_t* argv[]) {
                 return 1;
             }
             output_path_override = ent8_wide_to_utf8(argv[++i]);
+            continue;
+        }
+        if (arg == "--profile") {
+            if (i + 1 >= argc) {
+                println(MSG_ERR_FATAL "Missing mode after --profile");
+                return 1;
+            }
+            profile_name = ent8_wide_to_utf8(argv[++i]);
+            if (profile_name == "light") {
+                prot_cfg.profile = obfuscator::ProtectionProfile::Light;
+            } else if (profile_name == "balanced") {
+                prot_cfg.profile = obfuscator::ProtectionProfile::Balanced;
+            } else if (profile_name == "max") {
+                prot_cfg.profile = obfuscator::ProtectionProfile::Max;
+                prot_cfg.skip_hot_loops = false;
+            } else {
+                println(MSG_ERR_FATAL "Invalid profile '%s' (expected light, balanced, or max)", profile_name.c_str());
+                return 1;
+            }
+            continue;
+        }
+        if (arg == "--include-fn") {
+            if (i + 1 >= argc) {
+                println(MSG_ERR_FATAL "Missing pattern after --include-fn");
+                return 1;
+            }
+            prot_cfg.include_functions.push_back(ent8_wide_to_utf8(argv[++i]));
+            continue;
+        }
+        if (arg == "--exclude-fn") {
+            if (i + 1 >= argc) {
+                println(MSG_ERR_FATAL "Missing pattern after --exclude-fn");
+                return 1;
+            }
+            prot_cfg.exclude_functions.push_back(ent8_wide_to_utf8(argv[++i]));
             continue;
         }
         if (!arg.empty() && arg[0] == '-') {
@@ -323,6 +363,7 @@ int wmain(int argc, wchar_t* argv[]) {
         log_printf("    %-8s RVA=0x%08X  size=%uMB      (append, code body)\n\n", code_name.c_str(),
                    sec_code->VirtualAddress, textx_sz / (1024u * 1024u));
         obfuscator obf(&pe);
+        obf.set_config(prot_cfg);
         obf.register_function_table(move(functions));
         obf.run(sec_code, sec_keys, sec_stub, true);
         dbg_log(MSG_DBG "saving output PE to '%s' (obfuscated_size=%u bytes)...\n", out_path.c_str(),
@@ -418,6 +459,7 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         const auto& sm = obf.summary();
         log_printf(MSG_INFO "Protection summary:\n");
+        log_printf("    Profile   : %s\n", profile_name.c_str());
         if (sm.is_rust)
             log_printf("    Toolchain : Rust\n");
         log_printf("    Functions : %u protected, %u skipped (of %u)\n", sm.fns_protected, sm.fns_skipped,

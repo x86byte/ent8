@@ -824,7 +824,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 perm[i] = i;
             for (uint32_t i = x86_tramp_cnt; i > 1u; --i) {
                 const uint32_t j = ent8_rand32() % i;
-                std::swap(perm[i - 1u], perm[j]);
+                swap(perm[i - 1u], perm[j]);
             }
             x86_fn_to_slot.reserve(indir_idx.size());
             for (size_t i = 0; i < indir_idx.size(); ++i)

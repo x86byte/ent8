@@ -9,6 +9,8 @@
 #include <thread>
 #include <vector>
 
+using namespace std;
+
 static uint64_t xorshift64(uint64_t& s) {
     s ^= s << 13;
     s ^= s >> 7;
@@ -30,11 +32,11 @@ struct Add : Base { uint64_t calc(uint64_t v) const override { return v + 0x9e37
 struct Xor : Base { uint64_t calc(uint64_t v) const override { return v ^ 0xbf58476d1ce4e5b9ULL; } };
 
 static int may_throw(int v) {
-    if (v == 7777) throw std::runtime_error("boom");
+    if (v == 7777) throw runtime_error("boom");
     return v * 3 + 1;
 }
 
-static void worker(std::vector<uint32_t>& out, uint32_t seed) {
+static void worker(vector<uint32_t>& out, uint32_t seed) {
     uint64_t s = 0x12345678ULL ^ seed;
     uint32_t acc = seed;
     for (int i = 0; i < 2000; ++i) {
@@ -47,14 +49,14 @@ static void worker(std::vector<uint32_t>& out, uint32_t seed) {
 
 int main() {
     uint64_t s = 0xD1B54A32D192ED03ULL;
-    std::vector<uint32_t> vals;
+    vector<uint32_t> vals;
     vals.reserve(1024);
     for (int i = 0; i < 1024; ++i) vals.push_back((uint32_t)xorshift64(s));
 
-    std::array<uint8_t, 256> buf{};
+    array<uint8_t, 256> buf{};
     for (size_t i = 0; i < buf.size(); ++i) buf[i] = (uint8_t)(vals[i] ^ (vals[i + 256] >> 8));
 
-    std::sort(vals.begin(), vals.end());
+    sort(vals.begin(), vals.end());
     uint64_t sum = 0;
     for (size_t i = 0; i < vals.size(); i += 7) sum += vals[i];
 
@@ -67,18 +69,18 @@ int main() {
     int tw = 0;
     for (int i = 0; i < 200; ++i) {
         try { tw += may_throw(i == 150 ? 7777 : i); }
-        catch (const std::exception&) { caught++; }
+        catch (const exception&) { caught++; }
     }
 
-    std::vector<uint32_t> tout(8, 0);
-    std::vector<std::thread> ts;
-    for (uint32_t i = 0; i < 8; ++i) ts.emplace_back(worker, std::ref(tout), i);
+    vector<uint32_t> tout(8, 0);
+    vector<thread> ts;
+    for (uint32_t i = 0; i < 8; ++i) ts.emplace_back(worker, ref(tout), i);
     for (auto& t : ts) t.join();
     uint32_t thread_mix = 0;
     for (uint32_t x : tout) thread_mix ^= x;
 
     uint32_t hash = fnv1a(buf.data(), buf.size());
-    std::printf("cpp_ok=1 sum=%016llx v=%016llx caught=%d tw=%d hash=%08x thread=%08x\n",
+    printf("cpp_ok=1 sum=%016llx v=%016llx caught=%d tw=%d hash=%08x thread=%08x\n",
         (unsigned long long)sum, (unsigned long long)v, caught, tw, hash, thread_mix);
     return 0;
 }

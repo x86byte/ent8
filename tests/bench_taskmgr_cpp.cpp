@@ -598,10 +598,10 @@ static uint64_t run_workload(int rounds) {
 int main() {
     try {
         uint64_t d = taskmgr::run_workload(12);
-        std::printf("cpp_taskmgr ok digest=%016llx\n", static_cast<unsigned long long>(d));
+        printf("cpp_taskmgr ok digest=%016llx\n", static_cast<unsigned long long>(d));
         return 0;
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "cpp_taskmgr error: %s\n", e.what());
+    } catch (const exception& e) {
+        fprintf(stderr, "cpp_taskmgr error: %s\n", e.what());
         return 1;
     }
 }

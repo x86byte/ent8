@@ -7,6 +7,8 @@
 #include <thread>
 #include <vector>
 
+using namespace std;
+
 static uint64_t rotl64(uint64_t x, uint8_t r) {
     return (x << r) | (x >> (64u - r));
 }
@@ -55,18 +57,18 @@ struct MixHandler final : Handler {
 
 __declspec(noinline) int guarded_probe(int v) {
     if ((v & 63) == 41)
-        throw std::runtime_error("probe_trap");
+        throw runtime_error("probe_trap");
     return (v * 7) ^ 0x5A5A;
 }
 
 int main() {
-    std::vector<uint32_t> vals(512);
+    vector<uint32_t> vals(512);
     uint64_t seed = 0xCAFEBABE12345678ULL;
     for (size_t i = 0; i < vals.size(); ++i) {
         seed = splitmix_step(seed + i);
         vals[i] = (uint32_t)(seed ^ (seed >> 32));
     }
-    std::sort(vals.begin(), vals.end());
+    sort(vals.begin(), vals.end());
 
     uint32_t xtea_pair[2] = { vals[17], vals[291] };
     const uint32_t key[4] = { 0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u };
@@ -84,13 +86,13 @@ int main() {
     for (int i = 0; i < 256; ++i) {
         try {
             probe_acc += guarded_probe(i);
-        } catch (const std::exception&) {
+        } catch (const exception&) {
             ++caught;
         }
     }
 
-    std::array<uint64_t, 4> slot_acc{};
-    std::vector<std::thread> workers;
+    array<uint64_t, 4> slot_acc{};
+    vector<thread> workers;
     for (size_t tid = 0; tid < slot_acc.size(); ++tid) {
         workers.emplace_back([&, tid]() {
             uint64_t acc = state ^ (uint64_t)(tid * 0x9E3779B97F4A7C15ULL);
@@ -104,7 +106,7 @@ int main() {
     uint64_t final_acc = state ^ (uint64_t)probe_acc ^ (uint64_t)caught;
     for (uint64_t s : slot_acc) final_acc ^= s;
     uint32_t digest = fnv1a_buf(reinterpret_cast<const uint8_t*>(&final_acc), sizeof(final_acc));
-    std::printf("sys_pdbless_ok=1 state=%016llx caught=%d probe=%d digest=%08x\n",
+    printf("sys_pdbless_ok=1 state=%016llx caught=%d probe=%d digest=%08x\n",
         (unsigned long long)final_acc, caught, probe_acc, digest);
     return 0;
 }

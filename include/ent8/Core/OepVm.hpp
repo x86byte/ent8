@@ -29,6 +29,8 @@
 
 namespace ent8::oep {
 
+    using namespace std;
+
     enum Op : uint8_t {
         OP_XOR_IMM = 0,
         OP_ADD_IMM,
@@ -124,11 +126,11 @@ namespace ent8::oep {
 
     // Scattered .ent80 slot indices (26 non-overlapping 4-byte slots in [16..244]).
     struct ScatteredSlots {
-        std::array<uint32_t, 4> key_offs{};
-        std::array<uint32_t, 4> ep_acc_offs{};
-        std::array<uint32_t, 4> ep_aux_offs{};
-        std::array<uint32_t, 4> tls_acc_offs{};
-        std::array<uint32_t, 4> tls_aux_offs{};
+        array<uint32_t, 4> key_offs{};
+        array<uint32_t, 4> ep_acc_offs{};
+        array<uint32_t, 4> ep_aux_offs{};
+        array<uint32_t, 4> tls_acc_offs{};
+        array<uint32_t, 4> tls_aux_offs{};
         uint32_t resolver_off = 0;
         uint32_t vm_code_off = 0;
         uint32_t vm_htab_off = 0;
@@ -138,12 +140,12 @@ namespace ent8::oep {
     };
 
     inline ScatteredSlots pick_scattered_slots() {
-        std::array<uint32_t, 58> slots{};
+        array<uint32_t, 58> slots{};
         for (size_t i = 0; i < slots.size(); ++i)
             slots[i] = static_cast<uint32_t>(16u + i * 4u);
         for (size_t i = slots.size() - 1; i > 0; --i) {
             const size_t j = ent8_rand32() % (i + 1u);
-            std::swap(slots[i], slots[j]);
+            swap(slots[i], slots[j]);
         }
         ScatteredSlots out{};
         for (size_t i = 0; i < 4; ++i) {
@@ -163,18 +165,18 @@ namespace ent8::oep {
     }
 
     struct EmittedEngine {
-        std::vector<uint8_t> code;
-        std::vector<int32_t> raw_handler_offs; // indexed by physical opcode byte [0..255]
+        vector<uint8_t> code;
+        vector<int32_t> raw_handler_offs; // indexed by physical opcode byte [0..255]
 
         uint32_t code_sz() const { return static_cast<uint32_t>(code.size()); }
     };
 
     struct Plan {
-        std::array<uint8_t, OP_COUNT> op_map{};
-        std::array<uint8_t, 16> reg_perm{};
-        std::array<uint8_t, OP_COUNT> handler_order{};
-        std::array<uint8_t, 256> sbox{};
-        std::array<uint8_t, 256> inv_sbox{};
+        array<uint8_t, OP_COUNT> op_map{};
+        array<uint8_t, 16> reg_perm{};
+        array<uint8_t, OP_COUNT> handler_order{};
+        array<uint8_t, 256> sbox{};
+        array<uint8_t, 256> inv_sbox{};
 
         uint32_t ks_mul = 0;
         uint32_t ks_add = 0;
@@ -190,8 +192,8 @@ namespace ent8::oep {
         uint32_t mba_variant = 0;
         uint32_t feistel_rounds = 4;
         uint32_t mac_init = 0;
-        std::array<uint32_t, 4> round_keys{};
-        std::vector<Insn> insns;
+        array<uint32_t, 4> round_keys{};
+        vector<Insn> insns;
 
         static uint32_t modinv32(uint32_t a) {
             uint32_t x = a;
@@ -205,10 +207,10 @@ namespace ent8::oep {
                    ((v & 0xFF000000u) >> 24);
         }
 
-        static uint32_t combine_shares(const std::array<uint32_t, 4>& sh) { return ((sh[0] + sh[1]) ^ sh[2]) + sh[3]; }
+        static uint32_t combine_shares(const array<uint32_t, 4>& sh) { return ((sh[0] + sh[1]) ^ sh[2]) + sh[3]; }
 
-        static std::array<uint32_t, 4> split_shares(uint32_t val) {
-            std::array<uint32_t, 4> sh{};
+        static array<uint32_t, 4> split_shares(uint32_t val) {
+            array<uint32_t, 4> sh{};
             sh[0] = ent8_rand32();
             sh[1] = ent8_rand32();
             sh[2] = ent8_rand32();
@@ -258,7 +260,7 @@ namespace ent8::oep {
             v[p3] = v[p3] ^ v[p0];
         }
 
-        uint32_t compute_htab_digest(const std::vector<int32_t>& raw_offs) const {
+        uint32_t compute_htab_digest(const vector<int32_t>& raw_offs) const {
             uint32_t h = 2166136261u ^ ht_add;
             for (uint32_t op = 0; op < 256u; ++op) {
                 h ^= static_cast<uint32_t>(raw_offs[op]);
@@ -351,12 +353,12 @@ namespace ent8::oep {
         }
 
         void init_random() {
-            std::array<uint8_t, 256> pool{};
+            array<uint8_t, 256> pool{};
             for (size_t i = 0; i < 256; ++i)
                 pool[i] = static_cast<uint8_t>(i);
             for (size_t i = 255; i > 0; --i) {
                 const size_t j = ent8_rand32() % (i + 1u);
-                std::swap(pool[i], pool[j]);
+                swap(pool[i], pool[j]);
             }
             for (size_t i = 0; i < OP_COUNT; ++i)
                 op_map[i] = pool[i];
@@ -365,21 +367,21 @@ namespace ent8::oep {
                 reg_perm[i] = static_cast<uint8_t>(i);
             for (size_t i = 15; i > 0; --i) {
                 const size_t j = ent8_rand32() % (i + 1u);
-                std::swap(reg_perm[i], reg_perm[j]);
+                swap(reg_perm[i], reg_perm[j]);
             }
 
             for (size_t i = 0; i < OP_COUNT; ++i)
                 handler_order[i] = static_cast<uint8_t>(i);
             for (size_t i = OP_COUNT - 1; i > 0; --i) {
                 const size_t j = ent8_rand32() % (i + 1u);
-                std::swap(handler_order[i], handler_order[j]);
+                swap(handler_order[i], handler_order[j]);
             }
 
             for (size_t i = 0; i < 256; ++i)
                 sbox[i] = static_cast<uint8_t>(i);
             for (size_t i = 255; i > 0; --i) {
                 const size_t j = ent8_rand32() % (i + 1u);
-                std::swap(sbox[i], sbox[j]);
+                swap(sbox[i], sbox[j]);
             }
             for (size_t i = 0; i < 256; ++i)
                 inv_sbox[sbox[i]] = static_cast<uint8_t>(i);
@@ -458,7 +460,7 @@ namespace ent8::oep {
 
         uint32_t bytecode_size() const { return static_cast<uint32_t>(insns.size() * 8u); }
 
-        void derive_state(uint32_t win_mix, uint32_t tail_fnv, uint32_t vm_fnv, const std::array<uint32_t, 4>& ksh,
+        void derive_state(uint32_t win_mix, uint32_t tail_fnv, uint32_t vm_fnv, const array<uint32_t, 4>& ksh,
                           uint32_t bad_delta, uint32_t s[8]) const {
             s[0] = win_mix ^ ksh[0];
             s[1] = tail_fnv ^ ksh[1];
@@ -509,8 +511,8 @@ namespace ent8::oep {
             v[pr(R_SP3)] = s[4];
         }
 
-        std::vector<uint8_t> emit_encrypted_sbox(const uint32_t s[8]) const {
-            std::vector<uint8_t> out(512u, 0);
+        vector<uint8_t> emit_encrypted_sbox(const uint32_t s[8]) const {
+            vector<uint8_t> out(512u, 0);
             for (uint32_t i = 0; i < 256u; ++i)
                 out[i] = static_cast<uint8_t>(sbox[i] ^ sbox_mask(i, s));
             for (uint32_t i = 0; i < 256u; ++i)
@@ -518,8 +520,8 @@ namespace ent8::oep {
             return out;
         }
 
-        std::vector<uint8_t> emit_encrypted_htab(const std::vector<int32_t>& raw_offs, const uint32_t s[8]) const {
-            std::vector<uint8_t> out(256u * 4u, 0);
+        vector<uint8_t> emit_encrypted_htab(const vector<int32_t>& raw_offs, const uint32_t s[8]) const {
+            vector<uint8_t> out(256u * 4u, 0);
             for (uint32_t op = 0; op < 256u; ++op) {
                 const uint32_t enc = static_cast<uint32_t>(raw_offs[op]) ^ htab_mask(op, s);
                 memcpy(out.data() + op * 4u, &enc, 4);
@@ -527,9 +529,9 @@ namespace ent8::oep {
             return out;
         }
 
-        std::vector<uint8_t> emit_bytecode(const uint32_t s[8]) {
-            std::vector<uint8_t> out(bytecode_size(), 0);
-            std::vector<uint8_t> encrypted(insns.size(), 0);
+        vector<uint8_t> emit_bytecode(const uint32_t s[8]) {
+            vector<uint8_t> out(bytecode_size(), 0);
+            vector<uint8_t> encrypted(insns.size(), 0);
             for (size_t i = 0; i < out.size(); ++i)
                 out[i] = static_cast<uint8_t>(ent8_rand32() & 0xFFu);
 
@@ -550,7 +552,7 @@ namespace ent8::oep {
 
             for (uint32_t step = 0; step < 512u; ++step) {
                 if (pc >= insns.size())
-                    throw std::runtime_error("OepVm: pc out of bounds during emit_bytecode");
+                    throw runtime_error("OepVm: pc out of bounds during emit_bytecode");
                 Insn& in = insns[pc];
 
                 if (in.op == OP_STAGE_GATE)
@@ -573,7 +575,7 @@ namespace ent8::oep {
                     memcpy(&prev0, out.data() + pc * 8u, 4);
                     memcpy(&prev1, out.data() + pc * 8u + 4u, 4);
                     if (prev0 != w0 || prev1 != w1)
-                        throw std::runtime_error("OepVm: keystream desync in loop body");
+                        throw runtime_error("OepVm: keystream desync in loop body");
                 }
 
                 bc_mac = _rotl((bc_mac ^ w0) * sp_mul, sp_rot) ^ w1;
@@ -604,13 +606,13 @@ namespace ent8::oep {
                     break;
                 case OP_CALL:
                     if (vsp >= 8u)
-                        throw std::runtime_error("OepVm: vstack overflow");
+                        throw runtime_error("OepVm: vstack overflow");
                     vstack[vsp++] = {pc, ks_lo, ks_hi};
                     pc = in.imm;
                     break;
                 case OP_RET:
                     if (vsp == 0u)
-                        throw std::runtime_error("OepVm: vstack underflow");
+                        throw runtime_error("OepVm: vstack underflow");
                     --vsp;
                     pc = vstack[vsp].pc;
                     ks_lo = vstack[vsp].ks_lo;
@@ -632,17 +634,17 @@ namespace ent8::oep {
                     break;
                 }
             }
-            throw std::runtime_error("OepVm: bytecode exceeded step cap during emit");
+            throw runtime_error("OepVm: bytecode exceeded step cap during emit");
         }
 
         struct TraceStep {
             Insn in;
-            std::array<uint32_t, 16> v_before;
+            array<uint32_t, 16> v_before;
         };
 
-        std::pair<std::array<uint32_t, 4>, std::array<uint32_t, 4>>
-        encode_target(uint32_t target_rva, const uint32_t s[8], uint32_t dom) const {
-            std::vector<TraceStep> trace;
+        pair<array<uint32_t, 4>, array<uint32_t, 4>> encode_target(uint32_t target_rva, const uint32_t s[8],
+                                                                   uint32_t dom) const {
+            vector<TraceStep> trace;
             trace.reserve(256);
 
             uint32_t v[16]{};
@@ -773,10 +775,9 @@ namespace ent8::oep {
             return {split_shares(acc ^ s[0] ^ dom), split_shares(aux ^ s[1] ^ _rotl(dom, 9))};
         }
 
-        bool run_ref(const std::vector<uint8_t>& bc, const std::vector<uint8_t>& enc_sbox,
-                     const std::array<uint32_t, 4>& acc_sh, const std::array<uint32_t, 4>& aux_sh, const uint32_t s[8],
-                     uint32_t dom, uint32_t& out_target) const {
-            std::array<uint8_t, 256> rsbox{}, risbox{};
+        bool run_ref(const vector<uint8_t>& bc, const vector<uint8_t>& enc_sbox, const array<uint32_t, 4>& acc_sh,
+                     const array<uint32_t, 4>& aux_sh, const uint32_t s[8], uint32_t dom, uint32_t& out_target) const {
+            array<uint8_t, 256> rsbox{}, risbox{};
             for (uint32_t i = 0; i < 256u; ++i) {
                 rsbox[i] = static_cast<uint8_t>(enc_sbox[i] ^ sbox_mask(i, s));
                 risbox[i] = static_cast<uint8_t>(enc_sbox[256u + i] ^ sbox_mask(256u + i, s));
@@ -847,7 +848,7 @@ namespace ent8::oep {
                 else if (rop == op_map[OP_BSWAP_REG])
                     v[d] = bswap32(v[d]);
                 else if (rop == op_map[OP_XCHG_REG])
-                    std::swap(v[d], v[sr]);
+                    swap(v[d], v[sr]);
                 else if (rop == op_map[OP_XOR_REG])
                     v[d] = (v[d] | v[sr]) - (v[d] & v[sr]);
                 else if (rop == op_map[OP_ADD_REG])
@@ -1119,7 +1120,7 @@ namespace ent8::oep {
             }
 
             // Load scattered (acc_sh, aux_sh) shares according to mode_flag (EP vs TLS).
-            auto emit_combine_4 = [&](const std::array<uint32_t, 4>& offs) {
+            auto emit_combine_4 = [&](const array<uint32_t, 4>& offs) {
                 a.mov(x::eax, x::dword_ptr(x::r11, static_cast<int32_t>(offs[0])));
                 a.add(x::eax, x::dword_ptr(x::r11, static_cast<int32_t>(offs[1])));
                 a.xor_(x::eax, x::dword_ptr(x::r11, static_cast<int32_t>(offs[2])));
@@ -1216,7 +1217,7 @@ namespace ent8::oep {
             asmjit::Label disp_base = a.newLabel();
             asmjit::Label trap_lbl = a.newLabel();
             asmjit::Label halt_lbl = a.newLabel();
-            std::array<asmjit::Label, OP_COUNT> h_lbls{};
+            array<asmjit::Label, OP_COUNT> h_lbls{};
             for (size_t i = 0; i < OP_COUNT; ++i)
                 h_lbls[i] = a.newLabel();
 
@@ -1668,7 +1669,7 @@ namespace ent8::oep {
             if (x64_ht_patch_end >= 4u && x64_ht_patch_end <= out.code.size())
                 memcpy(out.code.data() + x64_ht_patch_end - 4u, &ht_digest, 4u);
             else
-                throw std::runtime_error("OepVm: x64 htab digest patch out of bounds");
+                throw runtime_error("OepVm: x64 htab digest patch out of bounds");
             return out;
         }
 
@@ -1868,7 +1869,7 @@ namespace ent8::oep {
             }
 
             // Combine EP target shares.
-            auto emit_c4 = [&](const std::array<uint32_t, 4>& offs) {
+            auto emit_c4 = [&](const array<uint32_t, 4>& offs) {
                 a.mov(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(offs[0])));
                 a.add(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(offs[1])));
                 a.xor_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(offs[2])));
@@ -1944,7 +1945,7 @@ namespace ent8::oep {
 
             asmjit::Label pic_lbl = a.newLabel(), disp_base = a.newLabel();
             asmjit::Label trap_lbl = a.newLabel(), halt_lbl = a.newLabel();
-            std::array<asmjit::Label, OP_COUNT> h_lbls{};
+            array<asmjit::Label, OP_COUNT> h_lbls{};
             for (size_t i = 0; i < OP_COUNT; ++i)
                 h_lbls[i] = a.newLabel();
 
@@ -2386,7 +2387,7 @@ namespace ent8::oep {
             if (pic_imm_end >= 4u && pic_imm_end <= out.code.size())
                 memcpy(out.code.data() + pic_imm_end - 4u, &pic_delta, 4u);
             else
-                throw std::runtime_error("OepVm: x86 PIC delta patch out of bounds");
+                throw runtime_error("OepVm: x86 PIC delta patch out of bounds");
 
             const int32_t trap_rel = static_cast<int32_t>(ch.labelOffsetFromBase(trap_lbl)) - disp_off;
             out.raw_handler_offs.assign(256u, trap_rel);
@@ -2398,7 +2399,7 @@ namespace ent8::oep {
             if (x86_ht_patch_end >= 4u && x86_ht_patch_end <= out.code.size())
                 memcpy(out.code.data() + x86_ht_patch_end - 4u, &ht_digest, 4u);
             else
-                throw std::runtime_error("OepVm: x86 htab digest patch out of bounds");
+                throw runtime_error("OepVm: x86 htab digest patch out of bounds");
             return out;
         }
     };

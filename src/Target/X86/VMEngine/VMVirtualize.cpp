@@ -3041,7 +3041,7 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
         a.mov(x86::dl, x86::al); // cc
         emit_eval_cc_to_al();
         {
-            asmjit::Label take32 = a.newLabel(), store32 = a.newLabel();
+            asmjit::Label take32 = a.newLabel();
             a.test(x86::al, x86::al);
             a.jnz(take32);
             a.mov(x86::r15d, x86::dword_ptr(x86::r14, x86::rcx, 3));

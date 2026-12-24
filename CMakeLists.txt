@@ -106,8 +106,6 @@ else()
     find_package(Threads REQUIRED)
     target_compile_options(ent8_lib PUBLIC
         -Wall
-        -Wno-unused-parameter
-        -Wno-missing-field-initializers
     )
 endif()
 

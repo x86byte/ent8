@@ -22,6 +22,8 @@ For full technical details, see [doc/features.md](doc/features.md).
 
 ## Building
 
+### Windows
+
 Requirements: Windows 10/11 x64, Visual Studio 2022 or newer (MSVC C++20), CMake 3.20 or newer.
 
 ```sh
@@ -32,6 +34,37 @@ cmake --build build --config Release --parallel
 ```
 
 All dependencies (`Zydis`, `Zycore`, `AsmJit`, `raw_pdb`) are fetched automatically via CMake FetchContent. The compiled binary is written to `build\bin\Release\ent8.exe`.
+
+### Linux
+
+Requirements: Linux x86-64, GCC 12+ or Clang 15+ (C++20), CMake 3.20 or newer, Ninja (or Make), and Git.
+
+```sh
+git clone https://github.com/x86byte/ent8.git
+cd ent8
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+```
+
+The compiled binary is written to `build/bin/ent8`. Prebuilt Linux x86-64 binaries are also attached to the GitHub release page (`ent8-1.0.0-linux-x86_64.tar.gz`, dynamically linked against glibc 2.43; build from source on older distributions).
+
+On Linux, `ent8` protects Windows PE x64 and x86 binaries cross-platform (producing `.ent8.exe`, `.ent8.dll`, or `.ent8.sys` outputs):
+
+```sh
+./build/bin/ent8 target.exe
+./build/bin/ent8 --profile balanced -o out.ent8.exe target.exe
+```
+
+Note: Linux host builds skip live `GetModuleHandleA` export verification for x64 IAT hiding and conservatively leave x64 IAT entries visible (x86 import hiding works normally).
+
+Optional CLI flags:
+
+- `-o, --output <path>`: write protected PE to `<path>`
+- `--profile <mode>`: `light`, `balanced` (default), or `max`
+- `--include-fn <substr>` / `--exclude-fn <substr>`: filter functions by substring (repeatable)
+- `--watermark`: use `.ent80`/`.ent81`/`.ent82` section names instead of randomized per-build names
+- `-v, --version` / `-h, --help`: version and usage info
 
 ## Usage
 

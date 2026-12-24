@@ -103,8 +103,14 @@ static vector<uint8_t> gadget_jcc_overlap() {
     auto [c1, c2] = pick_jcc_pair();
     const auto& r = rogues[ent8_rand32() % ARRAY_SIZE(rogues)];
     uint8_t L = (uint8_t)r.size();
-    vector<uint8_t> out = {c1, (uint8_t)(2 + L), c2, L};
-    out.insert(out.end(), r.begin(), r.end());
+    vector<uint8_t> out;
+    out.reserve(4u + r.size());
+    out.push_back(c1);
+    out.push_back(static_cast<uint8_t>(2 + L));
+    out.push_back(c2);
+    out.push_back(L);
+    for (uint8_t b : r)
+        out.push_back(b);
     return out;
 }
 

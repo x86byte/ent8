@@ -447,7 +447,6 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             const uint32_t rd_end = (sec_rdata->VirtualAddress < buf_sz)
                                         ? (uint32_t)min<uint64_t>(buf_sz, (uint64_t)rd_start + rd_span)
                                         : 0u;
-            const uint64_t fb = (uint64_t)pe->buffer()->data();
             const uint64_t img_base = opt->ImageBase;
 
             // Build protected interval list in .rdata so PE directories, .xdata unwind tables,
@@ -1730,15 +1729,6 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.ud2();
         a.bind(ngf_ok);
 
-        // Runtime ntdll ProcessDebugPort (class 7) & Hardware Breakpoint (Dr0..Dr3) check
-        const uint32_t h_nt_qip = keyed_hash_cstr("NtQueryInformationProcess");
-        const uint32_t h_nt_gct = keyed_hash_cstr("NtGetContextThread");
-        const int32_t off_cflags = (int32_t)offsetof(CONTEXT, ContextFlags);
-        const int32_t off_dr0 = (int32_t)offsetof(CONTEXT, Dr0);
-        const int32_t off_dr1 = (int32_t)offsetof(CONTEXT, Dr1);
-        const int32_t off_dr2 = (int32_t)offsetof(CONTEXT, Dr2);
-        const int32_t off_dr3 = (int32_t)offsetof(CONTEXT, Dr3);
-
         // Helper inline walker over PEB -> Ldr -> InMemoryOrderModuleList matching ntdll.dll by hash
         const uint32_t h_ntdll = keyed_hash_cstr("ntdll.dll");
         asmjit::Label nt_after = a.newLabel();
@@ -1966,7 +1956,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     }
     // Compute live PE structural digest (hdr_hash -> r12d) matching compile-time real_hdr_hash
     {
-        asmjit::Label d1_done = a.newLabel(), d3_done = a.newLabel(), sec_lp = a.newLabel();
+        asmjit::Label sec_lp = a.newLabel();
         auto mix_r32 = [&](const x86::Gp& r32) {
             a.xor_(x86::eax, r32);
             a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);

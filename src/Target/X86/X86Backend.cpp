@@ -614,7 +614,6 @@ namespace {
 void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
                          bool patch_ep) {
     auto* opt = pe->opt_hdr32();
-    auto* fh = pe->file_hdr();
     uint8_t* buf = pe->buffer()->data();
     const uint32_t buf_sz = (uint32_t)pe->buffer()->size();
     const uint32_t img_base32 = opt->ImageBase;

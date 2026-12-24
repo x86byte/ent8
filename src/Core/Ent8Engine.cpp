@@ -3471,16 +3471,13 @@ bool obfuscator::transform_to_cmov(vector<obfuscator::function_t>::iterator& fun
         return false;
     if (!OBF_GATE(10))
         return false;
-    auto dead_list = RegSet();
-    bool instr_uses_r11 = false, instr_uses_r10 = false;
+    bool instr_uses_r11 = false;
     for (uint32_t i = 0; i < instr_iter->zyinstr->info.operand_count; ++i) {
         auto& op = instr_iter->zyinstr->operands[i];
         if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
             auto big = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op.reg.value);
             if (big == ZYDIS_REGISTER_R11)
                 instr_uses_r11 = true;
-            if (big == ZYDIS_REGISTER_R10)
-                instr_uses_r10 = true;
         }
     }
     ZydisRegister dest = instr_uses_r11 ? ZYDIS_REGISTER_R10 : ZYDIS_REGISTER_R11;

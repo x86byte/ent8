@@ -1274,7 +1274,6 @@ bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func
                     func->instructions[i] = move(nop_ins);
 
                     thunk.front().inst_id = call_id;
-                    const size_t tlen = thunk.size();
                     func->instructions.erase(func->instructions.begin() + (ptrdiff_t)call_idx);
                     func->instructions.insert(func->instructions.begin() + (ptrdiff_t)call_idx,
                                               make_move_iterator(thunk.begin()), make_move_iterator(thunk.end()));

@@ -23,6 +23,11 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
+#ifndef _WIN32
+#include <cerrno>
+#include <cstdio>
+#include <unistd.h>
+#endif
 
 using namespace std;
 
@@ -680,8 +685,12 @@ void PeFile::save(const string& out_path, PIMAGE_SECTION_HEADER new_section, uin
     if (size_of_image() > buf_.size())
         throw runtime_error("PeFile::save: SizeOfImage exceeds backing image buffer");
     const filesystem::path out_fpath = ent8_path_from_utf8(out_path);
+#ifdef _WIN32
     const filesystem::path tmp_fpath =
         out_fpath.wstring() + L".ent8_tmp_" + to_wstring(GetCurrentProcessId()) + L".tmp";
+#else
+    const filesystem::path tmp_fpath = out_fpath.string() + ".ent8_tmp_" + to_string(getpid()) + ".tmp";
+#endif
     {
         ofstream ofs(tmp_fpath, ios::binary | ios::trunc);
         if (!ofs)
@@ -701,10 +710,19 @@ void PeFile::save(const string& out_path, PIMAGE_SECTION_HEADER new_section, uin
             throw runtime_error("PeFile::save: close failed");
         }
     }
+#ifdef _WIN32
     if (!MoveFileExW(tmp_fpath.c_str(), out_fpath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const DWORD err = GetLastError();
         error_code ec;
         filesystem::remove(tmp_fpath, ec);
         throw runtime_error("PeFile::save: atomic rename failed (err=" + to_string(err) + ")");
     }
+#else
+    if (rename(tmp_fpath.c_str(), out_fpath.c_str()) != 0) {
+        const int err = errno;
+        error_code ec;
+        filesystem::remove(tmp_fpath, ec);
+        throw runtime_error("PeFile::save: atomic rename failed (errno=" + to_string(err) + ")");
+    }
+#endif
 }

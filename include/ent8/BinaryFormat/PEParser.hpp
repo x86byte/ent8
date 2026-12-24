@@ -21,10 +21,11 @@
 #include <vector>
 #include <utility>
 #include <cstdint>
-#include <Windows.h>
+#include "ent8/BinaryFormat/WinDefs.hpp"
 
 using namespace std;
 
+#ifdef _WIN32
 inline wstring ent8_utf8_to_wide(const string& s) {
     if (s.empty())
         return {};
@@ -51,6 +52,64 @@ inline string ent8_wide_to_utf8(const wstring& ws) {
 inline filesystem::path ent8_path_from_utf8(const string& s) {
     return filesystem::path(ent8_utf8_to_wide(s));
 }
+#else
+inline wstring ent8_utf8_to_wide(const string& s) {
+    wstring out;
+    out.reserve(s.size());
+    size_t i = 0;
+    while (i < s.size()) {
+        const uint8_t b0 = static_cast<uint8_t>(s[i]);
+        uint32_t cp = 0xFFFDu;
+        if (b0 < 0x80u) {
+            cp = b0;
+            i += 1;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+            cp = ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
+            i += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+            cp = ((b0 & 0x0Fu) << 12) | ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) |
+                 (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
+            i += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+            cp = ((b0 & 0x07u) << 18) | ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) |
+                 ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) | (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
+            i += 4;
+        } else {
+            i += 1;
+        }
+        out.push_back(static_cast<wchar_t>(cp));
+    }
+    return out;
+}
+
+inline string ent8_wide_to_utf8(const wstring& ws) {
+    string out;
+    out.reserve(ws.size());
+    for (wchar_t wc : ws) {
+        const uint32_t cp = static_cast<uint32_t>(wc);
+        if (cp < 0x80u) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0x10FFFFu) {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return out;
+}
+
+inline filesystem::path ent8_path_from_utf8(const string& s) {
+    return filesystem::path(s);
+}
+#endif
 
 enum class PeType { EXE, DLL, SYS, UNKNOWN };
 enum class PeArch { X64, X86, UNKNOWN };

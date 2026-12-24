@@ -37,9 +37,16 @@
 #define println(fmt, ...) printf(fmt "\n", ##__VA_ARGS__)
 
 #include <stdint.h>
+#ifdef _WIN32
 #include <intrin.h>
 #include <Windows.h>
 #include <bcrypt.h>
+#else
+#include "ent8/BinaryFormat/WinDefs.hpp"
+#include <fcntl.h>
+#include <sys/random.h>
+#include <unistd.h>
+#endif
 
 static inline uint64_t ent8_splitmix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
@@ -64,9 +71,21 @@ static inline bool ent8_is_deterministic() {
 
 static inline uint64_t ent8_os_seed64() {
     uint64_t v = 0;
+#ifdef _WIN32
     if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&v), sizeof(v), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 &&
         v != 0)
         return v;
+#else
+    if (getrandom(&v, sizeof(v), 0) == static_cast<ssize_t>(sizeof(v)) && v != 0)
+        return v;
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd >= 0) {
+        const ssize_t n = read(fd, &v, sizeof(v));
+        close(fd);
+        if (n == static_cast<ssize_t>(sizeof(v)) && v != 0)
+            return v;
+    }
+#endif
     return __rdtsc() ^ (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&v)) * 0xD6E8FEB86659FD93ULL);
 }
 

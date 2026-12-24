@@ -23,7 +23,11 @@
 #include <asmjit/x86.h>
 #include <cstdint>
 #include <cstring>
+#ifdef _WIN32
 #include <intrin.h>
+#else
+#include "ent8/BinaryFormat/WinDefs.hpp"
+#endif
 #include <stdexcept>
 #include <vector>
 

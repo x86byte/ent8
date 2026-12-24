@@ -20,11 +20,17 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#ifdef _WIN32
 #include <intrin.h>
+#endif
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifdef _WIN32
 #include <Windows.h>
+#else
+#include "ent8/BinaryFormat/WinDefs.hpp"
+#endif
 
 using namespace std;
 

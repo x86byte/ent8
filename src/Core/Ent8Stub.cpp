@@ -20,11 +20,15 @@
 #include "ent8/Support/Ent8Macros.hpp"
 #include <algorithm>
 #include <cstring>
+#ifdef _WIN32
 #include <intrin.h>
+#include <Windows.h>
+#else
+#include "ent8/BinaryFormat/WinDefs.hpp"
+#endif
 #include <set>
 #include <stdexcept>
 #include <vector>
-#include <Windows.h>
 
 using namespace std;
 
@@ -162,6 +166,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     // Helper: confirm an API exists as a non-forwarded export in kernel32/kernelbase/ntdll
     // so the runtime PEB export walker can always resolve it safely without forwarder parsing.
     auto is_non_forwarded_core_export = [](const char* api_name) -> bool {
+#ifdef _WIN32
         static const char* const kCoreMods[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll"};
         for (const char* mname : kCoreMods) {
             HMODULE hm = GetModuleHandleA(mname);
@@ -192,6 +197,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 }
             }
         }
+#else
+        (void)api_name;
+#endif
         return false;
     };
     uint32_t total_imp_count = 0u;

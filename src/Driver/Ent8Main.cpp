@@ -26,7 +26,13 @@
 #include <cstdarg>
 #include <chrono>
 #include <stdexcept>
+#ifdef _WIN32
 #include <Windows.h>
+#else
+#include "ent8/BinaryFormat/WinDefs.hpp"
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include "ent8/Support/Ent8Macros.hpp"
 
 using namespace std;
@@ -44,6 +50,7 @@ static void log_open(const fs::path& target_path) {
     auto now = chrono::system_clock::now();
     auto tt = chrono::system_clock::to_time_t(now);
     struct tm tm_buf{};
+#ifdef _WIN32
     localtime_s(&tm_buf, &tt);
     wstring stem = target_path.stem().wstring();
     if (stem.empty())
@@ -58,6 +65,20 @@ static void log_open(const fs::path& target_path) {
         const string log_utf8 = ent8_wide_to_utf8(filename);
         println(MSG_INFO "Log file: %s", log_utf8.c_str());
     }
+#else
+    localtime_r(&tt, &tm_buf);
+    string stem = target_path.stem().string();
+    if (stem.empty())
+        stem = "target";
+    char filename[512]{};
+    snprintf(filename, sizeof(filename), "LOGS/%.180s_%04d%02d%02d_%02d%02d%02d.log", stem.c_str(),
+             tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday, tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+    FILE* fp = fopen(filename, "w");
+    if (fp) {
+        g_logfile = fp;
+        println(MSG_INFO "Log file: %s", filename);
+    }
+#endif
 }
 
 static void log_close() {
@@ -104,6 +125,7 @@ static bool probe_output_writable(const fs::path& out_path, string& err_out) {
         return false;
     }
     if (fs::exists(out_path, ec) && !ec) {
+#ifdef _WIN32
         HANDLE h = CreateFileW(out_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
@@ -111,8 +133,15 @@ static bool probe_output_writable(const fs::path& out_path, string& err_out) {
             return false;
         }
         CloseHandle(h);
+#else
+        if (access(out_path.c_str(), W_OK) != 0) {
+            err_out = "Output path is not writable: " + out_path.string();
+            return false;
+        }
+#endif
         return true;
     }
+#ifdef _WIN32
     const wstring probe_name =
         out_path.filename().wstring() + L".ent8_probe_" + to_wstring(GetCurrentProcessId()) + L".tmp";
     const fs::path probe_path = parent / probe_name;
@@ -123,6 +152,16 @@ static bool probe_output_writable(const fs::path& out_path, string& err_out) {
         return false;
     }
     CloseHandle(h);
+#else
+    const fs::path probe_path = parent / (out_path.filename().string() + ".ent8_probe_" + to_string(getpid()) + ".tmp");
+    const int fd = open(probe_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        err_out = "Output directory is not writable: " + parent.string();
+        return false;
+    }
+    close(fd);
+    unlink(probe_path.c_str());
+#endif
     return true;
 }
 
@@ -150,8 +189,12 @@ static const char* pe_arch_str(PeArch a) {
     }
 }
 
+#ifdef _WIN32
 int wmain(int argc, wchar_t* argv[]) {
     SetConsoleOutputCP(CP_UTF8);
+#else
+int main(int argc, char* argv[]) {
+#endif
     println("=================================================================");
     println("  ent8 - Bin2Bin Windows Software Protection v%s", kEnt8Version);
     println("");
@@ -167,8 +210,13 @@ int wmain(int argc, wchar_t* argv[]) {
     obfuscator::ProtectionConfig prot_cfg{};
     string profile_name = "balanced";
     for (int i = 1; i < argc; ++i) {
-        const wstring warg = argv[i];
-        const string arg = ent8_wide_to_utf8(warg);
+#ifdef _WIN32
+        const string arg = ent8_wide_to_utf8(argv[i]);
+        auto next_arg = [&]() -> string { return ent8_wide_to_utf8(argv[++i]); };
+#else
+        const string arg = argv[i];
+        auto next_arg = [&]() -> string { return argv[++i]; };
+#endif
         if (arg == "-h" || arg == "--help") {
             print_usage();
             return 0;
@@ -182,7 +230,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 println(MSG_ERR_FATAL "Missing path after %s", arg.c_str());
                 return 1;
             }
-            output_path_override = ent8_wide_to_utf8(argv[++i]);
+            output_path_override = next_arg();
             continue;
         }
         if (arg == "--profile") {
@@ -190,7 +238,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 println(MSG_ERR_FATAL "Missing mode after --profile");
                 return 1;
             }
-            profile_name = ent8_wide_to_utf8(argv[++i]);
+            profile_name = next_arg();
             if (profile_name == "light") {
                 prot_cfg.profile = obfuscator::ProtectionProfile::Light;
             } else if (profile_name == "balanced") {
@@ -209,7 +257,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 println(MSG_ERR_FATAL "Missing pattern after --include-fn");
                 return 1;
             }
-            prot_cfg.include_functions.push_back(ent8_wide_to_utf8(argv[++i]));
+            prot_cfg.include_functions.push_back(next_arg());
             continue;
         }
         if (arg == "--exclude-fn") {
@@ -217,7 +265,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 println(MSG_ERR_FATAL "Missing pattern after --exclude-fn");
                 return 1;
             }
-            prot_cfg.exclude_functions.push_back(ent8_wide_to_utf8(argv[++i]));
+            prot_cfg.exclude_functions.push_back(next_arg());
             continue;
         }
         if (arg == "--watermark") {

@@ -62,6 +62,9 @@ class MainWindow : public QMainWindow {
     void addSelectedFnToInclude();
     void addSelectedFnToExclude();
     void clearFunctionFilters();
+    void syncProfileFromToolbar(int index);
+    void syncProfileFromOptions(int index);
+    void refreshAppliedLayers();
     void showAboutDialog();
     void showLicenseDialog();
 
@@ -92,8 +95,11 @@ class MainWindow : public QMainWindow {
     QStackedWidget* rootStack_ = nullptr;
     QListWidget* recentList_ = nullptr;
     QListWidget* navList_ = nullptr;
+    QTreeWidget* sideLayers_ = nullptr;
+    QLabel* sideProfileLbl_ = nullptr;
     QStackedWidget* viewStack_ = nullptr;
 
+    QComboBox* tbProfileBox_ = nullptr;
     QLabel* headerBadge_ = nullptr;
     QLabel* statusState_ = nullptr;
     QLabel* statusMeta_ = nullptr;

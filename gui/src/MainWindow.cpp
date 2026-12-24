@@ -18,6 +18,7 @@
 #include "MainWindow.hpp"
 
 #include <QAction>
+#include <QColor>
 #include <QComboBox>
 #include <QCoreApplication>
 #include <QDesktopServices>
@@ -35,7 +36,6 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
-#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
@@ -49,6 +49,7 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStatusBar>
@@ -62,6 +63,13 @@
 using namespace std;
 
 namespace {
+
+    struct LayerSpec {
+        QString name;
+        QString state;
+        QColor stateColor;
+        QString detail;
+    };
 
     QString fmtBytes(uint64_t bytes) {
         if (bytes >= 1024ULL * 1024ULL)
@@ -86,6 +94,58 @@ namespace {
         valueOut->setObjectName("statValue");
         valueOut->setTextInteractionFlags(Qt::TextSelectableByMouse);
         return lbl;
+    }
+
+    vector<LayerSpec> buildLayerSpecs(const QString& profile, const PeReport& rep) {
+        const bool isLight = (profile == "light");
+        const bool isMax = (profile == "max");
+        const QColor cOn("#6A9955");
+        const QColor cOff("#808080");
+        const QColor cWarn("#CCA700");
+
+        QString wipeState = "ON";
+        QColor wipeColor = cOn;
+        QString wipeDetail = "All 25 secret slots wiped after entry";
+        if (rep.valid && rep.isDll) {
+            wipeState = "KEEP";
+            wipeColor = cWarn;
+            wipeDetail = "DLL preserves runtime slots for re-entry";
+        } else if (rep.valid && rep.hasTlsCallbacks) {
+            wipeState = "PART";
+            wipeColor = cWarn;
+            wipeDetail = "TLS EXE wipes EP shares; keeps runtime state";
+        }
+
+        const QString sigState = (rep.valid && rep.hasSignature) ? "STRIP" : "NONE";
+        const QColor sigColor = (rep.valid && rep.hasSignature) ? cWarn : cOff;
+        const QString sigDetail = (rep.valid && rep.hasSignature) ? "Existing Authenticode removed; re-sign after build"
+                                                                  : "Target has no Authenticode signature";
+
+        const QString mbDetail =
+            isLight ? "Disabled in light profile"
+                    : (isMax ? "Intra-VM CFG lifting (<400 insns)" : "Intra-VM CFG lifting (<260 insns)");
+        const QString cffDetail =
+            isLight ? "Disabled in light profile" : "Control-flow flattening on eligible functions";
+        const QString loopDetail =
+            isMax ? "Loop-bearing functions included (max profile)" : "Hot loops skipped to preserve runtime speed";
+
+        return {
+            {"Anti-Tamper", "ON", cOn, "Seals DOS/NT/section headers, .text, .rdata, stub tail, 64/64 .ent80"},
+            {"OEP VM", "ON", cOn, "3-stage OepVm, non-invertible ARX code mask, blinded return RVA"},
+            {"CET Transfer", "ON", cOn, "Randomized indirect register transfer (rax / r10 / r11)"},
+            {"Secret Wipe", wipeState, wipeColor, wipeDetail},
+            {"Anti-Analysis", "ON", cOn, "Internal PEB, NtGlobalFlag, live RFLAGS.TF, RDTSC checks"},
+            {"Trampolines", "ON", cOn, "Shuffled encrypted indirect FF 25 jump tables"},
+            {"String Encrypt", "ON", cOn, "Eager and lazy string encryption with CSPRNG keys"},
+            {"Import Hiding", "ON", cOn, "Custom resolver hides sensitive IAT entries"},
+            {"Multi-Block VM", isLight ? "OFF" : "ON", isLight ? cOff : cOn, mbDetail},
+            {"Flow Flatten", isLight ? "OFF" : "ON", isLight ? cOff : cOn, cffDetail},
+            {"Hot Loops", isMax ? "ON" : "SKIP", isMax ? cOn : cWarn, loopDetail},
+            {"Debug Strip", "ON", cOn, "Removes CodeView/PDB path; preserves CET metadata"},
+            {"Authenticode", sigState, sigColor, sigDetail},
+            {"Sections", "ON", cOn, ".ent80 / .ent81 / .ent82 with randomized slack"},
+            {"Random / I/O", "ON", cOn, "BCryptGenRandom seed, atomic save, self-overwrite refusal"},
+        };
     }
 
     const char* kOwnershipNotice = "ent8 Software Protection v1.0.0\n"
@@ -114,7 +174,7 @@ namespace {
 MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     setWindowTitle("ent8 v1.0.0");
     setWindowIcon(QIcon(":/ent8.png"));
-    resize(1180, 760);
+    resize(1220, 760);
     setMinimumSize(940, 620);
     setAcceptDrops(true);
 
@@ -141,69 +201,94 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(proc_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, &MainWindow::handleFinished);
 
     refreshRecentFiles();
+    refreshAppliedLayers();
     setRunning(false);
 }
 
 void MainWindow::applyTheme() {
     setStyleSheet(R"(
-        QMainWindow, QDialog { background: #101318; color: #E2E6ED; font-family: "Segoe UI", sans-serif; font-size: 13px; }
-        QMenuBar { background: #14181F; color: #D5DBE4; border-bottom: 1px solid #232934; padding: 2px 6px; }
-        QMenuBar::item:selected { background: #232A36; border-radius: 4px; }
-        QMenu { background: #171C24; color: #E2E6ED; border: 1px solid #2A313E; }
-        QMenu::item:selected { background: #2563EB; color: #FFFFFF; }
-        QToolBar { background: #14181F; border-bottom: 1px solid #232934; spacing: 8px; padding: 6px 10px; }
-        QToolButton { background: transparent; color: #D5DBE4; border: 1px solid transparent; border-radius: 5px; padding: 5px 10px; }
-        QToolButton:hover { background: #1F2530; border-color: #2E3645; }
-        QToolButton:disabled { color: #566070; }
-        QStatusBar { background: #14181F; color: #9BA5B4; border-top: 1px solid #232934; padding: 2px 8px; }
-        QLabel#statusMuted { color: #677282; padding-left: 16px; }
-        QFrame#welcomeCard { background: #161B22; border: 1px solid #262D38; border-radius: 10px; }
-        QLabel#welcomeTitle { color: #F1F5F9; font-size: 24px; font-weight: 600; }
-        QLabel#welcomeSub { color: #8A95A5; font-size: 13px; }
-        QFrame#dropZone { background: #12161C; border: 1px dashed #334054; border-radius: 8px; }
-        QLabel#sectionTitle { color: #94A3B8; font-size: 11px; font-weight: 600; letter-spacing: 0.8px; text-transform: uppercase; }
-        QListWidget#sidebar { background: #14181F; border: none; border-right: 1px solid #232934; padding: 8px; outline: 0; }
-        QListWidget#sidebar::item { color: #A8B2C1; padding: 9px 12px; border-radius: 6px; margin-bottom: 2px; }
-        QListWidget#sidebar::item:selected { background: #1D4ED8; color: #FFFFFF; font-weight: 500; }
-        QListWidget#sidebar::item:hover:!selected { background: #1D232D; color: #E2E6ED; }
+        * { border-radius: 0px; }
+        QMainWindow, QDialog { background: #1E1E1E; color: #D4D4D4; font-family: "Segoe UI", "Tahoma", sans-serif; font-size: 12px; }
+        QMenuBar { background: #2D2D30; color: #D4D4D4; border-bottom: 1px solid #3E3E42; padding: 1px 4px; }
+        QMenuBar::item { padding: 4px 8px; background: transparent; }
+        QMenuBar::item:selected { background: #3E3E42; }
+        QMenu { background: #252526; color: #D4D4D4; border: 1px solid #3E3E42; padding: 2px; }
+        QMenu::item { padding: 4px 20px 4px 12px; }
+        QMenu::item:selected { background: #094771; color: #FFFFFF; }
+        QMenu::separator { height: 1px; background: #3E3E42; margin: 3px 4px; }
+        QToolBar { background: #2D2D30; border-bottom: 1px solid #3E3E42; spacing: 4px; padding: 3px 6px; }
+        QToolBar::separator { width: 1px; background: #3E3E42; margin: 3px 4px; }
+        QStatusBar { background: #2D2D30; color: #CCCCCC; border-top: 1px solid #3E3E42; }
+        QStatusBar::item { border: none; }
+        QLabel#statusMuted { color: #969696; padding-left: 14px; padding-right: 4px; }
+        QFrame#welcomeBox { background: #252526; border: 1px solid #3E3E42; }
+        QFrame#welcomeHeader { background: #2D2D30; border-bottom: 1px solid #3E3E42; }
+        QFrame#welcomeFooter { background: #2D2D30; border-top: 1px solid #3E3E42; }
+        QLabel#welcomeTitle { color: #EEEEEE; font-size: 16px; font-weight: 600; }
+        QLabel#welcomeSub { color: #969696; font-size: 11px; }
+        QFrame#sidebar { background: #252526; border-right: 1px solid #3E3E42; }
+        QLabel#sideHeader { background: #2D2D30; color: #BBBBBB; font-size: 10px; font-weight: 600; padding: 5px 8px; border-bottom: 1px solid #3E3E42; border-top: 1px solid #3E3E42; }
+        QLabel#sideHeaderTop { background: #2D2D30; color: #BBBBBB; font-size: 10px; font-weight: 600; padding: 5px 8px; border-bottom: 1px solid #3E3E42; }
+        QLabel#sideFooter { background: #2D2D30; color: #969696; font-size: 11px; padding: 4px 8px; border-top: 1px solid #3E3E42; }
+        QListWidget#navList { background: #252526; border: none; outline: 0; }
+        QListWidget#navList::item { color: #CCCCCC; padding: 6px 12px; border-left: 2px solid transparent; border-bottom: 1px solid #2A2A2D; }
+        QListWidget#navList::item:selected { background: #094771; color: #FFFFFF; border-left: 2px solid #007ACC; }
+        QListWidget#navList::item:hover:!selected { background: #2A2D2E; color: #FFFFFF; }
+        QTreeWidget#sideLayers { background: #252526; border: none; outline: 0; font-size: 11px; }
+        QTreeWidget#sideLayers::item { padding: 3px 4px; border-bottom: 1px solid #2A2A2D; }
+        QTreeWidget#sideLayers::item:selected { background: #094771; color: #FFFFFF; }
+        QTreeWidget#sideLayers::item:hover:!selected { background: #2A2D2E; }
         QListWidget, QTableWidget, QTreeWidget, QPlainTextEdit {
-            background: #14181F; color: #DCE2EA; border: 1px solid #252C37; border-radius: 6px;
-            gridline-color: #202630; selection-background-color: #1E3A8A; selection-color: #FFFFFF;
+            background: #1E1E1E; color: #D4D4D4; border: 1px solid #3E3E42;
+            gridline-color: #2D2D30; selection-background-color: #094771; selection-color: #FFFFFF;
         }
         QHeaderView::section {
-            background: #1A2029; color: #9BA5B4; border: none; border-bottom: 1px solid #262D38;
-            border-right: 1px solid #202630; padding: 6px 8px; font-weight: 600; font-size: 12px;
+            background: #2D2D30; color: #CCCCCC; border: none; border-bottom: 1px solid #3E3E42;
+            border-right: 1px solid #3E3E42; padding: 4px 6px; font-weight: 600; font-size: 11px;
         }
         QLineEdit, QComboBox {
-            background: #11151B; color: #E6EBF2; border: 1px solid #2A3240; border-radius: 5px;
-            padding: 6px 9px; selection-background-color: #2563EB;
+            background: #1A1A1A; color: #D4D4D4; border: 1px solid #3E3E42;
+            padding: 4px 6px; selection-background-color: #094771;
         }
-        QLineEdit:focus, QComboBox:focus { border-color: #3B82F6; }
-        QComboBox::drop-down { border: none; width: 22px; }
-        QComboBox QAbstractItemView { background: #171C24; color: #E2E6ED; border: 1px solid #2A3240; selection-background-color: #2563EB; }
+        QLineEdit:focus, QComboBox:focus { border-color: #007ACC; }
+        QComboBox::drop-down { border-left: 1px solid #3E3E42; width: 18px; background: #2D2D30; }
+        QComboBox QAbstractItemView { background: #252526; color: #D4D4D4; border: 1px solid #3E3E42; selection-background-color: #094771; }
         QPushButton {
-            background: #1F2631; color: #E2E6ED; border: 1px solid #2F3847; border-radius: 5px;
-            padding: 6px 14px; font-weight: 500;
+            background: #333337; color: #E0E0E0; border: 1px solid #4A4A4F;
+            padding: 4px 12px;
         }
-        QPushButton:hover { background: #27303E; border-color: #3E495C; }
-        QPushButton:disabled { color: #566070; background: #161A21; border-color: #222832; }
-        QPushButton#primaryBtn { background: #2563EB; border-color: #3B82F6; color: #FFFFFF; font-weight: 600; }
-        QPushButton#primaryBtn:hover { background: #1D4ED8; }
-        QPushButton#primaryBtn:disabled { background: #1E293B; border-color: #2A3444; color: #64748B; }
-        QPushButton#dangerBtn { background: #7F1D1D; border-color: #991B1B; color: #FEE2E2; }
-        QPushButton#dangerBtn:hover { background: #991B1B; }
+        QPushButton:hover { background: #3E3E42; border-color: #606066; }
+        QPushButton:pressed { background: #094771; border-color: #007ACC; }
+        QPushButton:disabled { color: #6E6E6E; background: #252526; border-color: #36363A; }
+        QPushButton#primaryBtn { background: #0E639C; border-color: #1177BB; color: #FFFFFF; font-weight: 600; }
+        QPushButton#primaryBtn:hover { background: #1177BB; }
+        QPushButton#primaryBtn:disabled { background: #2D2D30; border-color: #3E3E42; color: #6E6E6E; }
+        QPushButton#dangerBtn { background: #5A1D1D; border-color: #822929; color: #F2DEDE; }
+        QPushButton#dangerBtn:hover { background: #742323; }
+        QPushButton#dangerBtn:disabled { background: #252526; border-color: #36363A; color: #6E6E6E; }
         QGroupBox {
-            border: 1px solid #252C37; border-radius: 8px; margin-top: 10px; padding: 12px 12px 10px 12px;
-            background: #161B22; font-weight: 600; color: #CBD5E1;
+            border: 1px solid #3E3E42; margin-top: 12px; padding: 10px 8px 8px 8px;
+            background: #252526; font-weight: 600; color: #CCCCCC;
         }
-        QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; }
-        QLabel#statCaption { color: #7C8798; font-size: 11px; font-weight: 600; }
-        QLabel#statValue { color: #F1F5F9; font-size: 14px; font-weight: 500; }
-        QLabel#langBadge { background: #172554; color: #93C5FD; border: 1px solid #1E40AF; border-radius: 5px; padding: 4px 10px; font-weight: 600; }
-        QLabel#headerBadge { background: #1B222C; color: #CBD5E1; border: 1px solid #2B3442; border-radius: 5px; padding: 4px 10px; font-size: 12px; }
-        QLabel#warnBanner { background: #3B2806; color: #FCD34D; border: 1px solid #854D0E; border-radius: 6px; padding: 7px 10px; }
-        QPlainTextEdit { font-family: "Consolas", "Cascadia Mono", monospace; font-size: 12px; }
-        QSplitter::handle { background: #232934; }
+        QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; }
+        QLabel#statCaption { color: #969696; font-size: 10px; font-weight: 600; }
+        QLabel#statValue { color: #EAEAEA; font-size: 12px; font-family: "Consolas", "Courier New", monospace; }
+        QLabel#langBadge { background: #1E3A52; color: #9CDCFE; border: 1px solid #2D5D82; padding: 3px 8px; font-weight: 600; font-family: "Consolas", "Courier New", monospace; }
+        QLabel#headerBadge { background: #1E1E1E; color: #CCCCCC; border: 1px solid #3E3E42; padding: 3px 8px; font-size: 11px; font-family: "Consolas", "Courier New", monospace; }
+        QLabel#warnBanner { background: #3A300D; color: #E2C062; border: 1px solid #6E5A1A; padding: 5px 8px; }
+        QPlainTextEdit { background: #1A1A1A; font-family: "Consolas", "Courier New", monospace; font-size: 11px; }
+        QToolTip { background: #252526; color: #D4D4D4; border: 1px solid #4A4A4F; padding: 3px 5px; }
+        QSplitter::handle { background: #3E3E42; }
+        QSplitter::handle:horizontal { width: 1px; }
+        QSplitter::handle:vertical { height: 1px; }
+        QScrollBar:vertical { background: #1E1E1E; width: 12px; border-left: 1px solid #3E3E42; }
+        QScrollBar::handle:vertical { background: #424242; min-height: 20px; border: 1px solid #3E3E42; }
+        QScrollBar::handle:vertical:hover { background: #4F4F4F; }
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0px; }
+        QScrollBar:horizontal { background: #1E1E1E; height: 12px; border-top: 1px solid #3E3E42; }
+        QScrollBar::handle:horizontal { background: #424242; min-width: 20px; border: 1px solid #3E3E42; }
+        QScrollBar::handle:horizontal:hover { background: #4F4F4F; }
+        QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0px; }
     )");
 }
 
@@ -264,6 +349,19 @@ void MainWindow::buildToolbar() {
 
     tb->addSeparator();
 
+    auto* profLbl = new QLabel(" Profile:", tb);
+    profLbl->setStyleSheet("color: #CCCCCC;");
+    tb->addWidget(profLbl);
+    tbProfileBox_ = new QComboBox(tb);
+    tbProfileBox_->addItem("balanced", "balanced");
+    tbProfileBox_->addItem("light", "light");
+    tbProfileBox_->addItem("max", "max");
+    tbProfileBox_->setFixedWidth(100);
+    connect(tbProfileBox_, qOverload<int>(&QComboBox::currentIndexChanged), this, &MainWindow::syncProfileFromToolbar);
+    tb->addWidget(tbProfileBox_);
+
+    tb->addSeparator();
+
     protectBtn_ = new QPushButton("Protect", tb);
     protectBtn_->setObjectName("primaryBtn");
     protectBtn_->setEnabled(false);
@@ -290,53 +388,42 @@ QWidget* MainWindow::buildWelcomePage() {
     auto* outer = new QVBoxLayout(page);
     outer->addStretch(1);
 
-    auto* card = new QFrame(page);
-    card->setObjectName("welcomeCard");
-    card->setMaximumWidth(720);
-    card->setMinimumWidth(620);
-    auto* cardLayout = new QVBoxLayout(card);
-    cardLayout->setContentsMargins(28, 28, 28, 24);
-    cardLayout->setSpacing(18);
+    auto* box = new QFrame(page);
+    box->setObjectName("welcomeBox");
+    box->setFixedWidth(640);
+    auto* boxLay = new QVBoxLayout(box);
+    boxLay->setContentsMargins(0, 0, 0, 0);
+    boxLay->setSpacing(0);
 
-    auto* headRow = new QHBoxLayout();
-    auto* logoLbl = new QLabel(card);
-    logoLbl->setPixmap(QPixmap(":/ent8.png").scaled(72, 72, Qt::KeepAspectRatio, Qt::SmoothTransformation));
-    headRow->addWidget(logoLbl);
-    headRow->addSpacing(14);
+    auto* hdr = new QFrame(box);
+    hdr->setObjectName("welcomeHeader");
+    auto* hdrLay = new QHBoxLayout(hdr);
+    hdrLay->setContentsMargins(16, 12, 16, 12);
+    auto* logoLbl = new QLabel(hdr);
+    logoLbl->setPixmap(QPixmap(":/ent8.png").scaled(44, 44, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    hdrLay->addWidget(logoLbl);
+    hdrLay->addSpacing(10);
     auto* titleCol = new QVBoxLayout();
-    auto* title = new QLabel("ent8 Software Protection", card);
+    titleCol->setSpacing(2);
+    auto* title = new QLabel("ent8 Software Protection v1.0.0", hdr);
     title->setObjectName("welcomeTitle");
-    auto* sub = new QLabel("v1.0.0  |  Bin2Bin PE x64 / x86 Protector  |  Copyright (c) 2026 x86byte", card);
+    auto* sub = new QLabel("Windows PE x64 / x86 Protector  |  Copyright (c) 2026 x86byte", hdr);
     sub->setObjectName("welcomeSub");
     titleCol->addWidget(title);
     titleCol->addWidget(sub);
-    headRow->addLayout(titleCol, 1);
-    cardLayout->addLayout(headRow);
-
-    auto* drop = new QFrame(card);
-    drop->setObjectName("dropZone");
-    auto* dropLayout = new QVBoxLayout(drop);
-    dropLayout->setContentsMargins(20, 22, 20, 22);
-    auto* dropText = new QLabel("Drop a PE binary (.exe, .dll, .sys) here to inspect and protect", drop);
-    dropText->setAlignment(Qt::AlignCenter);
-    dropText->setObjectName("welcomeSub");
-    auto* dropBtn = new QPushButton("Open Binary...", drop);
-    dropBtn->setObjectName("primaryBtn");
-    dropBtn->setFixedWidth(180);
-    connect(dropBtn, &QPushButton::clicked, this, &MainWindow::openBinaryDialog);
-    dropLayout->addWidget(dropText);
-    dropLayout->addSpacing(6);
-    dropLayout->addWidget(dropBtn, 0, Qt::AlignCenter);
-    cardLayout->addWidget(drop);
+    hdrLay->addLayout(titleCol, 1);
+    boxLay->addWidget(hdr);
 
     auto* body = new QHBoxLayout();
-    body->setSpacing(20);
+    body->setContentsMargins(16, 14, 16, 14);
+    body->setSpacing(16);
 
     auto* recentCol = new QVBoxLayout();
-    auto* recentTitle = new QLabel("RECENT FILES", card);
-    recentTitle->setObjectName("sectionTitle");
-    recentList_ = new QListWidget(card);
-    recentList_->setMaximumHeight(150);
+    recentCol->setSpacing(6);
+    auto* recentTitle = new QLabel("Recent Files", box);
+    recentTitle->setStyleSheet("color: #CCCCCC; font-weight: 600;");
+    recentList_ = new QListWidget(box);
+    recentList_->setFixedHeight(175);
     connect(recentList_, &QListWidget::itemDoubleClicked, this,
             [this](QListWidgetItem* item) { loadBinary(item->data(Qt::UserRole).toString()); });
     recentCol->addWidget(recentTitle);
@@ -344,23 +431,39 @@ QWidget* MainWindow::buildWelcomePage() {
     body->addLayout(recentCol, 3);
 
     auto* actionCol = new QVBoxLayout();
-    auto* actionTitle = new QLabel("QUICK START", card);
-    actionTitle->setObjectName("sectionTitle");
-    auto* bProj = new QPushButton("Open Project (.ent8proj)", card);
-    auto* bLic = new QPushButton("License & Ownership Notice", card);
-    auto* bAbout = new QPushButton("About ent8", card);
+    actionCol->setSpacing(6);
+    auto* actionTitle = new QLabel("Actions", box);
+    actionTitle->setStyleSheet("color: #CCCCCC; font-weight: 600;");
+    auto* bOpen = new QPushButton("Open Binary...", box);
+    bOpen->setObjectName("primaryBtn");
+    auto* bProj = new QPushButton("Open Project...", box);
+    auto* bLic = new QPushButton("License & Notice", box);
+    auto* bAbout = new QPushButton("About ent8", box);
+    connect(bOpen, &QPushButton::clicked, this, &MainWindow::openBinaryDialog);
     connect(bProj, &QPushButton::clicked, this, &MainWindow::openProjectDialog);
     connect(bLic, &QPushButton::clicked, this, &MainWindow::showLicenseDialog);
     connect(bAbout, &QPushButton::clicked, this, &MainWindow::showAboutDialog);
     actionCol->addWidget(actionTitle);
+    actionCol->addWidget(bOpen);
     actionCol->addWidget(bProj);
     actionCol->addWidget(bLic);
     actionCol->addWidget(bAbout);
     actionCol->addStretch();
     body->addLayout(actionCol, 2);
 
-    cardLayout->addLayout(body);
-    outer->addWidget(card, 0, Qt::AlignCenter);
+    boxLay->addLayout(body);
+
+    auto* footer = new QFrame(box);
+    footer->setObjectName("welcomeFooter");
+    auto* footLay = new QHBoxLayout(footer);
+    footLay->setContentsMargins(16, 7, 16, 7);
+    auto* footLbl = new QLabel(
+        "Drag and drop a PE file (.exe, .dll, .sys) or project (.ent8proj) anywhere in this window.", footer);
+    footLbl->setObjectName("welcomeSub");
+    footLay->addWidget(footLbl);
+    boxLay->addWidget(footer);
+
+    outer->addWidget(box, 0, Qt::AlignCenter);
     outer->addStretch(1);
     return page;
 }
@@ -371,15 +474,61 @@ QWidget* MainWindow::buildWorkspacePage() {
     mainLayout->setContentsMargins(0, 0, 0, 0);
     mainLayout->setSpacing(0);
 
-    navList_ = new QListWidget(page);
-    navList_->setObjectName("sidebar");
-    navList_->setFixedWidth(180);
+    // Classic left sidebar: navigation + live protection layers summary
+    auto* sidebar = new QFrame(page);
+    sidebar->setObjectName("sidebar");
+    sidebar->setFixedWidth(232);
+    auto* sideLay = new QVBoxLayout(sidebar);
+    sideLay->setContentsMargins(0, 0, 0, 0);
+    sideLay->setSpacing(0);
+
+    auto* navHdr = new QLabel("PROJECT", sidebar);
+    navHdr->setObjectName("sideHeaderTop");
+    sideLay->addWidget(navHdr);
+
+    navList_ = new QListWidget(sidebar);
+    navList_->setObjectName("navList");
+    navList_->setFixedHeight(124);
     navList_->addItem("Overview");
     navList_->addItem("Functions");
     navList_->addItem("Options");
     navList_->addItem("Build Log");
     navList_->setCurrentRow(0);
-    mainLayout->addWidget(navList_);
+    sideLay->addWidget(navList_);
+
+    auto* layerHdr = new QLabel("APPLIED LAYERS", sidebar);
+    layerHdr->setObjectName("sideHeader");
+    sideLay->addWidget(layerHdr);
+
+    sideLayers_ = new QTreeWidget(sidebar);
+    sideLayers_->setObjectName("sideLayers");
+    sideLayers_->setHeaderHidden(true);
+    sideLayers_->setRootIsDecorated(false);
+    sideLayers_->setColumnCount(2);
+    sideLayers_->header()->setStretchLastSection(false);
+    sideLayers_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    sideLayers_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    connect(sideLayers_, &QTreeWidget::itemClicked, this, [this](QTreeWidgetItem* item) {
+        if (!item)
+            return;
+        navList_->setCurrentRow(2);
+        const QString key = item->text(0);
+        for (int i = 0; i < hardeningTree_->topLevelItemCount(); ++i) {
+            auto* row = hardeningTree_->topLevelItem(i);
+            if (row->text(0) == key) {
+                hardeningTree_->setCurrentItem(row);
+                hardeningTree_->scrollToItem(row);
+                break;
+            }
+        }
+    });
+    sideLay->addWidget(sideLayers_, 1);
+
+    sideProfileLbl_ = new QLabel("Profile: balanced", sidebar);
+    sideProfileLbl_->setObjectName("sideFooter");
+    sideLay->addWidget(sideProfileLbl_);
+
+    mainLayout->addWidget(sidebar);
 
     auto* rightSplit = new QSplitter(Qt::Vertical, page);
     viewStack_ = new QStackedWidget(rightSplit);
@@ -391,11 +540,11 @@ QWidget* MainWindow::buildWorkspacePage() {
 
     auto* dockWrap = new QWidget(rightSplit);
     auto* dockLayout = new QVBoxLayout(dockWrap);
-    dockLayout->setContentsMargins(12, 6, 12, 10);
+    dockLayout->setContentsMargins(8, 4, 8, 6);
     dockLayout->setSpacing(4);
     auto* dockHdr = new QHBoxLayout();
     auto* dockTitle = new QLabel("BUILD LOG", dockWrap);
-    dockTitle->setObjectName("sectionTitle");
+    dockTitle->setStyleSheet("color: #BBBBBB; font-size: 10px; font-weight: 600;");
     auto* btnVerify = new QPushButton("Verify Output", dockWrap);
     connect(btnVerify, &QPushButton::clicked, this, &MainWindow::verifyOutput);
     auto* btnOutDir = new QPushButton("Open Output Folder", dockWrap);
@@ -412,7 +561,7 @@ QWidget* MainWindow::buildWorkspacePage() {
     rightSplit->addWidget(dockWrap);
     rightSplit->setStretchFactor(0, 4);
     rightSplit->setStretchFactor(1, 1);
-    rightSplit->setSizes({480, 150});
+    rightSplit->setSizes({490, 145});
 
     connect(navList_, &QListWidget::currentRowChanged, viewStack_, &QStackedWidget::setCurrentIndex);
     mainLayout->addWidget(rightSplit, 1);
@@ -422,28 +571,31 @@ QWidget* MainWindow::buildWorkspacePage() {
 QWidget* MainWindow::buildOverviewView() {
     auto* w = new QWidget(this);
     auto* root = new QVBoxLayout(w);
-    root->setContentsMargins(16, 14, 16, 10);
-    root->setSpacing(10);
+    root->setContentsMargins(10, 8, 10, 8);
+    root->setSpacing(8);
 
-    auto* topCard = new QGroupBox("Target Binary", w);
+    auto* topCard = new QGroupBox("Target Summary", w);
     auto* topLay = new QVBoxLayout(topCard);
+    topLay->setSpacing(8);
     auto* headRow = new QHBoxLayout();
     auto* textCol = new QVBoxLayout();
+    textCol->setSpacing(2);
     ovName_ = new QLabel("-", topCard);
-    ovName_->setStyleSheet("font-size: 18px; font-weight: 600; color: #F8FAFC;");
+    ovName_->setStyleSheet("font-size: 15px; font-weight: 600; color: #EAEAEA;");
     ovPath_ = new QLabel("-", topCard);
-    ovPath_->setStyleSheet("color: #8A95A5; font-size: 12px;");
+    ovPath_->setStyleSheet("color: #969696; font-size: 11px; font-family: \"Consolas\", monospace;");
     ovPath_->setTextInteractionFlags(Qt::TextSelectableByMouse);
     textCol->addWidget(ovName_);
     textCol->addWidget(ovPath_);
     headRow->addLayout(textCol, 1);
 
     auto* langCol = new QVBoxLayout();
+    langCol->setSpacing(2);
     ovLang_ = new QLabel("-", topCard);
     ovLang_->setObjectName("langBadge");
     ovLang_->setAlignment(Qt::AlignCenter);
     ovLangDetail_ = new QLabel("", topCard);
-    ovLangDetail_->setStyleSheet("color: #7C8798; font-size: 11px;");
+    ovLangDetail_->setStyleSheet("color: #969696; font-size: 10px;");
     ovLangDetail_->setAlignment(Qt::AlignRight);
     langCol->addWidget(ovLang_, 0, Qt::AlignRight);
     langCol->addWidget(ovLangDetail_);
@@ -451,8 +603,8 @@ QWidget* MainWindow::buildOverviewView() {
     topLay->addLayout(headRow);
 
     auto* grid = new QGridLayout();
-    grid->setHorizontalSpacing(22);
-    grid->setVerticalSpacing(6);
+    grid->setHorizontalSpacing(18);
+    grid->setVerticalSpacing(3);
     grid->addWidget(makeCardStat(topCard, "ARCH / TYPE", ovArchType_), 0, 0);
     grid->addWidget(ovArchType_, 1, 0);
     grid->addWidget(makeCardStat(topCard, "ENTRY POINT RVA", ovEp_), 0, 1);
@@ -482,6 +634,7 @@ QWidget* MainWindow::buildOverviewView() {
     sectionTable_->setHorizontalHeaderLabels({"Name", "VA", "Virtual Size", "Raw Size", "Perms / Entropy"});
     sectionTable_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
     sectionTable_->verticalHeader()->setVisible(false);
+    sectionTable_->verticalHeader()->setDefaultSectionSize(22);
     sectionTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     sectionTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     secLay->addWidget(sectionTable_);
@@ -501,21 +654,21 @@ QWidget* MainWindow::buildOverviewView() {
 QWidget* MainWindow::buildFunctionsView() {
     auto* w = new QWidget(this);
     auto* root = new QVBoxLayout(w);
-    root->setContentsMargins(16, 14, 16, 10);
-    root->setSpacing(10);
+    root->setContentsMargins(10, 8, 10, 8);
+    root->setSpacing(6);
 
     auto* bar = new QHBoxLayout();
     fnSearch_ = new QLineEdit(w);
     fnSearch_->setPlaceholderText("Filter functions by name or RVA...");
     connect(fnSearch_, &QLineEdit::textChanged, this, &MainWindow::filterFunctions);
-    auto* bInc = new QPushButton("Add to Include", w);
-    auto* bExc = new QPushButton("Add to Exclude", w);
+    auto* bInc = new QPushButton("Include", w);
+    auto* bExc = new QPushButton("Exclude", w);
     auto* bClr = new QPushButton("Clear Filters", w);
     connect(bInc, &QPushButton::clicked, this, &MainWindow::addSelectedFnToInclude);
     connect(bExc, &QPushButton::clicked, this, &MainWindow::addSelectedFnToExclude);
     connect(bClr, &QPushButton::clicked, this, &MainWindow::clearFunctionFilters);
     fnCount_ = new QLabel("0 functions", w);
-    fnCount_->setStyleSheet("color: #8A95A5;");
+    fnCount_->setStyleSheet("color: #969696;");
     bar->addWidget(fnSearch_, 1);
     bar->addWidget(bInc);
     bar->addWidget(bExc);
@@ -529,6 +682,7 @@ QWidget* MainWindow::buildFunctionsView() {
     fnTable_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     fnTable_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
     fnTable_->verticalHeader()->setVisible(false);
+    fnTable_->verticalHeader()->setDefaultSectionSize(22);
     fnTable_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     fnTable_->setSelectionBehavior(QAbstractItemView::SelectRows);
     root->addWidget(fnTable_, 1);
@@ -538,33 +692,36 @@ QWidget* MainWindow::buildFunctionsView() {
 QWidget* MainWindow::buildOptionsView() {
     auto* w = new QWidget(this);
     auto* root = new QVBoxLayout(w);
-    root->setContentsMargins(16, 14, 16, 10);
-    root->setSpacing(12);
+    root->setContentsMargins(10, 8, 10, 8);
+    root->setSpacing(8);
 
-    auto* cfgBox = new QGroupBox("Protection Configuration", w);
+    auto* cfgBox = new QGroupBox("Protection Settings", w);
     auto* form = new QFormLayout(cfgBox);
-    form->setHorizontalSpacing(18);
-    form->setVerticalSpacing(10);
+    form->setHorizontalSpacing(14);
+    form->setVerticalSpacing(6);
 
     profileBox_ = new QComboBox(cfgBox);
     profileBox_->addItem("balanced", "balanced");
     profileBox_->addItem("light", "light");
     profileBox_->addItem("max", "max");
+    connect(profileBox_, qOverload<int>(&QComboBox::currentIndexChanged), this, &MainWindow::syncProfileFromOptions);
     form->addRow("Profile:", profileBox_);
 
     outputEdit_ = new QLineEdit(cfgBox);
     outputEdit_->setPlaceholderText("Default: <name>.ent8.<ext> next to target");
-    auto* outBrowse = new QPushButton("Browse", cfgBox);
+    auto* outBrowse = new QPushButton("Browse...", cfgBox);
     connect(outBrowse, &QPushButton::clicked, this, &MainWindow::browseOutput);
     auto* outRow = new QHBoxLayout();
+    outRow->setSpacing(4);
     outRow->addWidget(outputEdit_);
     outRow->addWidget(outBrowse);
     form->addRow("Output PE:", outRow);
 
     engineEdit_ = new QLineEdit(defaultEnginePath(), cfgBox);
-    auto* engBrowse = new QPushButton("Browse", cfgBox);
+    auto* engBrowse = new QPushButton("Browse...", cfgBox);
     connect(engBrowse, &QPushButton::clicked, this, &MainWindow::browseEngine);
     auto* engRow = new QHBoxLayout();
+    engRow->setSpacing(4);
     engRow->addWidget(engineEdit_);
     engRow->addWidget(engBrowse);
     form->addRow("ent8.exe:", engRow);
@@ -578,30 +735,18 @@ QWidget* MainWindow::buildOptionsView() {
     form->addRow("Exclude Filter:", excludeEdit_);
 
     auto* wmLbl = new QLabel(".ent80  /  .ent81  /  .ent82  (randomized slack and entry offset)", cfgBox);
-    wmLbl->setStyleSheet("color: #9BA5B4;");
+    wmLbl->setStyleSheet("color: #969696; font-family: \"Consolas\", monospace;");
     form->addRow("Sections:", wmLbl);
     root->addWidget(cfgBox);
 
-    auto* hardBox = new QGroupBox("Active Hardening Pipeline", w);
+    auto* hardBox = new QGroupBox("Active Protection Pipeline", w);
     auto* hLay = new QVBoxLayout(hardBox);
     hardeningTree_ = new QTreeWidget(hardBox);
-    hardeningTree_->setHeaderLabels({"Layer", "Status / Detail"});
+    hardeningTree_->setHeaderLabels({"Layer", "State", "Detail"});
+    hardeningTree_->setRootIsDecorated(false);
     hardeningTree_->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
-    hardeningTree_->header()->setSectionResizeMode(1, QHeaderView::Stretch);
-    const pair<const char*, const char*> rows[] = {
-        {"OEP Protection", "3-stage OepVm, non-invertible ARX code mask, blinded return RVA"},
-        {"Entry Transfer", "Randomized CET-safe indirect register transfer (rax / r10 / r11)"},
-        {"Integrity Sealing", "DOS/NT/section headers, .text, .rdata, stub tail, target prologue, 64/64 .ent80"},
-        {"Post-OEP Secret Wipe", "All 25 slots wiped on non-TLS EXEs; EP shares wiped on non-DLL TLS EXEs"},
-        {"Trampolines", "Shuffled encrypted indirect FF 25 jump tables (zero plain E9)"},
-        {"Anti-Analysis", "Internal PEB, NtGlobalFlag, live RFLAGS.TF, and RDTSC checks in both VMs"},
-        {"Randomness & I/O", "BCryptGenRandom CSPRNG seeding, atomic temp-file save, self-overwrite refusal"},
-    };
-    for (const auto& [k, v] : rows) {
-        auto* item = new QTreeWidgetItem(hardeningTree_, QStringList{QString::fromLatin1(k), QString::fromLatin1(v)});
-        item->setForeground(0, QColor("#E2E6ED"));
-        item->setForeground(1, QColor("#9BA5B4"));
-    }
+    hardeningTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    hardeningTree_->header()->setSectionResizeMode(2, QHeaderView::Stretch);
     hLay->addWidget(hardeningTree_);
     root->addWidget(hardBox, 1);
     return w;
@@ -610,11 +755,11 @@ QWidget* MainWindow::buildOptionsView() {
 QWidget* MainWindow::buildLogView() {
     auto* w = new QWidget(this);
     auto* root = new QVBoxLayout(w);
-    root->setContentsMargins(16, 14, 16, 10);
-    root->setSpacing(8);
+    root->setContentsMargins(10, 8, 10, 8);
+    root->setSpacing(6);
     auto* bar = new QHBoxLayout();
-    auto* title = new QLabel("Full Build & Verification Output", w);
-    title->setStyleSheet("font-weight: 600; color: #CBD5E1;");
+    auto* title = new QLabel("Build & Verification Output", w);
+    title->setStyleSheet("font-weight: 600; color: #CCCCCC;");
     auto* btnClear = new QPushButton("Clear", w);
     auto* btnSave = new QPushButton("Save Log...", w);
     connect(btnClear, &QPushButton::clicked, this, [this]() {
@@ -640,6 +785,56 @@ QWidget* MainWindow::buildLogView() {
     fullLog_->setMaximumBlockCount(10000);
     root->addWidget(fullLog_, 1);
     return w;
+}
+
+void MainWindow::syncProfileFromToolbar(int index) {
+    if (!profileBox_ || index < 0)
+        return;
+    {
+        QSignalBlocker block(profileBox_);
+        profileBox_->setCurrentIndex(index);
+    }
+    refreshAppliedLayers();
+}
+
+void MainWindow::syncProfileFromOptions(int index) {
+    if (!tbProfileBox_ || index < 0)
+        return;
+    {
+        QSignalBlocker block(tbProfileBox_);
+        tbProfileBox_->setCurrentIndex(index);
+    }
+    refreshAppliedLayers();
+}
+
+void MainWindow::refreshAppliedLayers() {
+    const QString profile = profileBox_ ? profileBox_->currentData().toString() : "balanced";
+    const auto specs = buildLayerSpecs(profile, report_);
+
+    if (sideProfileLbl_)
+        sideProfileLbl_->setText("Profile: " + profile);
+
+    if (sideLayers_) {
+        sideLayers_->clear();
+        for (const auto& s : specs) {
+            auto* item = new QTreeWidgetItem(sideLayers_, QStringList{s.name, "[" + s.state + "]"});
+            item->setForeground(0, QColor("#CCCCCC"));
+            item->setForeground(1, s.stateColor);
+            item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+            item->setToolTip(0, s.detail);
+            item->setToolTip(1, s.detail);
+        }
+    }
+
+    if (hardeningTree_) {
+        hardeningTree_->clear();
+        for (const auto& s : specs) {
+            auto* item = new QTreeWidgetItem(hardeningTree_, QStringList{s.name, s.state, s.detail});
+            item->setForeground(0, QColor("#EAEAEA"));
+            item->setForeground(1, s.stateColor);
+            item->setForeground(2, QColor("#A8A8A8"));
+        }
+    }
 }
 
 QString MainWindow::defaultEnginePath() const {
@@ -773,6 +968,7 @@ void MainWindow::loadBinary(const QString& path) {
     report_ = rep;
     lastProtectedPath_.clear();
     populateReport(rep);
+    refreshAppliedLayers();
     recordRecentFile(path);
     rootStack_->setCurrentIndex(1);
     navList_->setCurrentRow(0);
@@ -798,9 +994,9 @@ void MainWindow::populateReport(const PeReport& rep) {
     ovPath_->setText(rep.filePath);
     ovLang_->setText(rep.detectedLanguage);
     ovLangDetail_->setText(rep.detectionDetail);
-    ovArchType_->setText(QString("%1  /  %2  (%3)").arg(rep.arch, rep.fileType, rep.subsystem));
+    ovArchType_->setText(QString("%1 / %2 (%3)").arg(rep.arch, rep.fileType, rep.subsystem));
     ovEp_->setText(QString("0x%1").arg(rep.entryPointRva, 8, 16, QChar('0')).toUpper());
-    ovSize_->setText(QString("%1  /  %2").arg(fmtBytes(rep.fileSize), fmtBytes(rep.sizeOfImage)));
+    ovSize_->setText(QString("%1 / %2").arg(fmtBytes(rep.fileSize), fmtBytes(rep.sizeOfImage)));
     ovImports_->setText(QString("%1 DLLs, %2 symbols").arg(rep.importDllCount).arg(rep.importSymbolCount));
     ovFuncs_->setText(rep.pdataFunctionCount > 0 ? QString::number(rep.pdataFunctionCount) : "PDB / x86 fallback");
     ovPdb_->setText(rep.siblingPdbFound ? "Found" : (rep.hasCodeView ? "Referenced (missing)" : "None"));
@@ -816,15 +1012,15 @@ void MainWindow::populateReport(const PeReport& rep) {
         flags << "Signed";
     if (rep.alreadyProtected)
         flags << "Protected (ent8)";
-    ovFlags_->setText(flags.isEmpty() ? "None" : flags.join("  |  "));
+    ovFlags_->setText(flags.isEmpty() ? "None" : flags.join(" | "));
 
     QStringList warnings;
     if (rep.alreadyProtected)
-        warnings << "This binary is already protected by ent8 (double-protection refused).";
+        warnings << "Already protected by ent8 (double-protection refused).";
     if (rep.isDotNet)
         warnings << "Managed .NET assemblies are not supported (native x86/x64 PE only).";
     if (rep.hasSignature && !rep.alreadyProtected)
-        warnings << "Existing Authenticode signature will be stripped; re-sign the output after protection.";
+        warnings << "Authenticode signature will be stripped; re-sign the output after protection.";
     if (warnings.isEmpty()) {
         ovWarn_->setVisible(false);
     } else {
@@ -1056,7 +1252,7 @@ void MainWindow::showAboutDialog() {
     box.setWindowTitle("About ent8");
     box.setIconPixmap(QPixmap(":/ent8.png").scaled(64, 64, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     box.setText("ent8 Software Protection v1.0.0");
-    box.setInformativeText("Bin2Bin Windows PE x64 / x86 Protection\n"
+    box.setInformativeText("Windows PE x64 / x86 Protection\n"
                            "Copyright (c) 2026 x86byte\n"
                            "Licensed under GNU Affero General Public License v3.0 (AGPL-3.0).");
     box.exec();

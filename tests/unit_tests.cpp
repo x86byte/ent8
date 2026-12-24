@@ -278,34 +278,44 @@ static void test_pe_parser_validation() {
     }
     check(threw, "align_up overflow throws");
 
-    const filesystem::path tmp_dir = filesystem::temp_directory_path() / L"ent8_unit_test_tmp";
+    const filesystem::path tmp_dir = filesystem::temp_directory_path() / ent8_path_from_utf8("ent8_unit_test_tmp");
     error_code ec;
     filesystem::create_directories(tmp_dir, ec);
 
     // Missing file
     threw = false;
     try {
-        PeFile pe(ent8_wide_to_utf8((tmp_dir / L"does_not_exist.exe").wstring()));
+#ifdef _WIN32
+        PeFile pe(ent8_wide_to_utf8((tmp_dir / ent8_path_from_utf8("does_not_exist.exe")).wstring()));
+#else
+        PeFile pe((tmp_dir / ent8_path_from_utf8("does_not_exist.exe")).string());
+#endif
     } catch (const runtime_error&) {
         threw = true;
     }
     check(threw, "PeFile throws on missing path");
 
     // Empty file with Unicode path
-    const filesystem::path empty_path = tmp_dir / L"empty_テスト.exe";
+    const string empty_utf8 = "empty_\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88.exe";
+    const filesystem::path empty_path = tmp_dir / ent8_path_from_utf8(empty_utf8);
     {
         ofstream ofs(empty_path, ios::binary | ios::trunc);
     }
     threw = false;
     try {
+#ifdef _WIN32
         PeFile pe(ent8_wide_to_utf8(empty_path.wstring()));
+#else
+        PeFile pe(empty_path.string());
+#endif
     } catch (const runtime_error& e) {
         threw = (string(e.what()).find("empty file") != string::npos);
     }
     check(threw, "PeFile throws empty-file error on Unicode path");
 
     // Invalid MZ magic with Unicode path
-    const filesystem::path bad_path = tmp_dir / L"bad_日本語.exe";
+    const string bad_utf8 = "bad_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E.exe";
+    const filesystem::path bad_path = tmp_dir / ent8_path_from_utf8(bad_utf8);
     {
         ofstream ofs(bad_path, ios::binary | ios::trunc);
         vector<uint8_t> junk(128, 0x41u);
@@ -313,15 +323,20 @@ static void test_pe_parser_validation() {
     }
     threw = false;
     try {
+#ifdef _WIN32
         PeFile pe(ent8_wide_to_utf8(bad_path.wstring()));
+#else
+        PeFile pe(bad_path.string());
+#endif
     } catch (const runtime_error& e) {
         threw = (string(e.what()).find("bad MZ magic") != string::npos);
     }
     check(threw, "PeFile rejects non-PE with Unicode path");
 
-    // UTF-8 <-> UTF-16 round-trip
-    const wstring sample_w = L"C:\\テスト\\ent8_日本語_app.exe";
-    check(ent8_utf8_to_wide(ent8_wide_to_utf8(sample_w)) == sample_w, "UTF-8/UTF-16 round-trip");
+    // UTF-8 <-> UTF-16/wide round-trip
+    const string sample_utf8 =
+        "C:\\\xE3\x83\x86\xE3\x82\xB9\xE3\x83\x88\\ent8_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E_app.exe";
+    check(ent8_wide_to_utf8(ent8_utf8_to_wide(sample_utf8)) == sample_utf8, "UTF-8/UTF-16 round-trip");
 
     filesystem::remove_all(tmp_dir, ec);
 }

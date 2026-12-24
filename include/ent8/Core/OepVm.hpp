@@ -1073,9 +1073,8 @@ namespace ent8::oep {
         //   rcx = image_base, edx = win_mix, r8d = tail_fnv, r9d = vm_fnv
         //   stack before call: [rsp+0]=mode_flag, [rsp+8]=bad_delta, [rsp+16]=ndata_rva
         // Returns resolved target RVA in eax (wipes frame and faults with ud2 on tamper).
-        EmittedEngine emit_x64(asmjit::JitRuntime& rt, const ScatteredSlots& slots, bool has_tls,
-                               bool is_native = false, bool allow_wipe = false, bool seal_tls_slots = false,
-                               uint32_t cookie_ok = ENT8_TAMPER_COOKIE_OK) const {
+        EmittedEngine emit_x64(asmjit::JitRuntime& rt, const ScatteredSlots& slots, bool has_tls, bool is_native,
+                               bool allow_wipe, bool seal_tls_slots, uint32_t cookie_ok) const {
             namespace x = asmjit::x86;
             asmjit::CodeHolder ch;
             ch.init(rt.environment());
@@ -2009,9 +2008,8 @@ namespace ent8::oep {
         // Calling convention from stub:
         //   cdecl pushed args: image_base, win_mix, tail_fnv, vm_fnv, mode_flag, bad_delta, ndata_rva
         // Returns resolved target RVA in eax (wipes frame and faults with ud2 on tamper).
-        EmittedEngine emit_x86(asmjit::JitRuntime&, const ScatteredSlots& slots, bool is_native = false,
-                               bool allow_wipe = false, bool seal_tls_slots = false,
-                               uint32_t cookie_ok = ENT8_TAMPER_COOKIE_OK) const {
+        EmittedEngine emit_x86(asmjit::JitRuntime&, const ScatteredSlots& slots, bool is_native, bool allow_wipe,
+                               bool seal_tls_slots, uint32_t cookie_ok) const {
             namespace x = asmjit::x86;
             asmjit::CodeHolder ch;
             ch.init(asmjit::Environment(asmjit::Arch::kX86));

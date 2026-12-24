@@ -364,6 +364,7 @@ bool PeFile::is_already_protected() const {
     uint32_t ext_win_cnt = 0;
     memcpy(&ext_win_cnt, buf_.data() + static_cast<uint64_t>(keys_sec.VirtualAddress) + PE_NDATA_EXT_SEAL_OFF, 4);
     const uint32_t unmasked = cookie ^ salt;
+    // Legacy disarmed cookie kept only so older protected binaries are still refused double-protection.
     constexpr uint32_t kDisarmedCookie = ENT8_TAMPER_COOKIE_OK ^ 0x5A3C96C3u;
     const bool legacy_cookie_ok = (unmasked == kDisarmedCookie || unmasked == ENT8_TAMPER_COOKIE_OK);
     const bool watermarks_match = (strncmp(reinterpret_cast<const char*>(keys_sec.Name), ".ent8", 5) == 0 &&

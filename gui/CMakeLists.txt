@@ -11,15 +11,19 @@ set(CMAKE_AUTOUIC ON)
 
 find_package(Qt6 REQUIRED COMPONENTS Widgets)
 
-add_executable(ent8_gui
+set(GUI_SOURCES
     src/main.cpp
     src/MainWindow.hpp
     src/MainWindow.cpp
     src/PeInspector.hpp
     src/PeInspector.cpp
     resources/ent8.qrc
-    resources/ent8.rc
 )
+if(WIN32)
+    list(APPEND GUI_SOURCES resources/ent8.rc)
+endif()
+
+add_executable(ent8_gui ${GUI_SOURCES})
 
 target_link_libraries(ent8_gui PRIVATE Qt6::Widgets)
 

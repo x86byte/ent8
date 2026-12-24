@@ -102,8 +102,15 @@ static void log_printf(const char* fmt, ...) {
 }
 
 static void print_usage() {
+#ifdef _WIN32
     println("Usage: ent8.exe [options] <target.exe|target.dll|target.sys>");
+#else
+    println("Usage: ent8 [options] <target.exe|target.dll|target.sys>");
+#endif
     println("Options:");
+#ifdef ENT8_UNIFIED_GUI
+    println("  --gui [path]              Launch the graphical interface");
+#endif
     println("  -o, --output <path>       Write protected PE to <path>");
     println("  --profile <mode>          Protection profile: light, balanced, max (default: balanced)");
     println("  --include-fn <substr>     Include only functions matching substring (repeatable)");
@@ -192,6 +199,8 @@ static const char* pe_arch_str(PeArch a) {
 #ifdef _WIN32
 int wmain(int argc, wchar_t* argv[]) {
     SetConsoleOutputCP(CP_UTF8);
+#elif defined(ENT8_UNIFIED_GUI)
+int ent8_cli_main(int argc, char* argv[]) {
 #else
 int main(int argc, char* argv[]) {
 #endif

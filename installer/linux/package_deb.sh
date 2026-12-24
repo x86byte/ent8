@@ -27,6 +27,9 @@ else
 fi
 
 chmod 0755 "$STAGE/opt/ent8/ent8"
+if [ -f "$STAGE/opt/ent8/bin/ent8" ]; then
+    chmod 0755 "$STAGE/opt/ent8/bin/ent8"
+fi
 ln -s /opt/ent8/ent8 "$STAGE/usr/bin/ent8"
 cp "$SCRIPT_DIR/ent8.desktop" "$STAGE/usr/share/applications/ent8.desktop"
 chmod 0644 "$STAGE/usr/share/applications/ent8.desktop"
@@ -44,11 +47,12 @@ Architecture: amd64
 Installed-Size: ${INSTALLED_KB}
 Maintainer: x86byte <https://github.com/x86byte/ent8>
 Homepage: https://github.com/x86byte/ent8
-Depends: libc6 (>= 2.43), libstdc++6, libgcc-s1, libglib2.0-0t64 | libglib2.0-0, libfontconfig1, libfreetype6, libdbus-1-3, libx11-6, libxcb1, libegl1, libglx0, libopengl0
+Depends: libc6 (>= 2.35), libstdc++6, libgcc-s1, libgomp1, libglib2.0-0t64 | libglib2.0-0, libfontconfig1, libfreetype6, libdbus-1-3, libx11-6, libx11-xcb1, libxcb1, libsm6, libice6, libegl1, libgl1, libglx0, libopengl0, libwayland-client0, libwayland-cursor0, libwayland-egl1, zlib1g
 Description: Bin2Bin Windows PE x64/x86 software protector (GUI and CLI)
  Protects Windows PE executables, DLLs, and drivers (x64 and x86) directly
  from compiled binaries. Bundles the Qt6 desktop GUI and command-line tool
- in a single executable (/opt/ent8/ent8, symlinked at /usr/bin/ent8).
+ in a single executable (/opt/ent8/bin/ent8 via /opt/ent8/ent8 wrapper,
+ symlinked at /usr/bin/ent8). Built against glibc 2.35.
 EOF
 
 cat > "$STAGE/DEBIAN/postinst" <<'EOF'
@@ -62,6 +66,15 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 EOF
 chmod 0755 "$STAGE/DEBIAN/postinst"
+
+cat > "$STAGE/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    rm -f /usr/share/applications/ent8.desktop
+fi
+EOF
+chmod 0755 "$STAGE/DEBIAN/prerm"
 
 cat > "$STAGE/DEBIAN/postrm" <<'EOF'
 #!/bin/sh

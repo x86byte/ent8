@@ -1,0 +1,70 @@
+/* ###
+ * IP: ent8
+ * Copyright (c) 2026 x86byte
+ *
+ * Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
+ * You may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      https://www.gnu.org/licenses/agpl-3.0.html
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+#pragma once
+
+#include "ent8/Core/Ent8Engine.hpp"
+#include <cstdint>
+#include <functional>
+#include <utility>
+#include <vector>
+#ifdef _WIN32
+#include <Windows.h>
+#else
+#include "ent8/BinaryFormat/WinDefs.hpp"
+#endif
+
+using namespace std;
+
+namespace ent8_stub {
+
+    struct HiddenIatEntry {
+        uint32_t iat_rva;
+        uint32_t fnv_hash;
+    };
+
+    struct EncStrEntry {
+        uint32_t rva;
+        uint32_t len_mode;
+        uint32_t key0;
+        uint32_t key1;
+    };
+
+    struct StrCipherParams {
+        uint8_t str_rot = 5u;
+        uint32_t str_mul = 1u;
+        uint8_t aff_mul = 0xB5u;
+        uint8_t aff_inv = 1u;
+    };
+
+    void mark_section_rw_for_init(PIMAGE_SECTION_HEADER sec_hdr, vector<pair<uint32_t, uint32_t>>& ro_restore_ranges);
+
+    uint32_t hide_sensitive_imports(PeFile* pe, uint8_t* buf, uint64_t buf_sz64, PIMAGE_OPTIONAL_HEADER64 opt,
+                                    const function<uint32_t(const char*)>& keyed_hash_cstr,
+                                    vector<HiddenIatEntry>& hidden_iats,
+                                    vector<pair<uint32_t, uint32_t>>& ro_restore_ranges);
+
+    StrCipherParams encrypt_rdata_strings(PeFile* pe, uint8_t* buf, PIMAGE_OPTIONAL_HEADER64 opt,
+                                          const vector<obfuscator::str_cand_t>& cached_str_cands, uint32_t max_str_cap,
+                                          const vector<pair<uint32_t, uint32_t>>& lazy_str_spans,
+                                          vector<EncStrEntry>& enc_strings,
+                                          vector<pair<uint32_t, uint32_t>>& ro_restore_ranges);
+
+    vector<uint8_t> emit_peb_export_resolver(asmjit::JitRuntime& rt, uint32_t seal_hash_basis, uint32_t seal_hash_prime,
+                                             uint8_t seal_hash_rot, uint32_t h_k32, uint32_t h_kb, uint32_t h_nt);
+
+} // namespace ent8_stub

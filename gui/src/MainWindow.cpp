@@ -32,6 +32,7 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFrame>
+#include <QGraphicsBlurEffect>
 #include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
@@ -47,6 +48,7 @@
 #include <QMimeData>
 #include <QPixmap>
 #include <QPlainTextEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSettings>
 #include <QSignalBlocker>
@@ -54,6 +56,7 @@
 #include <QStackedWidget>
 #include <QStatusBar>
 #include <QTableWidget>
+#include <QTimer>
 #include <QToolBar>
 #include <QTreeWidget>
 #include <QUrl>
@@ -200,6 +203,15 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     connect(proc_, &QProcess::readyReadStandardOutput, this, &MainWindow::handleOutput);
     connect(proc_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, &MainWindow::handleFinished);
 
+    runTickTimer_ = new QTimer(this);
+    runTickTimer_->setInterval(100);
+    connect(runTickTimer_, &QTimer::timeout, this, [this]() {
+        if (!protDlg_ || !protDlg_->isVisible() || proc_->state() == QProcess::NotRunning)
+            return;
+        const double secs = static_cast<double>(runTimer_.elapsed()) / 1000.0;
+        statusState_->setText(QString("Protecting... (%1s)").arg(secs, 0, 'f', 1));
+    });
+
     refreshRecentFiles();
     refreshAppliedLayers();
     setRunning(false);
@@ -277,6 +289,13 @@ void MainWindow::applyTheme() {
         QLabel#headerBadge { background: #1E1E1E; color: #CCCCCC; border: 1px solid #3E3E42; padding: 3px 8px; font-size: 11px; font-family: "Consolas", "Courier New", monospace; }
         QLabel#warnBanner { background: #3A300D; color: #E2C062; border: 1px solid #6E5A1A; padding: 5px 8px; }
         QPlainTextEdit { background: #1A1A1A; font-family: "Consolas", "Courier New", monospace; font-size: 11px; }
+        QProgressBar { background: #1A1A1A; border: 1px solid #3E3E42; height: 14px; text-align: center; color: #EAEAEA; }
+        QProgressBar::chunk { background: #0E639C; }
+        QDialog#protDlg { background: #252526; border: 1px solid #4A4A4F; }
+        QFrame#protHeader { background: #2D2D30; border-bottom: 1px solid #3E3E42; }
+        QFrame#protFooter { background: #2D2D30; border-top: 1px solid #3E3E42; }
+        QLabel#protTitle { color: #EEEEEE; font-size: 14px; font-weight: 600; }
+        QLabel#protStatus { color: #B8B8B8; font-size: 12px; }
         QToolTip { background: #252526; color: #D4D4D4; border: 1px solid #4A4A4F; padding: 3px 5px; }
         QSplitter::handle { background: #3E3E42; }
         QSplitter::handle:horizontal { width: 1px; }
@@ -967,6 +986,13 @@ void MainWindow::loadBinary(const QString& path) {
     }
     report_ = rep;
     lastProtectedPath_.clear();
+    if (outputEdit_) {
+        outputEdit_->clear();
+        QFileInfo fi(rep.filePath);
+        const QString defOut =
+            QDir::toNativeSeparators(fi.absolutePath() + "/" + fi.completeBaseName() + ".ent8." + fi.suffix());
+        outputEdit_->setPlaceholderText(defOut);
+    }
     populateReport(rep);
     refreshAppliedLayers();
     recordRecentFile(path);
@@ -1145,6 +1171,149 @@ void MainWindow::appendLog(const QString& text) {
         fullLog_->appendPlainText(text);
 }
 
+void MainWindow::openProtectDialog(const QString& targetName, const QString& outPath) {
+    if (protDlg_) {
+        protDlg_->deleteLater();
+        protDlg_ = nullptr;
+    }
+
+    auto* blur = new QGraphicsBlurEffect(rootStack_);
+    blur->setBlurRadius(6.0);
+    rootStack_->setGraphicsEffect(blur);
+
+    protDlg_ = new QDialog(this, Qt::Dialog | Qt::FramelessWindowHint);
+    protDlg_->setObjectName("protDlg");
+    protDlg_->setModal(true);
+    protDlg_->setFixedWidth(540);
+    connect(protDlg_, &QDialog::finished, this, [this]() {
+        rootStack_->setGraphicsEffect(nullptr);
+        if (protDlg_) {
+            protDlg_->deleteLater();
+            protDlg_ = nullptr;
+        }
+        protTitle_ = nullptr;
+        protStatus_ = nullptr;
+        protSavedLbl_ = nullptr;
+        protPathEdit_ = nullptr;
+        protBar_ = nullptr;
+        protOpenDirBtn_ = nullptr;
+        protViewLogBtn_ = nullptr;
+        protCloseBtn_ = nullptr;
+        protCancelBtn_ = nullptr;
+    });
+
+    auto* root = new QVBoxLayout(protDlg_);
+    root->setContentsMargins(0, 0, 0, 0);
+    root->setSpacing(0);
+
+    auto* hdr = new QFrame(protDlg_);
+    hdr->setObjectName("protHeader");
+    auto* hdrLay = new QHBoxLayout(hdr);
+    hdrLay->setContentsMargins(14, 10, 14, 10);
+    protTitle_ = new QLabel("Protecting " + targetName + "...", hdr);
+    protTitle_->setObjectName("protTitle");
+    hdrLay->addWidget(protTitle_);
+    root->addWidget(hdr);
+
+    auto* body = new QVBoxLayout();
+    body->setContentsMargins(14, 14, 14, 14);
+    body->setSpacing(10);
+
+    protStatus_ = new QLabel("Running ent8 engine. Please wait...", protDlg_);
+    protStatus_->setObjectName("protStatus");
+    protStatus_->setWordWrap(true);
+    body->addWidget(protStatus_);
+
+    protBar_ = new QProgressBar(protDlg_);
+    protBar_->setTextVisible(false);
+    protBar_->setRange(0, 0);
+    protBar_->setFixedHeight(12);
+    body->addWidget(protBar_);
+
+    protSavedLbl_ = new QLabel("Output file (same folder as original):", protDlg_);
+    protSavedLbl_->setStyleSheet("color: #969696; font-size: 11px; font-weight: 600;");
+    body->addWidget(protSavedLbl_);
+
+    protPathEdit_ = new QLineEdit(QDir::toNativeSeparators(outPath), protDlg_);
+    protPathEdit_->setReadOnly(true);
+    protPathEdit_->setStyleSheet("font-family: \"Consolas\", monospace; font-size: 11px;");
+    protPathEdit_->setCursorPosition(0);
+    body->addWidget(protPathEdit_);
+    root->addLayout(body);
+
+    auto* ftr = new QFrame(protDlg_);
+    ftr->setObjectName("protFooter");
+    auto* ftrLay = new QHBoxLayout(ftr);
+    ftrLay->setContentsMargins(14, 9, 14, 9);
+    ftrLay->setSpacing(6);
+
+    protOpenDirBtn_ = new QPushButton("Open Output Folder", ftr);
+    protOpenDirBtn_->setVisible(false);
+    connect(protOpenDirBtn_, &QPushButton::clicked, this, &MainWindow::openOutputFolder);
+
+    protViewLogBtn_ = new QPushButton("View Log", ftr);
+    protViewLogBtn_->setVisible(false);
+    connect(protViewLogBtn_, &QPushButton::clicked, this, [this]() {
+        navList_->setCurrentRow(3);
+        if (protDlg_)
+            protDlg_->accept();
+    });
+
+    protCancelBtn_ = new QPushButton("Cancel", ftr);
+    protCancelBtn_->setObjectName("dangerBtn");
+    connect(protCancelBtn_, &QPushButton::clicked, this, &MainWindow::cancelProtection);
+
+    protCloseBtn_ = new QPushButton("Close", ftr);
+    protCloseBtn_->setObjectName("primaryBtn");
+    protCloseBtn_->setVisible(false);
+    connect(protCloseBtn_, &QPushButton::clicked, protDlg_, &QDialog::accept);
+
+    ftrLay->addWidget(protOpenDirBtn_);
+    ftrLay->addWidget(protViewLogBtn_);
+    ftrLay->addStretch();
+    ftrLay->addWidget(protCancelBtn_);
+    ftrLay->addWidget(protCloseBtn_);
+    root->addWidget(ftr);
+
+    protDlg_->adjustSize();
+    const QRect parentRect = frameGeometry();
+    protDlg_->move(parentRect.center() - QPoint(protDlg_->width() / 2, protDlg_->height() / 2));
+    protDlg_->show();
+}
+
+void MainWindow::updateProtectDialogDone(bool ok, bool cancelled, double secs, const QString& summary) {
+    if (!protDlg_)
+        return;
+    if (ok) {
+        protTitle_->setText("Protection Complete");
+        protBar_->setRange(0, 100);
+        protBar_->setValue(100);
+        protBar_->setStyleSheet("QProgressBar { background: #1A1A1A; border: 1px solid #3E3E42; height: 12px; } "
+                                "QProgressBar::chunk { background: #6A9955; }");
+        protSavedLbl_->setText("Saved to:");
+        protSavedLbl_->setStyleSheet("color: #6A9955; font-size: 11px; font-weight: 600;");
+        protStatus_->setText(summary);
+        protOpenDirBtn_->setVisible(true);
+    } else if (cancelled) {
+        protTitle_->setText("Protection Cancelled");
+        protBar_->setRange(0, 100);
+        protBar_->setValue(0);
+        protStatus_->setText(QString("Cancelled after %1s.").arg(secs, 0, 'f', 2));
+    } else {
+        protTitle_->setText("Protection Failed");
+        protBar_->setRange(0, 100);
+        protBar_->setValue(100);
+        protBar_->setStyleSheet("QProgressBar { background: #1A1A1A; border: 1px solid #3E3E42; height: 12px; } "
+                                "QProgressBar::chunk { background: #822929; }");
+        protSavedLbl_->setText("Expected output path:");
+        protStatus_->setText(summary);
+    }
+    protViewLogBtn_->setVisible(true);
+    protCancelBtn_->setVisible(false);
+    protCloseBtn_->setVisible(true);
+    protCloseBtn_->setFocus();
+}
+
 void MainWindow::startProtection() {
     if (!report_.valid || report_.alreadyProtected || report_.isDotNet)
         return;
@@ -1181,18 +1350,23 @@ void MainWindow::startProtection() {
     dockLog_->clear();
     fullLog_->clear();
     partialLine_.clear();
+    cancelRequested_ = false;
     lastProtectedPath_ = outPath;
     appendLog("Executing: " + engine + " " + args.join(' '));
     statusState_->setText("Protecting...");
     runTimer_.start();
+    runTickTimer_->start();
     setRunning(true);
+    openProtectDialog(QFileInfo(report_.filePath).fileName(), outPath);
     proc_->setWorkingDirectory(QFileInfo(report_.filePath).absolutePath());
     proc_->start(engine, args);
 }
 
 void MainWindow::cancelProtection() {
-    if (proc_->state() != QProcess::NotRunning)
+    if (proc_->state() != QProcess::NotRunning) {
+        cancelRequested_ = true;
         proc_->kill();
+    }
 }
 
 void MainWindow::handleOutput() {
@@ -1203,30 +1377,60 @@ void MainWindow::handleOutput() {
         const QString chunk = partialLine_.left(nl);
         partialLine_.remove(0, nl + 1);
         appendLog(chunk);
+        if (protStatus_ && proc_->state() != QProcess::NotRunning) {
+            const QStringList lines = chunk.split('\n', Qt::SkipEmptyParts);
+            for (int i = lines.size() - 1; i >= 0; --i) {
+                const QString trimmed = lines[i].trimmed();
+                if (!trimmed.isEmpty() && !trimmed.startsWith('=')) {
+                    protStatus_->setText(trimmed);
+                    break;
+                }
+            }
+        }
     }
 }
 
 void MainWindow::handleFinished(int exitCode, QProcess::ExitStatus status) {
+    runTickTimer_->stop();
     if (!partialLine_.isEmpty()) {
         appendLog(partialLine_);
         partialLine_.clear();
     }
     setRunning(false);
     const double secs = static_cast<double>(runTimer_.elapsed()) / 1000.0;
+    const QString nativeOut = QDir::toNativeSeparators(lastProtectedPath_);
+    if (cancelRequested_) {
+        statusState_->setText("Cancelled");
+        appendLog("Protection cancelled by user.");
+        updateProtectDialogDone(false, true, secs, "");
+        return;
+    }
     if (status == QProcess::CrashExit) {
         statusState_->setText("Terminated");
         appendLog("Process terminated abnormally.");
+        updateProtectDialogDone(false, false, secs, "Process terminated abnormally. Check Build Log for details.");
         return;
     }
     if (exitCode == 0 && QFileInfo::exists(lastProtectedPath_)) {
-        statusState_->setText(QString("Protected in %1s").arg(secs, 0, 'f', 2));
+        statusState_->setText(QString("Saved: %1 (%2s)").arg(nativeOut).arg(secs, 0, 'f', 2));
         actVerify_->setEnabled(true);
         actOpenOutDir_->setEnabled(true);
-        appendLog(QString("Completed successfully in %1s -> %2").arg(secs, 0, 'f', 2).arg(lastProtectedPath_));
-        verifyOutput();
+        appendLog(QString("Completed successfully in %1s -> %2").arg(secs, 0, 'f', 2).arg(nativeOut));
+        const QStringList checks = verifyProtectedPe(lastProtectedPath_);
+        appendLog("--- Static Hardening Verification ---");
+        for (const QString& line : checks)
+            appendLog(line);
+        const bool verified = checks.contains("RESULT: PASS");
+        const uint64_t outBytes = static_cast<uint64_t>(QFileInfo(lastProtectedPath_).size());
+        const QString summary = QString("Completed in %1s  |  Size: %2  |  Verification: %3")
+                                    .arg(secs, 0, 'f', 2)
+                                    .arg(fmtBytes(outBytes), verified ? "PASS" : "CHECK LOG");
+        updateProtectDialogDone(true, false, secs, summary);
     } else {
         statusState_->setText(QString("Failed (exit %1)").arg(exitCode));
         appendLog(QString("Protection failed with exit code %1.").arg(exitCode));
+        updateProtectDialogDone(false, false, secs,
+                                QString("ent8 exited with code %1. Check Build Log for details.").arg(exitCode));
     }
 }
 

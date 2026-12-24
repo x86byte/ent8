@@ -47,7 +47,12 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-When built with Qt6 Widgets, `build/bin/ent8` is a unified GUI and CLI executable matching the Windows GUI. Prebuilt Linux x86-64 releases (`ent8-1.0.0-linux-x86_64.tar.gz`) bundle the required Qt6 shared libraries and platform plugins so no installer or Qt6 package installation is required (dynamically linked against glibc 2.43; build from source on older distributions).
+When built with Qt6 Widgets, `build/bin/ent8` is a unified GUI and CLI executable matching the Windows GUI. Prebuilt Linux x86-64 releases include:
+
+- `ent8-1.0.0-linux-x86_64.deb`: Debian/Ubuntu one-click installer (double-click in your package manager or run `sudo apt install ./ent8-1.0.0-linux-x86_64.deb`); installs to `/opt/ent8`, links `/usr/bin/ent8`, and adds the application menu launcher and icon.
+- `ent8-1.0.0-linux-x86_64.tar.gz`: portable archive with no installation required.
+
+Both packages bundle the required Qt6 shared libraries and platform plugins (dynamically linked against glibc 2.43; build from source on older distributions).
 
 On Linux, launch the GUI with no arguments (or `--gui [file]`), or run CLI mode by passing options or a target PE file (`x64` or `x86`, producing `.ent8.exe`, `.ent8.dll`, or `.ent8.sys` outputs):
 

@@ -253,6 +253,8 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
     lazy_by_rva_.clear();
     lazy_rewritten_rvas_.clear();
     lazy_pool_start_ = 0;
+    lazy_desc_end_ = 0;
+    lazy_slot_start_ = 0;
     lazy_helper_rva_ = 0;
     lazy_eph_helper_rva_ = 0;
     last_lazy_strings = 0;
@@ -727,6 +729,8 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
     if (lazy_strings_.empty())
         return;
     lazy_pool_start_ = pool_off;
+    lazy_desc_end_ = desc_cur;
+    lazy_slot_start_ = slot_cur;
 
     // Emit shared PIC lazy decryptors right at the start of sec_code (.textx).
     const uint32_t helper_base_rva = sec_code->VirtualAddress + textx_consumed;
@@ -1098,6 +1102,8 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         lazy_str_spans_.clear();
         lazy_by_rva_.clear();
         lazy_pool_start_ = 0;
+        lazy_desc_end_ = 0;
+        lazy_slot_start_ = 0;
         last_lazy_strings = 0;
         last_ephemeral_strings = 0;
         return;

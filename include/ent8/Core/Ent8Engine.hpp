@@ -566,6 +566,8 @@ class obfuscator {
     ProtectionConfig config_{};
     uint32_t ndata_seal_rva_ = 0;
     uint32_t lazy_pool_start_ = 0;
+    uint32_t lazy_desc_end_ = 0;
+    uint32_t lazy_slot_start_ = 0;
     uint32_t lazy_helper_rva_ = 0;
     uint32_t lazy_eph_helper_rva_ = 0;
     uint32_t lazy_tbl_mul_ = 0x9E3779B1u;

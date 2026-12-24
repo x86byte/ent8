@@ -803,7 +803,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         vector<size_t> indir_idx;
         indir_idx.reserve(xfuncs.size());
         for (size_t fi = 0; fi < xfuncs.size(); ++fi) {
-            if (!xfuncs[fi].skip && !xfuncs[fi].insns.empty() && xfuncs[fi].size >= 6u)
+            if (!xfuncs[fi].skip && !xfuncs[fi].insns.empty() && xfuncs[fi].size >= 5u)
                 indir_idx.push_back(fi);
         }
         const uint32_t needed = static_cast<uint32_t>(indir_idx.size() * sizeof(uint32_t));
@@ -1044,9 +1044,40 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         textx_used += fn_bytes;
 
         // Patch original function entry with diversified indirect FF 25 trampoline to .ent80 slot.
-        // Fall back to E9 rel32 only when a function is 5 bytes or no indirect table is reserved.
+        // For 5-byte functions, route E9 rel32 to a shuffled indirect FF 25 bounce thunk in sec_code.
         auto slot_it = x86_fn_to_slot.find(fi);
-        if (slot_it != x86_fn_to_slot.end() && x86_tramp_rva != 0u && xf.size >= 6u) {
+        if (slot_it != x86_fn_to_slot.end() && x86_tramp_rva != 0u && xf.size == 5u) {
+            const uint32_t sidx = slot_it->second;
+            const uint32_t slot_rva = x86_tramp_rva + sidx * static_cast<uint32_t>(sizeof(uint32_t));
+            const uint32_t slot_va = static_cast<uint32_t>(pe->image_base() + slot_rva);
+            const uint32_t b_off = (textx_used + 15u) & ~15u;
+            const uint32_t pfx_len = ent8_rand32() % 3u;
+            const uint32_t thunk_sz = pfx_len + 6u;
+            if (b_off + thunk_sz <= code_limit && (uint64_t)sec_code->VirtualAddress + b_off + thunk_sz <= buf_sz) {
+                const uint32_t brva = sec_code->VirtualAddress + b_off;
+                x86_tramp_dsts[sidx] = xf.new_rva;
+                if (pfx_len == 1u) {
+                    buf[brva] = 0x90u;
+                } else if (pfx_len == 2u) {
+                    buf[brva] = 0x66u;
+                    buf[brva + 1u] = 0x90u;
+                }
+                buf[brva + pfx_len + 0u] = 0xFFu;
+                buf[brva + pfx_len + 1u] = 0x25u;
+                memcpy(buf + brva + pfx_len + 2u, &slot_va, sizeof(slot_va));
+                const uint32_t imm_rva = brva + pfx_len + 2u;
+                x86_tramp_imm_rvas.push_back(imm_rva);
+                new_hl_rvas.push_back(imm_rva);
+                textx_used = b_off + thunk_sz;
+                int32_t disp = (int32_t)(brva - (xf.orig_rva + 5u));
+                buf[xf.orig_rva] = 0xE9u;
+                memcpy(buf + xf.orig_rva + 1u, &disp, sizeof(disp));
+            } else {
+                int32_t disp = (int32_t)(xf.new_rva - (xf.orig_rva + 5u));
+                buf[xf.orig_rva] = 0xE9u;
+                memcpy(buf + xf.orig_rva + 1u, &disp, sizeof(disp));
+            }
+        } else if (slot_it != x86_fn_to_slot.end() && x86_tramp_rva != 0u && xf.size >= 6u) {
             const uint32_t sidx = slot_it->second;
             const uint32_t slot_rva = x86_tramp_rva + sidx * static_cast<uint32_t>(sizeof(uint32_t));
             const uint32_t slot_va = static_cast<uint32_t>(pe->image_base() + slot_rva);

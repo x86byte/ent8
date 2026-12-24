@@ -9,6 +9,8 @@
 #include <thread>
 #include <vector>
 
+using namespace std;
+
 // --- 1. SHA-256 ---
 static constexpr uint32_t kSha256K[64] = {
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -23,12 +25,12 @@ static constexpr uint32_t kSha256K[64] = {
 
 static inline uint32_t rotr32(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
 
-static std::array<uint8_t, 32> sha256(const uint8_t* data, size_t len) {
+static array<uint8_t, 32> sha256(const uint8_t* data, size_t len) {
     uint32_t h[8] = {
         0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
         0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
     };
-    std::vector<uint8_t> msg(data, data + len);
+    vector<uint8_t> msg(data, data + len);
     msg.push_back(0x80);
     while ((msg.size() % 64) != 56) msg.push_back(0);
     uint64_t bitlen = (uint64_t)len * 8ULL;
@@ -60,7 +62,7 @@ static std::array<uint8_t, 32> sha256(const uint8_t* data, size_t len) {
         }
         h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
     }
-    std::array<uint8_t, 32> out{};
+    array<uint8_t, 32> out{};
     for (int i = 0; i < 8; ++i) {
         out[i*4+0] = (uint8_t)(h[i] >> 24);
         out[i*4+1] = (uint8_t)(h[i] >> 16);
@@ -71,8 +73,8 @@ static std::array<uint8_t, 32> sha256(const uint8_t* data, size_t len) {
 }
 
 // --- 2. LZ-RLE Compressor / Decompressor ---
-static std::vector<uint8_t> lz_compress(const std::vector<uint8_t>& in) {
-    std::vector<uint8_t> out;
+static vector<uint8_t> lz_compress(const vector<uint8_t>& in) {
+    vector<uint8_t> out;
     size_t i = 0;
     while (i < in.size()) {
         size_t best_len = 0, best_dist = 0;
@@ -103,8 +105,8 @@ static std::vector<uint8_t> lz_compress(const std::vector<uint8_t>& in) {
     return out;
 }
 
-static std::vector<uint8_t> lz_decompress(const std::vector<uint8_t>& in) {
-    std::vector<uint8_t> out;
+static vector<uint8_t> lz_decompress(const vector<uint8_t>& in) {
+    vector<uint8_t> out;
     size_t i = 0;
     while (i < in.size()) {
         uint8_t tag = in[i++];
@@ -164,7 +166,7 @@ struct Parser {
             else if (s[p] == '/') {
                 ++p;
                 int64_t d = factor();
-                if (d == 0) throw std::runtime_error("div0");
+                if (d == 0) throw runtime_error("div0");
                 v /= d;
             } else break;
         }
@@ -176,14 +178,14 @@ struct Parser {
             ++p;
             int64_t v = expr();
             skip();
-            if (s[p] != ')') throw std::runtime_error("rparen");
+            if (s[p] != ')') throw runtime_error("rparen");
             ++p;
             return v;
         }
         int64_t sign = 1;
         if (s[p] == '-') { sign = -1; ++p; }
         int64_t num = 0;
-        if (s[p] < '0' || s[p] > '9') throw std::runtime_error("digit");
+        if (s[p] < '0' || s[p] > '9') throw runtime_error("digit");
         while (s[p] >= '0' && s[p] <= '9') { num = num * 10 + (s[p++] - '0'); }
         return sign * num;
     }
@@ -192,16 +194,16 @@ struct Parser {
 int main() {
     // Multi-threaded SHA-256 + LZ round-trip
     constexpr int kThreads = 4;
-    std::array<uint64_t, kThreads> thread_res{};
-    std::vector<std::thread> workers;
+    array<uint64_t, kThreads> thread_res{};
+    vector<thread> workers;
     for (int t = 0; t < kThreads; ++t) {
         workers.emplace_back([&, t]() {
-            std::vector<uint8_t> data(2048);
+            vector<uint8_t> data(2048);
             for (size_t i = 0; i < data.size(); ++i)
                 data[i] = (uint8_t)(((i / 8) * 13 + t * 37 + (i % 11)) & 0xFF);
             auto comp = lz_compress(data);
             auto decomp = lz_decompress(comp);
-            if (decomp != data) std::abort();
+            if (decomp != data) abort();
             auto h1 = sha256(comp.data(), comp.size());
             auto h2 = sha256(decomp.data(), decomp.size());
             uint64_t acc = 0;
@@ -212,10 +214,10 @@ int main() {
     for (auto& w : workers) w.join();
 
     // Virtual dispatch pipeline
-    std::vector<std::unique_ptr<Stage>> stages;
-    stages.push_back(std::make_unique<XorRotStage>(0x123456789ABCDEF0ULL, 13));
-    stages.push_back(std::make_unique<AffineStage>(0x5851F42D4C957F2DULL, 0x14057B7EF767814FULL));
-    stages.push_back(std::make_unique<XorRotStage>(0xFEDCBA9876543210ULL, 29));
+    vector<unique_ptr<Stage>> stages;
+    stages.push_back(make_unique<XorRotStage>(0x123456789ABCDEF0ULL, 13));
+    stages.push_back(make_unique<AffineStage>(0x5851F42D4C957F2DULL, 0x14057B7EF767814FULL));
+    stages.push_back(make_unique<XorRotStage>(0xFEDCBA9876543210ULL, 29));
     uint64_t pipe = 0xDEADBEEFCAFEBABEULL;
     for (uint32_t i = 0; i < 500; ++i)
         for (const auto& st : stages)
@@ -228,7 +230,7 @@ int main() {
     try {
         Parser p2{ "100 / (5 - 5)" };
         (void)p2.expr();
-    } catch (const std::runtime_error&) {
+    } catch (const runtime_error&) {
         caught = 1;
     }
 

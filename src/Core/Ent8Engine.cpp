@@ -1693,7 +1693,7 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
         slot_perm[i] = i;
     for (uint32_t i = tramp_table_cnt_; i > 1u; --i) {
         const uint32_t j = ent8_rand32() % i;
-        std::swap(slot_perm[i - 1u], slot_perm[j]);
+        swap(slot_perm[i - 1u], slot_perm[j]);
     }
     unordered_map<size_t, uint32_t> fn_to_slot;
     fn_to_slot.reserve(indir_fn_indices.size());

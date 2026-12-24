@@ -1088,7 +1088,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         sort(kept_hl_rvas.begin(), kept_hl_rvas.end());
         kept_hl_rvas.erase(unique(kept_hl_rvas.begin(), kept_hl_rvas.end()), kept_hl_rvas.end());
 
-        constexpr uint32_t kRelocOutOff = 4096u;
+        constexpr uint32_t kRelocOutOff = 8192u;
         vector<uint8_t> reloc_blob;
         size_t idx = 0;
         while (idx < kept_hl_rvas.size()) {
@@ -1581,7 +1581,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
 
     // 10. Emit pure PIC x86-32 polymorphic entry stub (zero relocations needed!).
     constexpr uint32_t kPreInitCookiePoison = 0x5A3C96C3u;
-    const uint32_t x86_stub_off = (4u + (ent8_rand32() % 40u)) * 16u;
+    const uint32_t x86_stub_off = (4u + (ent8_rand32() % 124u)) * 16u;
     const uint32_t stub_rva = sec_stub->VirtualAddress + x86_stub_off;
     for (uint32_t p = 0; p < x86_stub_off;) {
         const uint32_t rem = x86_stub_off - p;
@@ -2828,8 +2828,8 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     emit_x86_resolver(resolver_lbl, false);
 
     const auto& sb = ch.textSection()->buffer();
-    if ((uint64_t)x86_stub_off + sb.size() > 4096u || (uint64_t)stub_rva + sb.size() > buf_sz)
-        throw runtime_error("x86: entry stub exceeded 4096 bytes");
+    if ((uint64_t)x86_stub_off + sb.size() > 8192u || (uint64_t)stub_rva + sb.size() > buf_sz)
+        throw runtime_error("x86: entry stub exceeded 8192 bytes");
     memcpy(buf + stub_rva, sb.data(), sb.size());
 
     // Patch stub epilogue/transfer tail & target prologue integrity checks into x86 OepVm before hashing it.

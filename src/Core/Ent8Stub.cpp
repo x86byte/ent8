@@ -1379,6 +1379,17 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     const uint32_t tables_chk_len = (nd_limit > PE_NDATA_TABLES_OFFSET) ? (nd_limit - PE_NDATA_TABLES_OFFSET) : 0u;
     const uint32_t tables_chk_fnv =
         (tables_chk_len > 0u) ? fnv1a_span(buf + ndata_rva + PE_NDATA_TABLES_OFFSET, tables_chk_len) : 0u;
+    // Seal trailing immutable zero/padding pages past tramp_table_pages_sz_ in .ent80.
+    uint32_t ent80_tail_off = 0u, ent80_tail_len = 0u, ent80_tail_fnv = 0u;
+    if (tramp_table_off_ > 0u) {
+        const uint32_t after_tramp = tramp_table_off_ + tramp_table_pages_sz_;
+        const uint32_t tail_end = (lazy_pool_start_ > after_tramp) ? lazy_pool_start_ : sec_keys->SizeOfRawData;
+        if (tail_end > after_tramp && static_cast<uint64_t>(ndata_rva) + tail_end <= buf_sz64) {
+            ent80_tail_off = after_tramp;
+            ent80_tail_len = tail_end - after_tramp;
+            ent80_tail_fnv = fnv1a_span(buf + ndata_rva + ent80_tail_off, ent80_tail_len);
+        }
+    }
 
     for (uint32_t p = 0; p < stub_entry_off_;) {
         const uint32_t rem = stub_entry_off_ - p;
@@ -2029,6 +2040,69 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.xor_(x86::r12d, (int32_t)seal_hash_basis_);
     }
 
+    asmjit::Label tf_slow_lbl = a.newLabel();
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+        asmjit::Label tf_skip_def = a.newLabel();
+        asmjit::Label tf_tsc_ok = a.newLabel();
+        asmjit::Label tf_bad = a.newLabel();
+        a.jmp(tf_skip_def);
+        a.bind(tf_slow_lbl);
+        a.push(x86::rax);
+        a.push(x86::rcx);
+        a.push(x86::rdx);
+        a.pushfq();
+        a.mov(x86::rax, x86::qword_ptr(x86::rsp));
+        a.test(x86::eax, 0x100);
+        a.jnz(tf_bad);
+        a.rdtsc();
+        a.shl(x86::rdx, 32);
+        a.or_(x86::rax, x86::rdx);
+        a.mov(x86::rcx, x86::qword_ptr(x86::rsp, 40));
+        a.cmp(x86::rax, x86::rcx);
+        a.jb(tf_tsc_ok);
+        a.sub(x86::rax, x86::rcx);
+        a.shr(x86::rax, 30);
+        a.jnz(tf_bad);
+        a.bind(tf_tsc_ok);
+        a.popfq();
+        a.pop(x86::rdx);
+        a.pop(x86::rcx);
+        a.pop(x86::rax);
+        a.ret();
+        a.bind(tf_bad);
+        a.mov(x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, tamper_cookie))), 0);
+        a.lock().inc(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+        a.ud2();
+        a.bind(tf_skip_def);
+    }
+    auto emit_loop_t0_begin = [&]() {
+        if (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE)
+            return;
+        a.sub(x86::rsp, 8);
+        a.push(x86::rax);
+        a.push(x86::rdx);
+        a.rdtsc();
+        a.shl(x86::rdx, 32);
+        a.or_(x86::rax, x86::rdx);
+        a.mov(x86::qword_ptr(x86::rsp, 16), x86::rax);
+        a.pop(x86::rdx);
+        a.pop(x86::rax);
+    };
+    auto emit_loop_t0_end = [&]() {
+        if (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE)
+            return;
+        a.lea(x86::rsp, x86::qword_ptr(x86::rsp, 8));
+    };
+    auto emit_periodic_tf_trap = [&](const x86::Gp& ctr32, uint32_t mask, const x86::Gp&) {
+        if (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE)
+            return;
+        asmjit::Label tf_ok = a.newLabel();
+        a.test(ctr32, static_cast<int32_t>(mask));
+        a.jnz(tf_ok);
+        a.call(tf_slow_lbl);
+        a.bind(tf_ok);
+    };
+
     // Fold sealed code windows into runtime win_mix (r12d)
     {
         asmjit::Label wc_ok = a.newLabel(), w_lp = a.newLabel(), b_lp = a.newLabel();
@@ -2090,7 +2164,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
 
         a.lea(x86::r14, x86::qword_ptr(x86::rdi, x86::rcx));
         a.mov(x86::eax, (int32_t)seal_hash_basis_);
+        emit_loop_t0_begin();
         a.bind(b_lp);
+        emit_periodic_tf_trap(x86::edi, 0x3FFu, x86::rdx);
         a.movzx(x86::edx, x86::byte_ptr(x86::rdi));
         a.xor_(x86::eax, x86::edx);
         a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
@@ -2098,6 +2174,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.inc(x86::rdi);
         a.cmp(x86::rdi, x86::r14);
         a.jb(b_lp);
+        emit_loop_t0_end();
 
         a.mov(x86::r14, x86::rbx);
         a.shl(x86::r14, 4);
@@ -2175,7 +2252,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.mov(x86::ecx, x86::dword_ptr(x86::r14, x86::rcx, 0, 12));
             a.lea(x86::r14, x86::qword_ptr(x86::rdi, x86::rcx));
             a.mov(x86::eax, (int32_t)seal_hash_basis_);
+            emit_loop_t0_begin();
             a.bind(eb_lp);
+            emit_periodic_tf_trap(x86::edi, 0x3FFu, x86::rdx);
             a.movzx(x86::edx, x86::byte_ptr(x86::rdi));
             a.xor_(x86::eax, x86::edx);
             a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
@@ -2183,6 +2262,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.inc(x86::rdi);
             a.cmp(x86::rdi, x86::r14);
             a.jb(eb_lp);
+            emit_loop_t0_end();
             a.pop(x86::r14);
             a.mov(x86::rcx, x86::rbx);
             a.shl(x86::rcx, 4);
@@ -2233,9 +2313,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.imul(x86::r13d, x86::r13d, static_cast<int32_t>(seal_hash_prime_));
             a.rol(x86::r13d, seal_hash_rot_);
             a.lea(x86::rdi, x86::qword_ptr(x86::r11, x86::rax));
+            emit_loop_t0_begin();
             a.bind(mf_dw);
             a.cmp(x86::ecx, 4);
             a.jb(mf_b_chk);
+            emit_periodic_tf_trap(x86::edi, 0x3FCu, x86::rdx);
             a.mov(x86::edx, x86::dword_ptr(x86::rdi));
             a.xor_(x86::r14d, x86::edx);
             a.imul(x86::r14d, x86::r14d, static_cast<int32_t>(seal_hash_prime_));
@@ -2244,6 +2326,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.sub(x86::ecx, 4);
             a.jmp(mf_dw);
             a.bind(mf_b_chk);
+            emit_loop_t0_end();
             a.test(x86::ecx, x86::ecx);
             a.jz(mf_next);
             a.bind(mf_b_lp);
@@ -2372,7 +2455,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.lea(x86::rsi, x86::qword_ptr(x86::r11, static_cast<int32_t>(rva)));
             a.mov(x86::ecx, static_cast<int32_t>(len));
             a.mov(x86::eax, static_cast<int32_t>(seal_hash_basis_));
+            emit_loop_t0_begin();
             a.bind(sc_lp);
+            emit_periodic_tf_trap(x86::ecx, 0x3FFu, x86::rdx);
             a.movzx(x86::edx, x86::byte_ptr(x86::rsi));
             a.xor_(x86::eax, x86::edx);
             a.imul(x86::eax, x86::eax, static_cast<int32_t>(seal_hash_prime_));
@@ -2380,6 +2465,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.inc(x86::rsi);
             a.dec(x86::ecx);
             a.jnz(sc_lp);
+            emit_loop_t0_end();
             if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
                 a.pushfq();
                 a.pop(x86::rdx);
@@ -2397,6 +2483,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         emit_seal_span_check(ndata_rva + PE_NDATA_EXT_SEAL_OFF, ext_blk_len, ext_blk_fnv);
         if (tables_chk_len > 0u)
             emit_seal_span_check(ndata_rva + PE_NDATA_TABLES_OFFSET, tables_chk_len, tables_chk_fnv);
+        if (ent80_tail_len > 0u)
+            emit_seal_span_check(ndata_rva + ent80_tail_off, ent80_tail_len, ent80_tail_fnv);
         if (stub_entry_off_ > 0u)
             emit_seal_span_check(sec_stub->VirtualAddress, stub_entry_off_, pre_stub_fnv);
         if (resolver_rva_sealed != 0u && resolver_sz_sealed > 0u)
@@ -2434,9 +2522,11 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.imul(x86::r13d, x86::r13d, static_cast<int32_t>(seal_hash_prime_));
             a.rol(x86::r13d, seal_hash_rot_);
             a.lea(x86::rdi, x86::qword_ptr(x86::r11, x86::rax));
+            emit_loop_t0_begin();
             a.bind(rm_dw);
             a.cmp(x86::ecx, 4);
             a.jb(rm_bc);
+            emit_periodic_tf_trap(x86::edi, 0x3FCu, x86::rdx);
             a.mov(x86::edx, x86::dword_ptr(x86::rdi));
             a.xor_(x86::r14d, x86::edx);
             a.imul(x86::r14d, x86::r14d, static_cast<int32_t>(seal_hash_prime_));
@@ -2445,6 +2535,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.sub(x86::ecx, 4);
             a.jmp(rm_dw);
             a.bind(rm_bc);
+            emit_loop_t0_end();
             a.test(x86::ecx, x86::ecx);
             a.jz(rm_nx);
             a.bind(rm_bl);

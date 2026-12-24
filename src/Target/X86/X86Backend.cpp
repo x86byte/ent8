@@ -797,6 +797,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     vector<uint32_t> new_hl_rvas;
     uint32_t textx_used = 0;
     uint32_t stat_vm = 0, stat_mut = 0, stat_op = 0, stat_desync = 0, stat_fns = 0;
+    uint32_t stat_loop_obf = 0, stat_loop_hoist = 0;
     const uint32_t code_limit = min<uint32_t>(sec_code->SizeOfRawData, buf_sz - sec_code->VirtualAddress);
 
     uint32_t x86_tramp_off = 0u, x86_tramp_rva = 0u, x86_tramp_pages_sz = 0u, x86_tramp_cnt = 0u;
@@ -844,18 +845,109 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
 
         // Collect internal branch targets so we never split a target instruction mid-sequence.
         unordered_set<int32_t> br_targets;
-        for (const auto& xi : xf.insns) {
+        unordered_map<int32_t, size_t> id_to_idx;
+        id_to_idx.reserve(xf.insns.size());
+        for (size_t idx = 0; idx < xf.insns.size(); ++idx) {
+            const auto& xi = xf.insns[idx];
+            if (xi.id != -1)
+                id_to_idx[xi.id] = idx;
             if (xi.is_internal_branch && xi.target_id != -1)
                 br_targets.insert(xi.target_id);
+        }
+
+        // Detect back-edge loops for tiered flag-safe loop noise and O(1) preheader hoisting.
+        const bool do_loops = !config_.skip_hot_loops && config_.profile != ProtectionProfile::Light;
+        const bool max_loops = (config_.profile == ProtectionProfile::Max);
+        vector<bool> in_loop(xf.insns.size(), false);
+        unordered_set<size_t> loop_preheaders;
+        if (do_loops) {
+            for (size_t idx = 0; idx < xf.insns.size(); ++idx) {
+                const auto& bi = xf.insns[idx];
+                if (!bi.is_internal_branch || bi.target_id == -1)
+                    continue;
+                auto tit = id_to_idx.find(bi.target_id);
+                if (tit == id_to_idx.end() || tit->second > idx)
+                    continue;
+                const size_t hdr = tit->second;
+                for (size_t k = hdr; k <= idx; ++k)
+                    in_loop[k] = true;
+                if (hdr > 1u && loop_preheaders.size() < 8u) {
+                    const size_t pre = hdr - 1u;
+                    if (!in_loop[pre] && !xf.insns[pre].is_branch && br_targets.count(xf.insns[pre].id) == 0u)
+                        loop_preheaders.insert(pre);
+                }
+            }
         }
 
         vector<X86Insn> out_insns;
         out_insns.reserve(xf.insns.size() * 2u);
         size_t vm_sites = 0;
+        size_t loop_sites = 0;
+        const size_t loop_cap = max_loops ? 32u : 16u;
 
         for (size_t i = 0; i < xf.insns.size(); ++i) {
             const auto& xi = xf.insns[i];
             const bool is_tgt = (i == 0 || br_targets.count(xi.id) != 0);
+
+            // Hoist one flag/register-neutral check into each loop preheader outside the hot path.
+            if (do_loops && !is_tgt && !in_loop[i] && !xi.is_branch && loop_preheaders.count(i) != 0u) {
+                asmjit::Environment env(asmjit::Arch::kX86);
+                asmjit::CodeHolder ch;
+                ch.init(env);
+                asmjit::x86::Assembler a(&ch);
+                asmjit::Label ok_l = a.newLabel();
+                a.pushfd();
+                a.push(asmjit::x86::eax);
+                a.push(asmjit::x86::edx);
+                a.lea(asmjit::x86::edx, asmjit::x86::ptr(asmjit::x86::eax, 1));
+                a.imul(asmjit::x86::eax, asmjit::x86::edx);
+                a.test(asmjit::x86::eax, 1);
+                a.jz(ok_l);
+                a.ud2();
+                a.bind(ok_l);
+                a.pop(asmjit::x86::edx);
+                a.pop(asmjit::x86::eax);
+                a.popfd();
+                X86Insn hi_op{};
+                const auto& hb = ch.textSection()->buffer();
+                hi_op.bytes.assign(hb.data(), hb.data() + hb.size());
+                out_insns.push_back(move(hi_op));
+                ++stat_loop_hoist;
+                ++stat_op;
+            }
+
+            // Emit compact flag-preserving loop noise without pushfd/popfd microcode stalls.
+            if (do_loops && in_loop[i] && !is_tgt && !xi.is_branch && !xi.has_hl_reloc && loop_sites < loop_cap &&
+                (rng() % (max_loops ? 2u : 3u)) == 0u) {
+                static const int kSafeRegs[7] = {0, 1, 2, 3, 5, 6, 7};
+                const auto r = x86_gp32(kSafeRegs[rng() % 7u]);
+                asmjit::Environment env(asmjit::Arch::kX86);
+                asmjit::CodeHolder ch;
+                ch.init(env);
+                asmjit::x86::Assembler a(&ch);
+                const uint32_t k_add = static_cast<int32_t>(rng() | 1u);
+                const uint32_t pat = rng() % 3u;
+                a.push(r);
+                if (pat == 0u) {
+                    a.lea(r, asmjit::x86::ptr(r, static_cast<int32_t>(k_add)));
+                    a.bswap(r);
+                } else if (pat == 1u) {
+                    a.not_(r);
+                    a.lea(r, asmjit::x86::ptr(r, r, 0, static_cast<int32_t>(k_add)));
+                } else {
+                    a.bswap(r);
+                    a.lea(r, asmjit::x86::ptr(r, r, 2, static_cast<int32_t>(k_add)));
+                }
+                if (max_loops)
+                    a.bswap(r);
+                a.pop(r);
+                X86Insn li{};
+                const auto& lb = ch.textSection()->buffer();
+                li.bytes.assign(lb.data(), lb.data() + lb.size());
+                out_insns.push_back(move(li));
+                ++stat_loop_obf;
+                ++loop_sites;
+            }
 
             // Try compact x86-32 VM lifting on straight-line 2..8 instruction sequences.
             if (!is_tgt && vm_sites < 4u && i + 1u < xf.insns.size() && (rng() % 8u) == 0u) {
@@ -3596,13 +3688,16 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     summary_.fns_protected = stat_fns;
     summary_.fns_virtualized = stat_vm;
     summary_.fns_skipped = (functions.size() > stat_fns) ? static_cast<uint32_t>(functions.size() - stat_fns) : 0u;
+    summary_.loops_obfuscated = stat_loop_obf;
+    summary_.loop_hoisted = stat_loop_hoist;
     summary_.enc_strings = str_cnt;
     summary_.lazy_strings = 0u;
     summary_.ephemeral_strings = 0u;
     summary_.hidden_imports = iat_cnt;
     summary_.seal_windows = hdr.win_count;
     summary_.cfg_cleared = (pe && !pe->has_cfg());
-    dbg_log(
-        "[dbg] x86 summary: fns=%u vm=%u mut=%u opaque=%u desync=%u hl_moved=%u enc_str=%u hidden_iat=%u stub=%zu\n",
-        stat_fns, stat_vm, stat_mut, stat_op, stat_desync, moved_hl_count, str_cnt, iat_cnt, sb.size());
+    dbg_log("[dbg] x86 summary: fns=%u vm=%u mut=%u opaque=%u desync=%u loops=%u hoist=%u hl_moved=%u enc_str=%u "
+            "hidden_iat=%u stub=%zu\n",
+            stat_fns, stat_vm, stat_mut, stat_op, stat_desync, stat_loop_obf, stat_loop_hoist, moved_hl_count, str_cnt,
+            iat_cnt, sb.size());
 }

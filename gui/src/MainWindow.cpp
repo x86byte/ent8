@@ -102,6 +102,8 @@ namespace {
     vector<LayerSpec> buildLayerSpecs(const QString& profile, const PeReport& rep) {
         const bool isLight = (profile == "light");
         const bool isMax = (profile == "max");
+        const bool isX86 = (rep.valid && rep.arch == "x86");
+        const bool isNative = (rep.valid && rep.isNative);
         const QColor cOn("#6A9955");
         const QColor cOff("#808080");
         const QColor cWarn("#CCA700");
@@ -126,29 +128,51 @@ namespace {
                                         "can re-sign after protection."
                                       : "Target has no Authenticode signature. ent8 does not sign binaries.";
 
+        const QString ent8SigState = isNative ? "SKIP" : "ON";
+        const QColor ent8SigColor = isNative ? cOff : cOn;
+        const QString ent8SigDetail = isNative ? "Native drivers omit DOS-stub signature coupling"
+                                               : "Protected by ent8 - x86byte @ DOS stub 0x40 (key-coupled)";
+
+        const QString oepDetail = isX86 ? "3-stage OepVm (PE32), encrypted on disk, blinded return RVA"
+                                        : "3-stage OepVm, encrypted on disk, zero-RWX exec, blinded return RVA";
+        const QString cetState = isX86 ? "N/A" : "ON";
+        const QColor cetColor = isX86 ? cOff : cOn;
+        const QString cetDetail = isX86 ? "PE32 x86 target (shadow-stack CET transfer is x64 only)"
+                                        : "Randomized indirect register transfer (rax / r10 / r11)";
+        const QString strDetail =
+            isX86 ? "Eager string encryption (x86)" : "Eager and lazy string encryption with CSPRNG keys";
+        const QString mbState = (isLight || isX86) ? (isX86 ? "N/A" : "OFF") : "ON";
+        const QColor mbColor = (isLight || isX86) ? cOff : cOn;
         const QString mbDetail =
-            isLight ? "Disabled in light profile"
-                    : (isMax ? "Intra-VM CFG lifting (<400 insns)" : "Intra-VM CFG lifting (<260 insns)");
+            isX86 ? "x64 only (x86 uses compact straight-line VM)"
+                  : (isLight ? "Disabled in light profile"
+                             : (isMax ? "Intra-VM CFG lifting (<400 insns)" : "Intra-VM CFG lifting (<260 insns)"));
+        const QString cffState = (isLight || isX86) ? (isX86 ? "N/A" : "OFF") : "ON";
+        const QColor cffColor = (isLight || isX86) ? cOff : cOn;
         const QString cffDetail =
-            isLight ? "Disabled in light profile" : "Control-flow flattening on eligible functions";
-        const QString loopDetail = isLight ? "Disabled in light profile"
-                                           : (isMax ? "Full ARX/MBA, induction, and VM loop obfuscation"
-                                                    : "Tiered flag-safe loop noise + O(1) preheader hoisting");
+            isX86 ? "x64 only"
+                  : (isLight ? "Disabled in light profile" : "Control-flow flattening on eligible functions");
+        const QString loopDetail = isLight
+                                       ? "Disabled in light profile"
+                                       : (isX86 ? "Flag-safe x86 loop noise + O(1) preheader hoist"
+                                                : (isMax ? "Full ARX/MBA, induction, and VM loop obfuscation"
+                                                         : "Tiered flag-safe loop noise + O(1) preheader hoisting"));
 
         return {
             {"Anti-Tamper", "ON", cOn, "Seals DOS/NT/section headers, .text, .rdata, stub tail, metadata"},
-            {"OEP VM", "ON", cOn, "3-stage OepVm, encrypted on disk, zero-RWX exec, blinded return RVA"},
-            {"CET Transfer", "ON", cOn, "Randomized indirect register transfer (rax / r10 / r11)"},
+            {"OEP VM", "ON", cOn, oepDetail},
+            {"CET Transfer", cetState, cetColor, cetDetail},
             {"Secret Wipe", wipeState, wipeColor, wipeDetail},
             {"Anti-Analysis", "ON", cOn, "Internal PEB, NtGlobalFlag, live RFLAGS.TF, RDTSC checks"},
             {"Trampolines", "ON", cOn, "Shuffled encrypted indirect FF 25 jump tables"},
-            {"String Encrypt", "ON", cOn, "Eager and lazy string encryption with CSPRNG keys"},
+            {"String Encrypt", "ON", cOn, strDetail},
             {"Import Hiding", "ON", cOn, "Custom resolver hides sensitive IAT entries"},
-            {"Multi-Block VM", isLight ? "OFF" : "ON", isLight ? cOff : cOn, mbDetail},
-            {"Flow Flatten", isLight ? "OFF" : "ON", isLight ? cOff : cOn, cffDetail},
+            {"Multi-Block VM", mbState, mbColor, mbDetail},
+            {"Flow Flatten", cffState, cffColor, cffDetail},
             {"Hot Loops", isLight ? "OFF" : "ON", isLight ? cOff : cOn, loopDetail},
             {"Debug Strip", "ON", cOn, "Removes CodeView/PDB path; preserves CET metadata"},
-            {"Signature", sigState, sigColor, sigDetail},
+            {"Authenticode", sigState, sigColor, sigDetail},
+            {"ent8 Signature", ent8SigState, ent8SigColor, ent8SigDetail},
             {"Sections", "ON", cOn, "Watermarked .ent8<n> section names randomized per build"},
             {"Random / I/O", "ON", cOn, "BCryptGenRandom seed, atomic save, self-overwrite refusal"},
         };
@@ -205,6 +229,19 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     proc_->setProcessChannelMode(QProcess::MergedChannels);
     connect(proc_, &QProcess::readyReadStandardOutput, this, &MainWindow::handleOutput);
     connect(proc_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this, &MainWindow::handleFinished);
+    connect(proc_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError err) {
+        if (cancelRequested_ || !runTickTimer_->isActive())
+            return;
+        runTickTimer_->stop();
+        setRunning(false);
+        const double secs = static_cast<double>(runTimer_.elapsed()) / 1000.0;
+        const QString msg = QString("Failed to launch/run protection engine (%1, error %2).")
+                                .arg(proc_->errorString())
+                                .arg(static_cast<int>(err));
+        statusState_->setText("Launch failed");
+        appendLog(msg);
+        updateProtectDialogDone(false, false, secs, msg);
+    });
 
     runTickTimer_ = new QTimer(this);
     runTickTimer_->setInterval(100);

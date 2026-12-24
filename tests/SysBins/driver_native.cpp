@@ -30,7 +30,7 @@ static __forceinline uint32_t k_crc_step(uint32_t crc, uint32_t word) {
 }
 
 __declspec(noinline) uint32_t k_xtea_enc(uint32_t* v, const uint32_t k[4]) {
-    volatile uint32_t scratch[4]{ v[0], v[1], k[0], k[1] };
+    volatile uint32_t scratch[4]{v[0], v[1], k[0], k[1]};
     uint32_t v0 = scratch[0], v1 = scratch[1], sum = 0u, delta = 0x9E3779B9u;
     for (uint32_t i = 0; i < 16u; ++i) {
         v0 += (((v1 << 4) ^ (v1 >> 5)) + v1) ^ (sum + k[sum & 3u]);
@@ -43,7 +43,7 @@ __declspec(noinline) uint32_t k_xtea_enc(uint32_t* v, const uint32_t k[4]) {
 }
 
 __declspec(noinline) uint64_t k_ring_fold(uint32_t seed) {
-    volatile uint64_t frame_buf[4]{ seed, g_driver_cookie, 0, 0 };
+    volatile uint64_t frame_buf[4]{seed, g_driver_cookie, 0, 0};
     uint64_t acc = frame_buf[0] ^ frame_buf[1];
     for (uint32_t i = 0; i < 64u; ++i) {
         g_ring[i] = k_crc_step(seed + i * 0x9E3779B1u, (uint32_t)(acc >> (i & 15u)));
@@ -56,8 +56,8 @@ __declspec(noinline) uint64_t k_ring_fold(uint32_t seed) {
 __declspec(noinline) uint32_t k_dispatch_irp(const FakeIrpPacket* pkt) {
     if (!pkt)
         return 0xC000000Du;
-    uint32_t v[2] = { pkt->ioctl, pkt->length };
-    uint32_t key[4] = { 0x13572468u, 0x9BDF0246u, 0xCAFEBABEu, 0xDEADC0DEu };
+    uint32_t v[2] = {pkt->ioctl, pkt->length};
+    uint32_t key[4] = {0x13572468u, 0x9BDF0246u, 0xCAFEBABEu, 0xDEADC0DEu};
     uint32_t chk = k_xtea_enc(v, key);
     uint64_t h = k_splitmix64((((uint64_t)v[0] << 32) | v[1]) ^ chk);
     for (uint32_t i = 0; i < 4u; ++i)

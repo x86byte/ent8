@@ -119,10 +119,13 @@ set_target_properties(ent8 PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
-add_executable(ent8_tests tests/unit_tests.cpp)
-target_link_libraries(ent8_tests PRIVATE ent8_lib)
-set_target_properties(ent8_tests PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
-)
-enable_testing()
-add_test(NAME ent8_unit_tests COMMAND ent8_tests)
+option(BUILD_TESTING "Build ent8 unit tests" ON)
+if(BUILD_TESTING)
+    add_executable(ent8_tests tests/unit_tests.cpp)
+    target_link_libraries(ent8_tests PRIVATE ent8_lib)
+    set_target_properties(ent8_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+    enable_testing()
+    add_test(NAME ent8_unit_tests COMMAND ent8_tests)
+endif()

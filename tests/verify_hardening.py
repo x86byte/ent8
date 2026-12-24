@@ -34,10 +34,29 @@ def parse_pe(data: bytes) -> dict:
     return {"ep": ep, "dbg": (dbg_rva, dbg_sz), "sections": secs}
 
 
+def rva_to_file_offset(pe: dict, rva: int) -> int | None:
+    for _, va, vsz, rptr, rsz, _ in pe["sections"]:
+        span = max(vsz, rsz)
+        if va <= rva < va + span:
+            off = rptr + (rva - va)
+            if off < rptr + rsz:
+                return off
+    return None
+
+
 def check_debug_stripped(data: bytes, pe: dict, label: str) -> list[str]:
     errs = []
-    if pe["dbg"] != (0, 0):
-        errs.append(f"{label}: IMAGE_DIRECTORY_ENTRY_DEBUG not zeroed: {pe['dbg']}")
+    dbg_rva, dbg_sz = pe["dbg"]
+    if (dbg_rva, dbg_sz) != (0, 0):
+        # Allow only IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS (type 20) CET metadata entries.
+        foff = rva_to_file_offset(pe, dbg_rva)
+        if foff is None or dbg_sz < 28 or (dbg_sz % 28) != 0 or foff + dbg_sz > len(data):
+            errs.append(f"{label}: IMAGE_DIRECTORY_ENTRY_DEBUG malformed or non-empty: {pe['dbg']}")
+        else:
+            for i in range(0, dbg_sz, 28):
+                dbg_type = struct.unpack_from("<I", data, foff + i + 12)[0]
+                if dbg_type != 20:
+                    errs.append(f"{label}: disallowed IMAGE_DEBUG_DIRECTORY entry type={dbg_type}")
     for m in re.finditer(rb"RSDS.{20}[^\x00]{1,260}\.pdb", data, re.DOTALL):
         errs.append(f"{label}: leaked CodeView RSDS PDB path at file offset {hex(m.start())}")
     for m in re.finditer(rb"NB10.{8}[^\x00]{1,260}\.pdb", data, re.DOTALL):
@@ -68,6 +87,7 @@ def self_test() -> int:
     so = opt + 0xF0
     buf[so : so + 8] = b".ndata\x00\x00"
     struct.pack_into("<IIII", buf, so + 8, 0x200, 0x200, 0x200, 0x200)
+    struct.pack_into("<I", buf, 0x200 + 12, 2)  # IMAGE_DEBUG_TYPE_CODEVIEW
     buf[0x240:0x244] = b"RSDS"
     buf[0x258:0x262] = b"C:\\a\\b.pdb"
     pe = parse_pe(bytes(buf))
@@ -75,6 +95,14 @@ def self_test() -> int:
     sec_errs = check_no_default_sections(pe, "synthetic")
     if len(dbg_errs) < 2 or len(sec_errs) != 1:
         print(f"FAIL self-test: dbg_errs={dbg_errs} sec_errs={sec_errs}", file=sys.stderr)
+        return 1
+    # Verify type 20 (EX_DLLCHARACTERISTICS / CET metadata) is accepted without PDB paths.
+    cet_buf = bytearray(buf)
+    struct.pack_into("<I", cet_buf, 0x200 + 12, 20)
+    cet_buf[0x240:0x262] = b"\x00" * (0x262 - 0x240)
+    cet_pe = parse_pe(bytes(cet_buf))
+    if check_debug_stripped(bytes(cet_buf), cet_pe, "synthetic_cet"):
+        print("FAIL self-test: type 20 CET debug entry rejected", file=sys.stderr)
         return 1
     print("PASS: verify_hardening.py self-test")
     return 0

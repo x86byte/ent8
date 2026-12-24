@@ -418,6 +418,8 @@ int wmain(int argc, wchar_t* argv[]) {
         }
         const auto& sm = obf.summary();
         log_printf(MSG_INFO "Protection summary:\n");
+        if (sm.is_rust)
+            log_printf("    Toolchain : Rust\n");
         log_printf("    Functions : %u protected, %u skipped (of %u)\n", sm.fns_protected, sm.fns_skipped,
                    sm.fns_total);
         log_printf("    Strings   : %u eager, %u lazy (%u ephemeral)\n", sm.enc_strings, sm.lazy_strings,

@@ -44,11 +44,13 @@ struct Handler {
     virtual ~Handler() = default;
     virtual uint64_t step(uint64_t x, uint32_t i) const = 0;
 };
+
 struct MulHandler final : Handler {
     uint64_t step(uint64_t x, uint32_t i) const override {
         return rotl64(x ^ (0x9E3779B97F4A7C15ULL + i), (uint8_t)((i % 29u) + 1u)) * 0xBF58476D1CE4E5B9ULL;
     }
 };
+
 struct MixHandler final : Handler {
     uint64_t step(uint64_t x, uint32_t i) const override {
         return splitmix_step(x + ((uint64_t)i * 0x517CC1B727220A95ULL));
@@ -70,13 +72,13 @@ int main() {
     }
     sort(vals.begin(), vals.end());
 
-    uint32_t xtea_pair[2] = { vals[17], vals[291] };
-    const uint32_t key[4] = { 0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u };
+    uint32_t xtea_pair[2] = {vals[17], vals[291]};
+    const uint32_t key[4] = {0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u};
     xtea_rounds(xtea_pair, key);
 
     MulHandler mh;
     MixHandler xh;
-    const Handler* table[2] = { &mh, &xh };
+    const Handler* table[2] = {&mh, &xh};
     uint64_t state = ((uint64_t)xtea_pair[0] << 32) | xtea_pair[1];
     for (uint32_t i = 0; i < 640u; ++i)
         state = table[i & 1u]->step(state, i);
@@ -101,12 +103,14 @@ int main() {
             slot_acc[tid] = acc;
         });
     }
-    for (auto& w : workers) w.join();
+    for (auto& w : workers)
+        w.join();
 
     uint64_t final_acc = state ^ (uint64_t)probe_acc ^ (uint64_t)caught;
-    for (uint64_t s : slot_acc) final_acc ^= s;
+    for (uint64_t s : slot_acc)
+        final_acc ^= s;
     uint32_t digest = fnv1a_buf(reinterpret_cast<const uint8_t*>(&final_acc), sizeof(final_acc));
-    printf("sys_pdbless_ok=1 state=%016llx caught=%d probe=%d digest=%08x\n",
-        (unsigned long long)final_acc, caught, probe_acc, digest);
+    printf("sys_pdbless_ok=1 state=%016llx caught=%d probe=%d digest=%08x\n", (unsigned long long)final_acc, caught,
+           probe_acc, digest);
     return 0;
 }

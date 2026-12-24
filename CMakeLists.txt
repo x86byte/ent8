@@ -158,6 +158,18 @@ set_target_properties(ent8 PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
+if(UNIX AND NOT APPLE)
+    install(TARGETS ent8 RUNTIME DESTINATION bin)
+    if(ENT8_HAVE_QT6)
+        install(FILES gui/resources/ent8.png
+            DESTINATION share/icons/hicolor/512x512/apps
+        )
+        install(FILES installer/linux/ent8.desktop
+            DESTINATION share/applications
+        )
+    endif()
+endif()
+
 option(BUILD_TESTING "Build ent8 unit tests" ON)
 if(BUILD_TESTING)
     add_executable(ent8_tests tests/unit_tests.cpp)

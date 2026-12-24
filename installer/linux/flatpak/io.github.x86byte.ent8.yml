@@ -1,0 +1,22 @@
+app-id: io.github.x86byte.ent8
+runtime: org.kde.Platform
+runtime-version: '6.8'
+sdk: org.kde.Sdk
+command: ent8
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  - --filesystem=home
+modules:
+  - name: ent8
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DBUILD_TESTING=OFF
+      - -DENT8_BUILD_GUI=ON
+    sources:
+      - type: git
+        url: https://github.com/x86byte/ent8.git
+        tag: v1.0.0

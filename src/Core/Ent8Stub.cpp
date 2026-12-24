@@ -192,15 +192,32 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 if (strcmp(en, api_name) == 0) {
                     const uint32_t frva = funcs[ords[ni]];
                     if (frva >= exp_dd.VirtualAddress && frva < exp_dd.VirtualAddress + exp_dd.Size)
-                        return false; // forwarded export string
+                        break; // forwarded in this DLL; keep searching other core DLLs
                     return frva != 0u;
                 }
             }
         }
-#else
-        (void)api_name;
-#endif
         return false;
+#else
+        // On non-Windows hosts we cannot inspect live kernel32/kernelbase/ntdll export tables.
+        // Exclude the 8 APIs known to be forwarded-only across Windows 11 core DLLs; the
+        // runtime PEB walker skips forwarded entries and resolves direct exports across all 3 DLLs.
+        static const char* const kForwardedOnly[] = {
+            "HeapAlloc",
+            "HeapReAlloc",
+            "HeapSize",
+            "InitializeCriticalSection",
+            "EnterCriticalSection",
+            "LeaveCriticalSection",
+            "DeleteCriticalSection",
+            "InitializeSListHead",
+        };
+        for (const char* fw : kForwardedOnly) {
+            if (strcmp(api_name, fw) == 0)
+                return false;
+        }
+        return true;
+#endif
     };
     uint32_t total_imp_count = 0u;
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT &&
@@ -1497,6 +1514,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         asmjit::Label rm_next = ra.newLabel(), rm_match = ra.newLabel(), not_found = ra.newLabel();
         asmjit::Label loop_n = ra.newLabel(), hash_l = ra.newLabel(), hash_done = ra.newLabel();
         ra.push(x86::rbx);
+        ra.push(x86::rsi);
         ra.push(x86::r12);
         ra.mov(x86::r12d, x86::ecx);
         ra.mov(x86::rbx, x86::rax);
@@ -1572,12 +1590,25 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C));
         ra.add(x86::r10, x86::r9);
         ra.mov(x86::eax, x86::dword_ptr(x86::r10, x86::rcx, 2));
+        ra.test(x86::eax, x86::eax);
+        ra.jz(rm_next);
+        // Skip forwarded exports (RVA inside DataDirectory[EXPORT]) so mixed core APIs resolve directly.
+        ra.mov(x86::r11d, x86::dword_ptr(x86::r9, 0x3C));
+        ra.add(x86::r11, x86::r9);
+        ra.mov(x86::esi, x86::dword_ptr(x86::r11, 0x88));
+        ra.mov(x86::r11d, x86::dword_ptr(x86::r11, 0x8C));
+        ra.mov(x86::ecx, x86::eax);
+        ra.sub(x86::ecx, x86::esi);
+        ra.cmp(x86::ecx, x86::r11d);
+        ra.jb(rm_next);
         ra.add(x86::rax, x86::r9);
         ra.pop(x86::r12);
+        ra.pop(x86::rsi);
         ra.pop(x86::rbx);
         ra.ret();
         ra.bind(not_found);
         ra.pop(x86::r12);
+        ra.pop(x86::rsi);
         ra.pop(x86::rbx);
         ra.xor_(x86::eax, x86::eax);
         ra.ret();

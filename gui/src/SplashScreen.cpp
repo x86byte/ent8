@@ -29,7 +29,7 @@ using namespace std;
 namespace {
     constexpr int kSplashW = 560;
     constexpr int kSplashH = 264;
-    constexpr int kDurationMs = 1800;
+    constexpr int kDurationMs = 1000;
 
     QString phaseLabel(int pct) {
         if (pct < 30)

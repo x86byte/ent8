@@ -4,6 +4,7 @@ ent8 is a Bin2Bin x64 Windows PE binary obfuscator. It accepts compiled 64-bit W
 
 ## Contents
 
+- [Installation](installation.md): release packages, Windows/Linux setup, checksum verification, building from source, and CLI flags.
 - [Architecture](architecture.md): binary rewriting pipeline, PE section layout, analysis profiles, and dependencies.
 - [Features](features.md): catalog of control-flow, algebraic, opaque-predicate, and anti-disassembly transforms.
 - [Language Support](languages.md): C/C++, Rust, and other native x64 PE targets.

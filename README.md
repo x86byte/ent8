@@ -20,59 +20,9 @@ It operates directly on compiled x64 and x86 PE binaries without source code mod
 
 For full technical details, see [doc/features.md](doc/features.md).
 
-## Building
+## Installation
 
-### Windows
-
-Requirements: Windows 10/11 x64, Visual Studio 2022 or newer (MSVC C++20), CMake 3.20 or newer.
-
-```sh
-git clone https://github.com/x86byte/ent8.git
-cd ent8
-cmake -S . -B build -A x64
-cmake --build build --config Release --parallel
-```
-
-All dependencies (`Zydis`, `Zycore`, `AsmJit`, `raw_pdb`) are fetched automatically via CMake FetchContent. The compiled binary is written to `build\bin\Release\ent8.exe`.
-
-### Linux
-
-Requirements: Linux x86-64, GCC 12+ or Clang 15+ (C++20), CMake 3.20 or newer, Ninja (or Make), and Git. Install `qt6-base-dev` (or pass `-DENT8_BUILD_GUI=OFF` for CLI-only) to include the Qt6 GUI in the single `ent8` binary.
-
-```sh
-git clone https://github.com/x86byte/ent8.git
-cd ent8
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
-```
-
-When built with Qt6 Widgets, `build/bin/ent8` is a unified GUI and CLI executable matching the Windows GUI. Prebuilt Linux x86-64 releases include:
-
-- `ent8-1.0.0-linux-x86_64.deb`: Debian/Ubuntu one-click installer (double-click in your package manager or run `sudo apt install ./ent8-1.0.0-linux-x86_64.deb`); installs to `/opt/ent8`, links `/usr/bin/ent8`, and adds the application menu launcher and icon.
-- `ent8-1.0.0-linux-x86_64.tar.gz`: portable archive with no installation required.
-
-Both packages bundle the required Qt6 shared libraries and platform plugins (dynamically linked against glibc 2.43; build from source on older distributions).
-
-On Linux, launch the GUI with no arguments (or `--gui [file]`), or run CLI mode by passing options or a target PE file (`x64` or `x86`, producing `.ent8.exe`, `.ent8.dll`, or `.ent8.sys` outputs):
-
-```sh
-./build/bin/ent8
-./build/bin/ent8 --gui target.exe
-./build/bin/ent8 target.exe
-./build/bin/ent8 --profile balanced -o out.ent8.exe target.exe
-```
-
-Note: Linux host builds skip live `GetModuleHandleA` export verification for x64 IAT hiding and conservatively leave x64 IAT entries visible (x86 import hiding works normally).
-
-Optional CLI flags:
-
-- `--gui [path]`: launch the graphical interface (optionally loading `<path>`)
-- `-o, --output <path>`: write protected PE to `<path>`
-- `--profile <mode>`: `light`, `balanced` (default), or `max`
-- `--include-fn <substr>` / `--exclude-fn <substr>`: filter functions by substring (repeatable)
-- `--watermark`: use `.ent80`/`.ent81`/`.ent82` section names instead of randomized per-build names
-- `-v, --version` / `-h, --help`: version and usage info
+Download prebuilt Windows and Linux packages from [GitHub Releases](https://github.com/x86byte/ent8/releases/tag/v1.0.0), or follow the step-by-step instructions (installers, portable archives, checksum verification, and building from source) in [doc/installation.md](doc/installation.md).
 
 ## Usage
 
@@ -112,6 +62,7 @@ ent8 automatically detects Rust binaries, separates statically-linked runtime an
 
 ## Documentation
 
+- [Installation](doc/installation.md)
 - [Architecture Diagram (MP4)](https://github.com/user-attachments/assets/19ba902c-07cb-4b6e-a31c-3c2d9025b3e8)
 - [Features](doc/features.md)
 - [Architecture](doc/architecture.md)

@@ -59,10 +59,10 @@ def run_timed(cmd: list[str], cwd: Path, iters: int = 3) -> tuple[int, str, str,
 def check_oep_leaks(path: Path) -> list[str]:
     data = path.read_bytes()
     is64, _, secs = parse_pe(data)
-    stub = next((s for s in secs if s[0] == ".ent81"), None)
-    textx = next((s for s in secs if s[0] == ".ent82"), None)
+    stub = next((s for s in secs if s[0] == ".ent81"), secs[-2] if len(secs) >= 3 else None)
+    textx = next((s for s in secs if s[0] == ".ent82"), secs[-1] if len(secs) >= 3 else None)
     if not stub or not textx:
-        return ["missing .ent81/.ent82"]
+        return ["missing stub/textx sections"]
     lim = 8192
     sb = data[stub[3] : stub[3] + lim]
     tb = data[textx[3] : textx[3] + textx[4]]
@@ -87,8 +87,8 @@ def run_tamper(orig_path: Path, prot_path: Path, tmp_dir: Path) -> tuple[int, in
     _, orig_ep, _ = parse_pe(orig_b)
     prot_b = prot_path.read_bytes()
     _, _, secs = parse_pe(prot_b)
-    stub = next(s for s in secs if s[0] == ".ent81")
-    textx = next(s for s in secs if s[0] == ".ent82")
+    stub = next((s for s in secs if s[0] == ".ent81"), secs[-2])
+    textx = next((s for s in secs if s[0] == ".ent82"), secs[-1])
     sb = prot_b[stub[3] : stub[3] + 8192]
     tb_end = textx[3] + len(prot_b[textx[3] : textx[3] + textx[4]].rstrip(b"\x00"))
     oep_off = next((rp + (orig_ep - va) for _, va, _, rp, rsz in secs if va <= orig_ep < va + rsz), None)

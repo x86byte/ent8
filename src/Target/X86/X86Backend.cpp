@@ -1091,6 +1091,11 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 memcpy(buf + xf.orig_rva, mv, 2u);
                 write_x86_ff25(xf.orig_rva + 2u);
                 end_off = 8u;
+            } else if (xf.size >= 8u && (ent8_rand32() & 1u) != 0u) {
+                buf[xf.orig_rva + 0u] = 0x66u;
+                buf[xf.orig_rva + 1u] = 0x90u;
+                write_x86_ff25(xf.orig_rva + 2u);
+                end_off = 8u;
             } else {
                 write_x86_ff25(xf.orig_rva);
                 end_off = 6u;
@@ -1098,11 +1103,35 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             if (xf.size > end_off && !pe->pdb_hint().empty())
                 memset(buf + xf.orig_rva + end_off, 0xCC, xf.size - end_off);
         } else if (xf.size >= 5u) {
-            if (xf.size > 5u && !pe->pdb_hint().empty())
-                memset(buf + xf.orig_rva + 5u, 0xCC, xf.size - 5u);
-            int32_t disp = (int32_t)(xf.new_rva - (xf.orig_rva + 5u));
-            buf[xf.orig_rva] = 0xE9u;
-            memcpy(buf + xf.orig_rva + 1u, &disp, sizeof(disp));
+            const uint32_t dform = ent8_rand32() % 4u;
+            uint32_t pfx = 0u;
+            if (dform == 1u && xf.size >= 9u) {
+                const uint32_t max_skip = min<uint32_t>(5u, xf.size - 7u);
+                const uint32_t skip = (max_skip > 2u) ? (2u + (ent8_rand32() % (max_skip - 1u))) : 2u;
+                buf[xf.orig_rva + 0u] = 0xEBu;
+                buf[xf.orig_rva + 1u] = static_cast<uint8_t>(skip);
+                for (uint32_t k = 0; k < skip; ++k)
+                    buf[xf.orig_rva + 2u + k] = (k & 1u) ? 0x90u : 0xCCu;
+                pfx = 2u + skip;
+            } else if (dform == 2u && xf.size >= 8u) {
+                buf[xf.orig_rva + 0u] = 0x0Fu;
+                buf[xf.orig_rva + 1u] = 0x1Fu;
+                buf[xf.orig_rva + 2u] = 0x00u;
+                pfx = 3u;
+            } else if (dform == 3u && xf.size >= 7u) {
+                buf[xf.orig_rva + 0u] = 0x66u;
+                buf[xf.orig_rva + 1u] = 0x90u;
+                pfx = 2u;
+            } else if (xf.size >= 6u && (ent8_rand32() & 1u) != 0u) {
+                buf[xf.orig_rva + 0u] = 0x90u;
+                pfx = 1u;
+            }
+            const uint32_t end_off = pfx + 5u;
+            if (xf.size > end_off && !pe->pdb_hint().empty())
+                memset(buf + xf.orig_rva + end_off, 0xCC, xf.size - end_off);
+            int32_t disp = (int32_t)(xf.new_rva - (xf.orig_rva + pfx + 5u));
+            buf[xf.orig_rva + pfx] = 0xE9u;
+            memcpy(buf + xf.orig_rva + pfx + 1u, &disp, sizeof(disp));
         }
         ++stat_fns;
     }
@@ -1489,13 +1518,29 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
 
     // Break verbatim TimeDateStamp correlation, rename .00cfg to .ent83+ watermark, and keep .reloc mapped.
     const char* x86_cfg_name = ".00cfg";
-    char x86_cfg_buf[8]{};
+    char x86_cfg_buf[16]{};
     if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
         pe->file_hdr()->TimeDateStamp = (ent8_rand32() | 1u);
         if (auto* cfg_s = pe->section(".00cfg")) {
-            for (int ci = 3; ci <= 9; ++ci) {
-                snprintf(x86_cfg_buf, sizeof(x86_cfg_buf), ".ent8%d", ci);
-                if (!pe->section(x86_cfg_buf)) {
+            if (config_.watermark) {
+                for (int ci = 3; ci <= 9; ++ci) {
+                    snprintf(x86_cfg_buf, sizeof(x86_cfg_buf), ".ent8%d", ci);
+                    if (!pe->section(x86_cfg_buf)) {
+                        memset(cfg_s->Name, 0, sizeof(cfg_s->Name));
+                        memcpy(cfg_s->Name, x86_cfg_buf, strlen(x86_cfg_buf));
+                        x86_cfg_name = x86_cfg_buf;
+                        break;
+                    }
+                }
+            } else {
+                for (int attempt = 0; attempt < 256; ++attempt) {
+                    const uint32_t len = 5u + (ent8_rand32() % 2u);
+                    x86_cfg_buf[0] = '.';
+                    for (uint32_t k = 0; k < len; ++k)
+                        x86_cfg_buf[1u + k] = static_cast<char>('a' + (ent8_rand32() % 26u));
+                    x86_cfg_buf[1u + len] = '\0';
+                    if (strncmp(x86_cfg_buf, ".ent8", 5) == 0 || pe->section(x86_cfg_buf))
+                        continue;
                     memset(cfg_s->Name, 0, sizeof(cfg_s->Name));
                     memcpy(cfg_s->Name, x86_cfg_buf, strlen(x86_cfg_buf));
                     x86_cfg_name = x86_cfg_buf;
@@ -2967,6 +3012,18 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.bind(wh_ok);
     }
 
+    const uint32_t x86_vm_enc_mul = ent8_rand32() | 1u;
+    const uint32_t x86_vm_enc_add = ent8_rand32() | 1u;
+    const uint32_t x86_vm_ks_mul = (ent8_rand32() | 1u) | 0x01000001u;
+    const uint32_t x86_vm_ks_add = ent8_rand32() | 1u;
+    const uint32_t x86_vm_alloc_sz = (x86_vm_code_sz + 0xFFFu) & ~0xFFFu;
+    const uint32_t x86_h_nt_alloc =
+        x86_fnv1a_cstr("NtAllocateVirtualMemory", seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
+    const uint32_t x86_h_nt_prot_vm =
+        x86_fnv1a_cstr("NtProtectVirtualMemory", seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
+    const uint32_t x86_h_nt_free =
+        x86_fnv1a_cstr("NtFreeVirtualMemory", seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
+
     // Invoke 32-bit table-driven OEP VM engine in .textx.
     {
         a.push(x::ebp); // save image_base
@@ -3021,52 +3078,198 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.xor_(x::eax, static_cast<int32_t>(x86_oep_vm.ptr_mask));
         a.xor_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_rva + x86_oep_slots.vm_code_off)));
         a.add(x::eax, x::ebp); // eax = vm_code VA
-        a.push(x::eax);        // save vm_code VA at [esp], bad_delta at [esp+4], img_base at [esp+8]
 
-        // Hash entire VM engine code [0..x86_vm_code_sz) into edx.
-        asmjit::Label vmh32_l = a.newLabel();
-        a.mov(x::ebx, x::eax);
-        a.mov(x::ecx, static_cast<int32_t>(x86_vm_code_sz));
-        a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
-        a.bind(vmh32_l);
-        a.movzx(x::edx, x::byte_ptr(x::ebx));
-        a.xor_(x::eax, x::edx);
-        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
-        a.rol(x::eax, seal_hash_rot_);
-        a.inc(x::ebx);
-        a.dec(x::ecx);
-        a.jnz(vmh32_l);
+        if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
+            asmjit::Label x86_vm_bad = a.newLabel(), x86_dec_lp = a.newLabel(), vmh32_l = a.newLabel();
+            a.pop(x::edx); // bad_delta
+            a.pop(x::ebp); // image_base
+            a.sub(x::esp, 0x38);
+            a.mov(x::dword_ptr(x::esp, 0x18), x::edi); // win_mix
+            a.mov(x::dword_ptr(x::esp, 0x1C), x::esi); // tail_fnv
+            a.mov(x::dword_ptr(x::esp, 0x20), x::edx); // bad_delta
+            a.mov(x::dword_ptr(x::esp, 0x24), x::ebp); // image_base
+            a.mov(x::dword_ptr(x::esp, 0x28), x::eax); // vm_enc_src
 
-        // Save vm_fnv in ebx, pop vm_code VA into ecx, bad_delta into edx.
-        a.mov(x::ebx, x::eax); // vm_fnv
-        a.pop(x::ecx);         // vm_code VA
-        a.pop(x::edx);         // bad_delta
+            auto x86_resolve_to = [&](uint32_t h_val, int32_t off) {
+                a.mov(x::ecx, static_cast<int32_t>(h_val));
+                a.call(nt_find_lbl);
+                a.test(x::eax, x::eax);
+                a.jz(x86_vm_bad);
+                a.mov(x::dword_ptr(x::esp, off), x::eax);
+            };
+            x86_resolve_to(x86_h_nt_alloc, 0x0C);
+            x86_resolve_to(x86_h_nt_prot_vm, 0x10);
+            x86_resolve_to(x86_h_nt_free, 0x14);
 
-        // Compute ephemeral return blinding mask -> eax, push it across call ecx.
-        a.mov(x::eax, x::edi);
-        a.xor_(x::eax, x::esi);
-        a.xor_(x::eax, static_cast<int32_t>(x86_oep_vm.ret_blind_k0));
-        a.imul(x::eax, x::eax, static_cast<int32_t>(x86_oep_vm.sp_mul));
-        a.rol(x::eax, x86_oep_vm.ret_blind_rot);
-        a.push(x::ecx);
-        a.mov(x::ecx, x::ebx);
-        a.add(x::ecx, static_cast<int32_t>(x86_oep_vm.ret_blind_k1));
-        a.xor_(x::eax, x::ecx);
-        a.pop(x::ecx);
-        a.push(x::eax); // save ret_blind at [esp], img_base at [esp+4]
+            // Allocate PAGE_READWRITE region for OepVm.
+            a.mov(x::dword_ptr(x::esp, 0x00), 0);
+            a.mov(x::dword_ptr(x::esp, 0x04), static_cast<int32_t>(x86_vm_alloc_sz));
+            a.lea(x::ecx, x::dword_ptr(x::esp, 0x04));
+            a.lea(x::edx, x::dword_ptr(x::esp, 0x00));
+            a.push(0x04);   // PAGE_READWRITE
+            a.push(0x3000); // MEM_COMMIT | MEM_RESERVE
+            a.push(x::ecx); // &RegionSize
+            a.push(0);      // ZeroBits
+            a.push(x::edx); // &BaseAddress
+            a.push(-1);     // NtCurrentProcess
+            a.call(x::dword_ptr(x::esp, 0x0C + 24));
+            a.test(x::eax, x::eax);
+            a.jnz(x86_vm_bad);
 
-        // Push cdecl args: ndata_rva, bad_delta, mode_flag (2=wipe for EXEs), vm_fnv, tail_fnv, win_mix, image_base.
-        a.push(static_cast<int32_t>(ndata_rva));
-        a.push(x::edx);
-        a.push(x86_is_dll ? 0 : 2);
-        a.push(x::ebx);
-        a.push(x::esi);
-        a.push(x::edi);
-        a.push(x::ebp);
-        a.call(x::ecx);
-        a.add(x::esp, 28);
-        a.pop(x::edx); // restore ret_blind
-        a.pop(x::ebp); // restore image_base
+            // Decrypt OepVm into newly allocated RW buffer.
+            a.mov(x::edi, x::dword_ptr(x::esp, 0x00));
+            a.mov(x::esi, x::dword_ptr(x::esp, 0x28));
+            a.mov(x::ebp, x::dword_ptr(x::esp, 0x24));
+            a.mov(x::ebx, x::dword_ptr(x::esp, 0x18));
+            a.xor_(x::ebx, x::dword_ptr(x::esp, 0x1C));
+            a.imul(x::ebx, x::ebx, static_cast<int32_t>(x86_vm_enc_mul));
+            a.xor_(x::ebx, x::dword_ptr(
+                               x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+            a.xor_(x::ebx, static_cast<int32_t>(x86_vm_enc_add));
+            a.xor_(x::edx, x::edx);
+            a.bind(x86_dec_lp);
+            a.imul(x::ebx, x::ebx, static_cast<int32_t>(x86_vm_ks_mul));
+            a.add(x::ebx, static_cast<int32_t>(x86_vm_ks_add));
+            a.rol(x::ebx, 7);
+            a.mov(x::al, x::byte_ptr(x::esi, x::edx));
+            a.xor_(x::al, x::bl);
+            a.mov(x::byte_ptr(x::edi, x::edx), x::al);
+            a.inc(x::edx);
+            a.cmp(x::edx, static_cast<int32_t>(x86_vm_code_sz));
+            a.jb(x86_dec_lp);
+
+            // Hash decrypted VM engine code [0..x86_vm_code_sz) into [esp+0x2C].
+            a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
+            a.xor_(x::edx, x::edx);
+            a.bind(vmh32_l);
+            a.movzx(x::ecx, x::byte_ptr(x::edi, x::edx));
+            a.xor_(x::eax, x::ecx);
+            a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x::eax, seal_hash_rot_);
+            a.inc(x::edx);
+            a.cmp(x::edx, static_cast<int32_t>(x86_vm_code_sz));
+            a.jb(vmh32_l);
+            a.mov(x::dword_ptr(x::esp, 0x2C), x::eax);
+
+            // Flip RW -> RX (zero RWX).
+            a.mov(x::ebx, x::dword_ptr(x::esp, 0x00));
+            a.mov(x::dword_ptr(x::esp, 0x04), static_cast<int32_t>(x86_vm_alloc_sz));
+            a.lea(x::eax, x::dword_ptr(x::esp, 0x08));
+            a.lea(x::ecx, x::dword_ptr(x::esp, 0x04));
+            a.lea(x::edx, x::dword_ptr(x::esp, 0x00));
+            a.push(x::eax);
+            a.push(0x20); // PAGE_EXECUTE_READ
+            a.push(x::ecx);
+            a.push(x::edx);
+            a.push(-1);
+            a.call(x::dword_ptr(x::esp, 0x10 + 20));
+            a.test(x::eax, x::eax);
+            a.jnz(x86_vm_bad);
+
+            // Compute ephemeral return blinding mask -> [esp+0x30].
+            a.mov(x::eax, x::dword_ptr(x::esp, 0x18));
+            a.xor_(x::eax, x::dword_ptr(x::esp, 0x1C));
+            a.xor_(x::eax, static_cast<int32_t>(x86_oep_vm.ret_blind_k0));
+            a.imul(x::eax, x::eax, static_cast<int32_t>(x86_oep_vm.sp_mul));
+            a.rol(x::eax, x86_oep_vm.ret_blind_rot);
+            a.mov(x::ecx, x::dword_ptr(x::esp, 0x2C));
+            a.add(x::ecx, static_cast<int32_t>(x86_oep_vm.ret_blind_k1));
+            a.xor_(x::eax, x::ecx);
+            a.mov(x::dword_ptr(x::esp, 0x30), x::eax);
+
+            // Invoke decrypted OepVm via cdecl.
+            a.push(static_cast<int32_t>(ndata_rva));
+            a.push(x::dword_ptr(x::esp, 0x20 + 4));
+            a.push(x86_is_dll ? 0 : 2);
+            a.push(x::dword_ptr(x::esp, 0x2C + 12));
+            a.push(x::dword_ptr(x::esp, 0x1C + 16));
+            a.push(x::dword_ptr(x::esp, 0x18 + 20));
+            a.push(x::dword_ptr(x::esp, 0x24 + 24));
+            a.call(x::ebx);
+            a.add(x::esp, 28);
+            a.mov(x::dword_ptr(x::esp, 0x34), x::eax);
+
+            // Flip RX -> RW, wipe decrypted buffer, and release.
+            a.mov(x::dword_ptr(x::esp, 0x00), x::ebx);
+            a.mov(x::dword_ptr(x::esp, 0x04), static_cast<int32_t>(x86_vm_alloc_sz));
+            a.lea(x::eax, x::dword_ptr(x::esp, 0x08));
+            a.lea(x::ecx, x::dword_ptr(x::esp, 0x04));
+            a.lea(x::edx, x::dword_ptr(x::esp, 0x00));
+            a.push(x::eax);
+            a.push(0x04); // PAGE_READWRITE
+            a.push(x::ecx);
+            a.push(x::edx);
+            a.push(-1);
+            a.call(x::dword_ptr(x::esp, 0x10 + 20));
+            a.cld();
+            a.mov(x::edi, x::ebx);
+            a.mov(x::ecx, static_cast<int32_t>(x86_vm_code_sz));
+            a.xor_(x::eax, x::eax);
+            a.rep().stosb();
+            a.mov(x::dword_ptr(x::esp, 0x00), x::ebx);
+            a.mov(x::dword_ptr(x::esp, 0x08), 0);
+            a.lea(x::ecx, x::dword_ptr(x::esp, 0x08));
+            a.lea(x::edx, x::dword_ptr(x::esp, 0x00));
+            a.push(0x8000); // MEM_RELEASE
+            a.push(x::ecx);
+            a.push(x::edx);
+            a.push(-1);
+            a.call(x::dword_ptr(x::esp, 0x14 + 16));
+
+            a.mov(x::eax, x::dword_ptr(x::esp, 0x34));
+            a.mov(x::edx, x::dword_ptr(x::esp, 0x30));
+            a.mov(x::ebp, x::dword_ptr(x::esp, 0x24));
+            a.add(x::esp, 0x38);
+            asmjit::Label x86_vm_ok = a.newLabel();
+            a.jmp(x86_vm_ok);
+            a.bind(x86_vm_bad);
+            a.ud2();
+            a.bind(x86_vm_ok);
+        } else {
+            a.push(x::eax); // save vm_code VA at [esp], bad_delta at [esp+4], img_base at [esp+8]
+
+            // Hash entire VM engine code [0..x86_vm_code_sz) into ebx.
+            asmjit::Label vmh32_l = a.newLabel();
+            a.mov(x::ebx, x::eax);
+            a.mov(x::ecx, static_cast<int32_t>(x86_vm_code_sz));
+            a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
+            a.bind(vmh32_l);
+            a.movzx(x::edx, x::byte_ptr(x::ebx));
+            a.xor_(x::eax, x::edx);
+            a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x::eax, seal_hash_rot_);
+            a.inc(x::ebx);
+            a.dec(x::ecx);
+            a.jnz(vmh32_l);
+
+            a.mov(x::ebx, x::eax);
+            a.pop(x::ecx);
+            a.pop(x::edx);
+
+            a.mov(x::eax, x::edi);
+            a.xor_(x::eax, x::esi);
+            a.xor_(x::eax, static_cast<int32_t>(x86_oep_vm.ret_blind_k0));
+            a.imul(x::eax, x::eax, static_cast<int32_t>(x86_oep_vm.sp_mul));
+            a.rol(x::eax, x86_oep_vm.ret_blind_rot);
+            a.push(x::ecx);
+            a.mov(x::ecx, x::ebx);
+            a.add(x::ecx, static_cast<int32_t>(x86_oep_vm.ret_blind_k1));
+            a.xor_(x::eax, x::ecx);
+            a.pop(x::ecx);
+            a.push(x::eax);
+
+            a.push(static_cast<int32_t>(ndata_rva));
+            a.push(x::edx);
+            a.push(x86_is_dll ? 0 : 2);
+            a.push(x::ebx);
+            a.push(x::esi);
+            a.push(x::edi);
+            a.push(x::ebp);
+            a.call(x::ecx);
+            a.add(x::esp, 28);
+            a.pop(x::edx);
+            a.pop(x::ebp);
+        }
         asmjit::Label vm32_ok = a.newLabel();
         a.cmp(x::eax, x::edx);
         a.jne(vm32_ok);
@@ -3291,7 +3494,6 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     ent8::oep::Plan::patch_integrity_checks(x86_oep_eng, x86_epi_rva, x86_epi_len, x86_epi_fnv, x86_prolog_len,
                                             x86_prolog_fnv);
     ent8::oep::Plan::patch_decoy_fnv(x86_oep_eng, x86_oep_vm.hash_decoy_ndata(buf + ndata_rva, x86_oep_slots, true));
-    memcpy(buf + x86_code_rva, x86_oep_eng.code.data(), x86_oep_eng.code.size());
 
     hdr.stub_rva = stub_rva;
     hdr.stub_len = (uint32_t)hash_end_off;
@@ -3299,6 +3501,17 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         x86_fnv1a_span(buf + stub_rva, hash_end_off, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
     const uint32_t real_vm_hash = x86_fnv1a_span(x86_oep_eng.code.data(), x86_oep_eng.code.size(), seal_hash_basis_,
                                                  seal_hash_prime_, seal_hash_rot_);
+    if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
+        uint32_t ek = ((x86_win_mix ^ real_hash) * x86_vm_enc_mul) ^ hdr.session_salt ^ x86_vm_enc_add;
+        vector<uint8_t> enc_vm = x86_oep_eng.code;
+        for (size_t i = 0; i < enc_vm.size(); ++i) {
+            ek = _rotl(ek * x86_vm_ks_mul + x86_vm_ks_add, 7);
+            enc_vm[i] ^= static_cast<uint8_t>(ek);
+        }
+        memcpy(buf + x86_code_rva, enc_vm.data(), enc_vm.size());
+    } else {
+        memcpy(buf + x86_code_rva, x86_oep_eng.code.data(), x86_oep_eng.code.size());
+    }
     uint32_t x86_state[8]{};
     x86_oep_vm.derive_state(x86_win_mix, real_hash, real_vm_hash, x86_key_shares, 0u, x86_state);
     const auto x86_htab = x86_oep_vm.emit_encrypted_htab(x86_oep_eng.raw_handler_offs, x86_state);

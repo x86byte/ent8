@@ -800,7 +800,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     // Break verbatim TimeDateStamp correlation with the original PE, rename .00cfg to .ent83+ watermark,
     // and expand SizeOfHeaders to cover disk padding up to the first section so hdr_pad seals 100% of page 0.
     const char* cfg_sec_name = ".00cfg";
-    char cfg_buf[8]{};
+    char cfg_buf[16]{};
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
         const_cast<IMAGE_FILE_HEADER&>(nt->FileHeader).TimeDateStamp = (ent8_rand32() | 1u);
         uint32_t min_sec_va = UINT32_MAX;
@@ -813,9 +813,25 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             static_cast<uint64_t>(min_sec_va) <= buf_sz64)
             pe->set_size_of_headers(min_sec_va);
         if (auto* cfg_s = pe->section(".00cfg")) {
-            for (int ci = 3; ci <= 9; ++ci) {
-                snprintf(cfg_buf, sizeof(cfg_buf), ".ent8%d", ci);
-                if (!pe->section(cfg_buf)) {
+            if (config_.watermark) {
+                for (int ci = 3; ci <= 9; ++ci) {
+                    snprintf(cfg_buf, sizeof(cfg_buf), ".ent8%d", ci);
+                    if (!pe->section(cfg_buf)) {
+                        memset(cfg_s->Name, 0, sizeof(cfg_s->Name));
+                        memcpy(cfg_s->Name, cfg_buf, strlen(cfg_buf));
+                        cfg_sec_name = cfg_buf;
+                        break;
+                    }
+                }
+            } else {
+                for (int attempt = 0; attempt < 256; ++attempt) {
+                    const uint32_t len = 5u + (ent8_rand32() % 2u);
+                    cfg_buf[0] = '.';
+                    for (uint32_t k = 0; k < len; ++k)
+                        cfg_buf[1u + k] = static_cast<char>('a' + (ent8_rand32() % 26u));
+                    cfg_buf[1u + len] = '\0';
+                    if (strncmp(cfg_buf, ".ent8", 5) == 0 || pe->section(cfg_buf))
+                        continue;
                     memset(cfg_s->Name, 0, sizeof(cfg_s->Name));
                     memcpy(cfg_s->Name, cfg_buf, strlen(cfg_buf));
                     cfg_sec_name = cfg_buf;
@@ -1814,115 +1830,107 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.ret();
         }
         a.bind(nt_after);
+    }
 
-        // Save r11 (image_base) & rsp in rbx (callee-saved across syscall)
+    const uint32_t h_nt_qip_decl = keyed_hash_cstr("NtQueryInformationProcess");
+    const uint32_t h_nt_gct_decl = keyed_hash_cstr("NtGetContextThread");
+    const int32_t off_cflags_decl = (int32_t)offsetof(CONTEXT, ContextFlags);
+    const int32_t off_dr0_decl = (int32_t)offsetof(CONTEXT, Dr0);
+    const int32_t off_dr1_decl = (int32_t)offsetof(CONTEXT, Dr1);
+    const int32_t off_dr2_decl = (int32_t)offsetof(CONTEXT, Dr2);
+    const int32_t off_dr3_decl = (int32_t)offsetof(CONTEXT, Dr3);
+    auto emit_nt_ad_stage = [&](int stage) {
+        if (!has_nt_find)
+            return;
+        asmjit::Label ad_bad = a.newLabel(), ad_ok = a.newLabel();
+        auto emit_hook_chk = [&](const x86::Gp& fn_reg) {
+            a.cmp(x86::byte_ptr(fn_reg), (int8_t)0xCC);
+            a.je(ad_bad);
+            a.cmp(x86::byte_ptr(fn_reg), (int8_t)0xE9);
+            a.je(ad_bad);
+            a.cmp(x86::byte_ptr(fn_reg), (int8_t)0xEB);
+            a.je(ad_bad);
+            a.cmp(x86::word_ptr(fn_reg), (int16_t)0x25FF);
+            a.je(ad_bad);
+        };
         a.push(x86::r11);
+        a.push(x86::r12);
+        a.push(x86::r15);
+        a.push(x86::rbx);
         a.mov(x86::rbx, x86::rsp);
         a.and_(x86::rsp, -16);
-        a.sub(x86::rsp, 0x540);
-
-        // 1) ProcessDebugPort (7), ProcessDebugObjectHandle (0x1E), ProcessDebugFlags (0x1F)
-        //    via NtQueryInformationProcess with fail-closed lookup/status and inline-hook checks.
-        asmjit::Label nt_bad = a.newLabel(), nt_checks_done = a.newLabel();
-        auto emit_inline_hook_check = [&](const x86::Gp& fn_reg) {
-            a.cmp(x86::byte_ptr(fn_reg), (int8_t)0xCC);
-            a.je(nt_bad);
-            a.cmp(x86::byte_ptr(fn_reg), (int8_t)0xE9);
-            a.je(nt_bad);
-            a.cmp(x86::byte_ptr(fn_reg), (int8_t)0xEB);
-            a.je(nt_bad);
-            a.cmp(x86::word_ptr(fn_reg), (int16_t)0x25FF);
-            a.je(nt_bad);
-        };
-        {
-            a.mov(x86::ecx, (int32_t)h_nt_qip);
+        a.sub(x86::rsp, (stage == 3) ? 0x540 : 0x50);
+        if (stage == 0 || stage == 1 || stage == 2) {
+            a.mov(x86::ecx, (int32_t)h_nt_qip_decl);
             a.call(nt_find);
             a.test(x86::rax, x86::rax);
-            a.jz(nt_bad);
-            emit_inline_hook_check(x86::rax);
-            a.mov(x86::qword_ptr(x86::rsp, 0x38), x86::rax);
-
-            // 1a) ProcessDebugPort (class 7)
+            a.jz(ad_bad);
+            emit_hook_chk(x86::rax);
             a.mov(x86::qword_ptr(x86::rsp, 0x30), 0);
             a.mov(x86::qword_ptr(x86::rsp, 0x20), 0);
-            a.mov(x86::r9d, 8);
+            a.mov(x86::r9d, (stage == 2) ? 4 : 8);
             a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x30));
-            a.mov(x86::edx, 7);
+            a.mov(x86::edx, (stage == 0) ? 7 : ((stage == 1) ? 0x1E : 0x1F));
             a.mov(x86::rcx, -1);
             a.call(x86::rax);
-            a.test(x86::eax, x86::eax);
-            a.jnz(nt_bad);
-            a.cmp(x86::qword_ptr(x86::rsp, 0x30), 0);
-            a.jne(nt_bad);
-
-            // 1b) ProcessDebugObjectHandle (class 0x1E): clean process yields STATUS_PORT_NOT_SET (0xC0000353)
-            asmjit::Label dgo_clean = a.newLabel();
-            a.mov(x86::rax, x86::qword_ptr(x86::rsp, 0x38));
-            a.mov(x86::qword_ptr(x86::rsp, 0x30), 0);
-            a.mov(x86::qword_ptr(x86::rsp, 0x20), 0);
-            a.mov(x86::r9d, 8);
-            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x30));
-            a.mov(x86::edx, 0x1E);
-            a.mov(x86::rcx, -1);
-            a.call(x86::rax);
-            a.cmp(x86::eax, (int32_t)0xC0000353u);
-            a.je(dgo_clean);
-            a.test(x86::eax, x86::eax);
-            a.jnz(nt_bad);
-            a.cmp(x86::qword_ptr(x86::rsp, 0x30), 0);
-            a.jne(nt_bad);
-            a.bind(dgo_clean);
-
-            // 1c) ProcessDebugFlags (class 0x1F): 0 indicates debugger present
-            a.mov(x86::rax, x86::qword_ptr(x86::rsp, 0x38));
-            a.mov(x86::qword_ptr(x86::rsp, 0x30), 0);
-            a.mov(x86::qword_ptr(x86::rsp, 0x20), 0);
-            a.mov(x86::r9d, 4);
-            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x30));
-            a.mov(x86::edx, 0x1F);
-            a.mov(x86::rcx, -1);
-            a.call(x86::rax);
-            a.test(x86::eax, x86::eax);
-            a.jnz(nt_bad);
-            a.cmp(x86::dword_ptr(x86::rsp, 0x30), 0);
-            a.je(nt_bad);
-        }
-
-        // 2) Hardware Debug Registers (Dr0..Dr3) check via NtGetContextThread(-2, &ctx)
-        {
-            a.mov(x86::ecx, (int32_t)h_nt_gct);
+            if (stage == 0) {
+                a.test(x86::eax, x86::eax);
+                a.jnz(ad_bad);
+                a.cmp(x86::qword_ptr(x86::rsp, 0x30), 0);
+                a.jne(ad_bad);
+            } else if (stage == 1) {
+                asmjit::Label dgo_ok = a.newLabel();
+                a.cmp(x86::eax, (int32_t)0xC0000353u);
+                a.je(dgo_ok);
+                a.test(x86::eax, x86::eax);
+                a.jnz(ad_bad);
+                a.cmp(x86::qword_ptr(x86::rsp, 0x30), 0);
+                a.jne(ad_bad);
+                a.bind(dgo_ok);
+            } else {
+                a.test(x86::eax, x86::eax);
+                a.jnz(ad_bad);
+                a.cmp(x86::dword_ptr(x86::rsp, 0x30), 0);
+                a.je(ad_bad);
+            }
+        } else {
+            a.mov(x86::ecx, (int32_t)h_nt_gct_decl);
             a.call(nt_find);
             a.test(x86::rax, x86::rax);
-            a.jz(nt_bad);
-            emit_inline_hook_check(x86::rax);
-            a.lea(x86::rdi, x86::qword_ptr(x86::rsp, 0x40)); // 16-aligned CONTEXT buffer
-            a.mov(x86::dword_ptr(x86::rdi, off_cflags), (int32_t)CONTEXT_DEBUG_REGISTERS);
-            a.xor_(x86::edx, x86::edx);
-            a.mov(x86::qword_ptr(x86::rdi, off_dr0), x86::rdx);
-            a.mov(x86::qword_ptr(x86::rdi, off_dr1), x86::rdx);
-            a.mov(x86::qword_ptr(x86::rdi, off_dr2), x86::rdx);
-            a.mov(x86::qword_ptr(x86::rdi, off_dr3), x86::rdx);
-            a.mov(x86::rdx, x86::rdi); // arg2: &ctx
-            a.mov(x86::rcx, -2);       // arg1: NtCurrentThread()
-            a.call(x86::rax);
-            a.test(x86::eax, x86::eax);
-            a.jnz(nt_bad);
+            a.jz(ad_bad);
+            emit_hook_chk(x86::rax);
             a.lea(x86::rdi, x86::qword_ptr(x86::rsp, 0x40));
-            a.mov(x86::rax, x86::qword_ptr(x86::rdi, off_dr0));
-            a.or_(x86::rax, x86::qword_ptr(x86::rdi, off_dr1));
-            a.or_(x86::rax, x86::qword_ptr(x86::rdi, off_dr2));
-            a.or_(x86::rax, x86::qword_ptr(x86::rdi, off_dr3));
+            a.mov(x86::dword_ptr(x86::rdi, off_cflags_decl), (int32_t)CONTEXT_DEBUG_REGISTERS);
+            a.xor_(x86::edx, x86::edx);
+            a.mov(x86::qword_ptr(x86::rdi, off_dr0_decl), x86::rdx);
+            a.mov(x86::qword_ptr(x86::rdi, off_dr1_decl), x86::rdx);
+            a.mov(x86::qword_ptr(x86::rdi, off_dr2_decl), x86::rdx);
+            a.mov(x86::qword_ptr(x86::rdi, off_dr3_decl), x86::rdx);
+            a.mov(x86::rdx, x86::rdi);
+            a.mov(x86::rcx, -2);
+            a.call(x86::rax);
+            a.test(x86::eax, x86::eax);
+            a.jnz(ad_bad);
+            a.lea(x86::rdi, x86::qword_ptr(x86::rsp, 0x40));
+            a.mov(x86::rax, x86::qword_ptr(x86::rdi, off_dr0_decl));
+            a.or_(x86::rax, x86::qword_ptr(x86::rdi, off_dr1_decl));
+            a.or_(x86::rax, x86::qword_ptr(x86::rdi, off_dr2_decl));
+            a.or_(x86::rax, x86::qword_ptr(x86::rdi, off_dr3_decl));
             a.test(x86::rax, x86::rax);
-            a.jnz(nt_bad);
-            a.jmp(nt_checks_done);
-            a.bind(nt_bad);
-            a.ud2();
-            a.bind(nt_checks_done);
+            a.jnz(ad_bad);
         }
-
+        a.jmp(ad_ok);
+        a.bind(ad_bad);
+        a.ud2();
+        a.bind(ad_ok);
         a.mov(x86::rsp, x86::rbx);
+        a.pop(x86::rbx);
+        a.pop(x86::r15);
+        a.pop(x86::r12);
         a.pop(x86::r11);
-    }
+    };
+    if (has_nt_find)
+        emit_nt_ad_stage(0); // ProcessDebugPort (class 7) before hdr_hash
 
     // Verify initial strike==0 and valid pre-init or armed seal cookie before computing hdr_hash (r12d)
     a.lea(x86::r15, x86::qword_ptr(x86::r11, (int32_t)ndata_seal_rva));
@@ -2073,6 +2081,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.bind(hdr_match);
         a.xor_(x86::r12d, (int32_t)seal_hash_basis_);
     }
+    if (has_nt_find)
+        emit_nt_ad_stage(1); // ProcessDebugObjectHandle (0x1E) after hdr_hash
 
     asmjit::Label tf_slow_lbl = a.newLabel();
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
@@ -2315,6 +2325,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.jmp(ew_lp);
             a.bind(ew_done);
         }
+        if (has_nt_find)
+            emit_nt_ad_stage(2); // ProcessDebugFlags (0x1F) after window sealing
 
         // Verify full reloc-free .text/.textx span manifest and combined DWORD+tail digest.
         if (manifest_cnt > 0u && manifest_rva != 0u) {
@@ -3020,6 +3032,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jmp(arm_bad);
         a.bind(post_ok);
     }
+    if (has_nt_find)
+        emit_nt_ad_stage(3); // NtGetContextThread(-2) DR0..DR3 after init guard
 
     // Key-chained self-verification over all stub code emitted before this point
     const uint32_t tail_hash_off = ch.textSection() ? (uint32_t)ch.textSection()->buffer().size() : 0u;
@@ -3037,6 +3051,16 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.cmp(x86::edx, (int32_t)tail_hash_off);
         a.jb(th_loop);
     }
+
+    // Per-build keystream constants for on-disk OepVm code encryption (non-driver images).
+    const uint32_t vm_enc_mul = ent8_rand32() | 1u;
+    const uint32_t vm_enc_add = ent8_rand32() | 1u;
+    const uint32_t vm_ks_mul = (ent8_rand32() | 1u) | 0x01000001u;
+    const uint32_t vm_ks_add = ent8_rand32() | 1u;
+    const uint32_t vm_alloc_sz = (vm_code_sz + 0xFFFu) & ~0xFFFu;
+    const uint32_t h_nt_alloc = keyed_hash_cstr("NtAllocateVirtualMemory");
+    const uint32_t h_nt_prot_vm = keyed_hash_cstr("NtProtectVirtualMemory");
+    const uint32_t h_nt_free = keyed_hash_cstr("NtFreeVirtualMemory");
 
     // Invoke table-driven OEP VM engine in .textx with (img_base, win_mix, tail_fnv, vm_fnv, mode, bad_delta,
     // ndata_rva).
@@ -3084,30 +3108,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.xor_(x86::eax, x86::dword_ptr(x86::r11, static_cast<int32_t>(ndata_rva + oep_slots.vm_code_off)));
         a.lea(x86::rsi, x86::qword_ptr(x86::r11, x86::rax)); // rsi = vm_code VA
 
-        // Hash entire VM engine code [0..vm_code_sz) into r9d.
-        asmjit::Label vmh_lp = a.newLabel();
-        a.mov(x86::r9d, static_cast<int32_t>(seal_hash_basis_));
-        a.xor_(x86::edx, x86::edx);
-        a.bind(vmh_lp);
-        a.movzx(x86::eax, x86::byte_ptr(x86::rsi, x86::rdx));
-        a.xor_(x86::r9d, x86::eax);
-        a.imul(x86::r9d, x86::r9d, static_cast<int32_t>(seal_hash_prime_));
-        a.rol(x86::r9d, seal_hash_rot_);
-        a.inc(x86::edx);
-        a.cmp(x86::edx, static_cast<int32_t>(vm_code_sz));
-        a.jb(vmh_lp);
-
-        // Compute ephemeral return blinding mask -> r10d (saved across VM call alongside r11).
-        a.mov(x86::r10d, x86::r12d);
-        a.xor_(x86::r10d, x86::ebx);
-        a.xor_(x86::r10d, static_cast<int32_t>(oep_vm.ret_blind_k0));
-        a.imul(x86::r10d, x86::r10d, static_cast<int32_t>(oep_vm.sp_mul));
-        a.rol(x86::r10d, oep_vm.ret_blind_rot);
-        a.mov(x86::eax, x86::r9d);
-        a.add(x86::eax, static_cast<int32_t>(oep_vm.ret_blind_k1));
-        a.xor_(x86::r10d, x86::eax);
-
-        // Save mode_flag in edi before pushing args (2 = single-shot EXE -> wipe 25 OEP slots in .ent80).
+        // Save mode_flag in edi before touching rsp (2 = single-shot EXE -> wipe 25 OEP slots).
         if (has_tls) {
             a.mov(x86::edi, x86::dword_ptr(x86::rsp, 0));
         } else if (!is_dll_img) {
@@ -3115,18 +3116,182 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         } else {
             a.xor_(x86::edi, x86::edi);
         }
-        a.push(x86::r10); // preserve ret_blind across VM call
-        a.push(x86::r11); // preserve image_base across VM call
-        a.push(static_cast<int32_t>(ndata_rva));
-        a.push(x86::rbp);
-        a.push(x86::rdi);
-        a.mov(x86::rcx, x86::r11);  // image_base
-        a.mov(x86::edx, x86::r12d); // win_mix
-        a.mov(x86::r8d, x86::ebx);  // tail_fnv
-        a.call(x86::rsi);           // returns blinded target RVA (target_ep ^ ret_blind) in eax
-        a.add(x86::rsp, 24);
-        a.pop(x86::r11); // restore image_base
-        a.pop(x86::r10); // restore ret_blind
+
+        if (has_nt_find) {
+            // Allocate PAGE_READWRITE page, decrypt OepVm into it, hash plaintext, flip to PAGE_EXECUTE_READ,
+            // execute, flip back to RW, wipe with zeros, and release (zero plaintext on disk, zero RWX).
+            asmjit::Label vm_alloc_bad = a.newLabel(), vm_dec_lp = a.newLabel(), vmh_lp = a.newLabel();
+            a.mov(x86::r13, x86::rsp);
+            a.and_(x86::rsp, -16);
+            a.sub(x86::rsp, 0x80);
+            a.mov(x86::dword_ptr(x86::rsp, 0x60), x86::r12d);
+            a.mov(x86::dword_ptr(x86::rsp, 0x64), x86::ebx);
+            a.mov(x86::dword_ptr(x86::rsp, 0x68), x86::ebp);
+            a.mov(x86::dword_ptr(x86::rsp, 0x6C), x86::edi);
+            a.mov(x86::qword_ptr(x86::rsp, 0x70), x86::r11);
+            a.mov(x86::qword_ptr(x86::rsp, 0x78), x86::rsi);
+
+            auto resolve_nt_to_slot = [&](uint32_t hash_val, int32_t slot_off) {
+                a.mov(x86::ecx, static_cast<int32_t>(hash_val));
+                a.call(nt_find);
+                a.test(x86::rax, x86::rax);
+                a.jz(vm_alloc_bad);
+                a.mov(x86::qword_ptr(x86::rsp, slot_off), x86::rax);
+            };
+            resolve_nt_to_slot(h_nt_alloc, 0x48);
+            resolve_nt_to_slot(h_nt_prot_vm, 0x50);
+            resolve_nt_to_slot(h_nt_free, 0x58);
+
+            a.mov(x86::qword_ptr(x86::rsp, 0x30), 0);
+            a.mov(x86::qword_ptr(x86::rsp, 0x38), static_cast<int64_t>(vm_alloc_sz));
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), 0x3000); // MEM_COMMIT | MEM_RESERVE
+            a.mov(x86::qword_ptr(x86::rsp, 0x28), 0x04);   // PAGE_READWRITE
+            a.lea(x86::r9, x86::qword_ptr(x86::rsp, 0x38));
+            a.xor_(x86::r8d, x86::r8d);
+            a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::rcx, -1);
+            a.call(x86::qword_ptr(x86::rsp, 0x48));
+            a.test(x86::eax, x86::eax);
+            a.jnz(vm_alloc_bad);
+
+            // Decrypt OepVm into newly allocated RW buffer.
+            a.mov(x86::rdi, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::rsi, x86::qword_ptr(x86::rsp, 0x78));
+            a.mov(x86::r11, x86::qword_ptr(x86::rsp, 0x70));
+            a.mov(x86::r8d, x86::dword_ptr(x86::rsp, 0x60));
+            a.xor_(x86::r8d, x86::dword_ptr(x86::rsp, 0x64));
+            a.imul(x86::r8d, x86::r8d, static_cast<int32_t>(vm_enc_mul));
+            a.xor_(x86::r8d, x86::dword_ptr(x86::r11, static_cast<int32_t>(ndata_seal_rva +
+                                                                           offsetof(Ent8SealHeader, session_salt))));
+            a.xor_(x86::r8d, static_cast<int32_t>(vm_enc_add));
+            a.xor_(x86::edx, x86::edx);
+            a.bind(vm_dec_lp);
+            a.imul(x86::r8d, x86::r8d, static_cast<int32_t>(vm_ks_mul));
+            a.add(x86::r8d, static_cast<int32_t>(vm_ks_add));
+            a.rol(x86::r8d, 7);
+            a.mov(x86::al, x86::byte_ptr(x86::rsi, x86::rdx));
+            a.xor_(x86::al, x86::r8b);
+            a.mov(x86::byte_ptr(x86::rdi, x86::rdx), x86::al);
+            a.inc(x86::edx);
+            a.cmp(x86::edx, static_cast<int32_t>(vm_code_sz));
+            a.jb(vm_dec_lp);
+
+            // Hash decrypted VM engine code [0..vm_code_sz) into r14d (preserved across NtProtectVirtualMemory).
+            a.mov(x86::r14d, static_cast<int32_t>(seal_hash_basis_));
+            a.xor_(x86::edx, x86::edx);
+            a.bind(vmh_lp);
+            a.movzx(x86::eax, x86::byte_ptr(x86::rdi, x86::rdx));
+            a.xor_(x86::r14d, x86::eax);
+            a.imul(x86::r14d, x86::r14d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r14d, seal_hash_rot_);
+            a.inc(x86::edx);
+            a.cmp(x86::edx, static_cast<int32_t>(vm_code_sz));
+            a.jb(vmh_lp);
+
+            // Flip PAGE_READWRITE -> PAGE_EXECUTE_READ (zero RWX).
+            a.mov(x86::r15, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::qword_ptr(x86::rsp, 0x38), static_cast<int64_t>(vm_alloc_sz));
+            a.lea(x86::rax, x86::qword_ptr(x86::rsp, 0x40));
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), x86::rax);
+            a.mov(x86::r9d, 0x20); // PAGE_EXECUTE_READ
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x38));
+            a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::rcx, -1);
+            a.call(x86::qword_ptr(x86::rsp, 0x50));
+            a.test(x86::eax, x86::eax);
+            a.jnz(vm_alloc_bad);
+
+            // Compute ephemeral return blinding mask -> ebx (callee-saved across OepVm call).
+            a.mov(x86::edx, x86::dword_ptr(x86::rsp, 0x60)); // win_mix
+            a.mov(x86::r8d, x86::dword_ptr(x86::rsp, 0x64)); // tail_fnv
+            a.mov(x86::ebx, x86::edx);
+            a.xor_(x86::ebx, x86::r8d);
+            a.xor_(x86::ebx, static_cast<int32_t>(oep_vm.ret_blind_k0));
+            a.imul(x86::ebx, x86::ebx, static_cast<int32_t>(oep_vm.sp_mul));
+            a.rol(x86::ebx, oep_vm.ret_blind_rot);
+            a.mov(x86::eax, x86::r14d);
+            a.add(x86::eax, static_cast<int32_t>(oep_vm.ret_blind_k1));
+            a.xor_(x86::ebx, x86::eax);
+
+            a.mov(x86::rcx, x86::qword_ptr(x86::rsp, 0x70)); // image_base
+            a.mov(x86::r9d, x86::r14d);                      // vm_fnv
+            a.mov(x86::ebp, x86::dword_ptr(x86::rsp, 0x68)); // bad_delta
+            a.mov(x86::edi, x86::dword_ptr(x86::rsp, 0x6C)); // mode_flag
+            a.push(static_cast<int32_t>(ndata_rva));
+            a.push(x86::rbp);
+            a.push(x86::rdi);
+            a.call(x86::r15);
+            a.add(x86::rsp, 24);
+            a.mov(x86::r12d, x86::eax); // preserve blinded return RVA
+
+            // Revert to PAGE_READWRITE, wipe decrypted interpreter, and release region.
+            a.mov(x86::qword_ptr(x86::rsp, 0x30), x86::r15);
+            a.mov(x86::qword_ptr(x86::rsp, 0x38), static_cast<int64_t>(vm_alloc_sz));
+            a.lea(x86::rax, x86::qword_ptr(x86::rsp, 0x40));
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), x86::rax);
+            a.mov(x86::r9d, 0x04); // PAGE_READWRITE
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x38));
+            a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::rcx, -1);
+            a.call(x86::qword_ptr(x86::rsp, 0x50));
+            a.cld();
+            a.mov(x86::rdi, x86::r15);
+            a.mov(x86::ecx, static_cast<int32_t>(vm_code_sz));
+            a.xor_(x86::eax, x86::eax);
+            a.rep().stosb();
+            a.mov(x86::qword_ptr(x86::rsp, 0x30), x86::r15);
+            a.mov(x86::qword_ptr(x86::rsp, 0x40), 0);
+            a.mov(x86::r9d, 0x8000); // MEM_RELEASE
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x40));
+            a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::rcx, -1);
+            a.call(x86::qword_ptr(x86::rsp, 0x58));
+
+            a.mov(x86::eax, x86::r12d);
+            a.mov(x86::r10d, x86::ebx);
+            a.mov(x86::r11, x86::qword_ptr(x86::rsp, 0x70));
+            a.mov(x86::rsp, x86::r13);
+            asmjit::Label vm_alloc_ok = a.newLabel();
+            a.jmp(vm_alloc_ok);
+            a.bind(vm_alloc_bad);
+            a.ud2();
+            a.bind(vm_alloc_ok);
+        } else {
+            // Kernel driver fallback: execute in-place plaintext OepVm engine.
+            asmjit::Label vmh_lp = a.newLabel();
+            a.mov(x86::r9d, static_cast<int32_t>(seal_hash_basis_));
+            a.xor_(x86::edx, x86::edx);
+            a.bind(vmh_lp);
+            a.movzx(x86::eax, x86::byte_ptr(x86::rsi, x86::rdx));
+            a.xor_(x86::r9d, x86::eax);
+            a.imul(x86::r9d, x86::r9d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r9d, seal_hash_rot_);
+            a.inc(x86::edx);
+            a.cmp(x86::edx, static_cast<int32_t>(vm_code_sz));
+            a.jb(vmh_lp);
+
+            a.mov(x86::r10d, x86::r12d);
+            a.xor_(x86::r10d, x86::ebx);
+            a.xor_(x86::r10d, static_cast<int32_t>(oep_vm.ret_blind_k0));
+            a.imul(x86::r10d, x86::r10d, static_cast<int32_t>(oep_vm.sp_mul));
+            a.rol(x86::r10d, oep_vm.ret_blind_rot);
+            a.mov(x86::eax, x86::r9d);
+            a.add(x86::eax, static_cast<int32_t>(oep_vm.ret_blind_k1));
+            a.xor_(x86::r10d, x86::eax);
+
+            a.push(x86::r10);
+            a.push(x86::r11);
+            a.push(static_cast<int32_t>(ndata_rva));
+            a.push(x86::rbp);
+            a.push(x86::rdi);
+            a.mov(x86::rcx, x86::r11);
+            a.mov(x86::edx, x86::r12d);
+            a.mov(x86::r8d, x86::ebx);
+            a.call(x86::rsi);
+            a.add(x86::rsp, 24);
+            a.pop(x86::r11);
+            a.pop(x86::r10);
+        }
         a.cmp(x86::eax, x86::r10d);
         asmjit::Label vm_ok = a.newLabel();
         a.jne(vm_ok);
@@ -3367,11 +3532,21 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     }
     ent8::oep::Plan::patch_integrity_checks(oep_eng, epi_rva, epi_len, epi_fnv, prolog_len, prolog_fnv);
     ent8::oep::Plan::patch_decoy_fnv(oep_eng, oep_vm.hash_decoy_ndata(buf + ndata_rva, oep_slots, !early_has_tls));
-    memcpy(buf + vm_code_rva, oep_eng.code.data(), oep_eng.code.size());
 
     // Seal table-driven OEP VM handler table, encrypted S-boxes, bytecode, masked RVAs, and split target shares.
     const uint32_t real_tail_fnv = fnv1a_span(buf + stub_rva, tail_hash_off);
     const uint32_t real_vm_fnv = fnv1a_span(oep_eng.code.data(), oep_eng.code.size());
+    if (has_nt_find) {
+        uint32_t ek = ((real_win_mix ^ real_tail_fnv) * vm_enc_mul) ^ seal_hdr.session_salt ^ vm_enc_add;
+        vector<uint8_t> enc_vm = oep_eng.code;
+        for (size_t i = 0; i < enc_vm.size(); ++i) {
+            ek = _rotl(ek * vm_ks_mul + vm_ks_add, 7);
+            enc_vm[i] ^= static_cast<uint8_t>(ek);
+        }
+        memcpy(buf + vm_code_rva, enc_vm.data(), enc_vm.size());
+    } else {
+        memcpy(buf + vm_code_rva, oep_eng.code.data(), oep_eng.code.size());
+    }
     uint32_t oep_state[8]{};
     oep_vm.derive_state(real_win_mix, real_tail_fnv, real_vm_fnv, oep_key_shares, 0u, oep_state);
     const auto oep_htab = oep_vm.emit_encrypted_htab(oep_eng.raw_handler_offs, oep_state);

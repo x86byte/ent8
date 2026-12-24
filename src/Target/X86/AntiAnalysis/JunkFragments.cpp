@@ -626,26 +626,28 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     a.cmp(x86::ecx, 96);
     a.ja(fail_lbl);
 
-    asmjit::Label d1_ok = a.newLabel(), d3_ok = a.newLabel();
-    a.xor_(x86::edx, x86::edx);
-    a.xor_(x86::r11d, x86::r11d);
-    a.cmp(x86::dword_ptr(x86::r9, 0x84), 2);
-    a.jb(d1_ok);
-    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x90));  // IMPORT VA
-    a.mov(x86::r11d, x86::dword_ptr(x86::r9, 0x94)); // IMPORT Size
-    a.bind(d1_ok);
-    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
-    emit_mix32_eax(a, x86::r11d, seal_hash_prime_, seal_hash_rot_);
-
-    a.xor_(x86::edx, x86::edx);
-    a.xor_(x86::r11d, x86::r11d);
-    a.cmp(x86::dword_ptr(x86::r9, 0x84), 4);
-    a.jb(d3_ok);
-    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0xA0));  // EXCEPTION VA
-    a.mov(x86::r11d, x86::dword_ptr(x86::r9, 0xA4)); // EXCEPTION Size
-    a.bind(d3_ok);
-    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
-    emit_mix32_eax(a, x86::r11d, seal_hash_prime_, seal_hash_rot_);
+    {
+        asmjit::Label dd_lp = a.newLabel(), dd_zero = a.newLabel(), dd_nx = a.newLabel();
+        a.push(x86::rcx);
+        a.xor_(x86::ecx, x86::ecx);
+        a.bind(dd_lp);
+        a.cmp(x86::ecx, IMAGE_DIRECTORY_ENTRY_SECURITY);
+        a.je(dd_nx);
+        a.xor_(x86::edx, x86::edx);
+        a.xor_(x86::r11d, x86::r11d);
+        a.cmp(x86::ecx, x86::dword_ptr(x86::r9, 0x84));
+        a.jae(dd_zero);
+        a.mov(x86::edx, x86::dword_ptr(x86::r9, x86::rcx, 3, 0x88));
+        a.mov(x86::r11d, x86::dword_ptr(x86::r9, x86::rcx, 3, 0x8C));
+        a.bind(dd_zero);
+        emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+        emit_mix32_eax(a, x86::r11d, seal_hash_prime_, seal_hash_rot_);
+        a.bind(dd_nx);
+        a.inc(x86::ecx);
+        a.cmp(x86::ecx, 16);
+        a.jb(dd_lp);
+        a.pop(x86::rcx);
+    }
 
     a.movzx(x86::r11d, x86::word_ptr(x86::r9, 0x14)); // SizeOfOptionalHeader
     a.lea(x86::r9, x86::qword_ptr(x86::r9, x86::r11, 0, 0x18));
@@ -668,6 +670,12 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 12));
     emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 20));
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 24));
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 28));
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 32));
     emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 36));
     emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);

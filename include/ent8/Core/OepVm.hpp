@@ -1070,7 +1070,8 @@ namespace ent8::oep {
         //   stack before call: [rsp+0]=mode_flag, [rsp+8]=bad_delta, [rsp+16]=ndata_rva
         // Returns resolved target RVA in eax (wipes frame and faults with ud2 on tamper).
         EmittedEngine emit_x64(asmjit::JitRuntime& rt, const ScatteredSlots& slots, bool has_tls,
-                               bool is_native = false, bool allow_wipe = false, bool seal_tls_slots = false) const {
+                               bool is_native = false, bool allow_wipe = false, bool seal_tls_slots = false,
+                               uint32_t cookie_ok = ENT8_TAMPER_COOKIE_OK) const {
             namespace x = asmjit::x86;
             asmjit::CodeHolder ch;
             ch.init(rt.environment());
@@ -1114,7 +1115,7 @@ namespace ent8::oep {
             a.or_(x::eax, x::dword_ptr(x::r11, static_cast<int32_t>(PE_NDATA_STRIKE_OFF)));
             a.mov(x::ebx, x::dword_ptr(x::r11, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 16u)));
             a.xor_(x::ebx, x::dword_ptr(x::r11, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 0u)));
-            a.xor_(x::ebx, static_cast<int32_t>(ENT8_TAMPER_COOKIE_OK));
+            a.xor_(x::ebx, static_cast<int32_t>(cookie_ok));
             a.or_(x::eax, x::ebx);
             a.or_(x::dword_ptr(x::rsp, frame::kBadDelta), x::eax);
 
@@ -1813,7 +1814,7 @@ namespace ent8::oep {
                 a.mov(x::edx, x::dword_ptr(x::rsp, frame::kT0Lo));
                 a.or_(x::rcx, x::rdx);
                 a.sub(x::rax, x::rcx);
-                a.shr(x::rax, 30);
+                a.shr(x::rax, 26);
                 a.or_(x::dword_ptr(x::rsp, frame::kBadDelta), x::eax);
             }
             a.mov(x::r12d, x::dword_ptr(x::rsp, frame::kVreg + pr(R_ACC) * 4));

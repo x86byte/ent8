@@ -598,6 +598,8 @@ class obfuscator {
     uint32_t seal_hash_basis_ = 0;
     uint32_t seal_hash_prime_ = 0;
     uint32_t seal_mask_mul_ = 0;
+    uint32_t cookie_ok_ = 0;
+    uint32_t cookie_poison_ = 0;
     uint8_t seal_hash_rot_ = 7;
     bool is_rust = false;
     static constexpr uint32_t kSealDomStub = 0x11A3u;

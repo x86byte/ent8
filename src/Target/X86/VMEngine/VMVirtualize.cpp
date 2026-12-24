@@ -1645,7 +1645,8 @@ static vector<uint8_t> make_vm_desync_gadget(Ent8FastRng& rng, bool unreachable_
 static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, bool anti_dbg, x86::Assembler& a,
                          asmjit::CodeHolder& ch, asmjit::Label loop_lbl, asmjit::Label done_lbl, asmjit::Label trap_lbl,
                          vector<pair<size_t, size_t>>& bc_spans, vector<const vector<uint8_t>*>& bc_blobs,
-                         deque<vector<uint8_t>>& raw_storage, vector<size_t>& seal_lea_offs, Ent8FastRng& rng) {
+                         deque<vector<uint8_t>>& raw_storage, vector<size_t>& seal_lea_offs, Ent8FastRng& rng,
+                         uint32_t cookie_ok) {
     auto& op_map = site.op_map;
     auto& reg_perm = site.reg_perm;
     auto& imm_blind = site.imm_blind;
@@ -1740,7 +1741,7 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
         // Branchless cryptographic binding: tamper_cookie, session_salt, init_flag,
         // strike count, and multi-signal anti-debug state fold directly into key0/key32.
         const uint8_t c_shift = (uint8_t)((rng() % 4u) * 8u);
-        const uint8_t cookie_byte = (uint8_t)((ENT8_TAMPER_COOKIE_OK >> c_shift) & 0xFFu);
+        const uint8_t cookie_byte = (uint8_t)((cookie_ok >> c_shift) & 0xFFu);
         const uint8_t key0_masked = (uint8_t)(key0 ^ cookie_byte);
         seal_lea_offs.push_back(ch.textSection()->buffer().size());
         a.lea(x86::r15, x86::qword_ptr(x86::rip, 0));
@@ -1753,7 +1754,7 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
         if (anti_dbg)
             emit_multi_anti_dbg_fold(x86::eax);
         if (stream_mode >= 4u) {
-            a.mov(x86::r13d, (int32_t)(key32 ^ ENT8_TAMPER_COOKIE_OK));
+            a.mov(x86::r13d, (int32_t)(key32 ^ cookie_ok));
             a.xor_(x86::r13d, x86::eax);
         } else {
             if (c_shift != 0u)
@@ -3353,7 +3354,7 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
             a.jz(trap_lbl);
         } else if (opaque_variant == 6u) {
             a.mov(x86::rax, x86::r14);
-            a.lea(x86::rdx, x86::ptr(x86::rax, 0x5A3C96C3));
+            a.lea(x86::rdx, x86::ptr(x86::rax, static_cast<int32_t>(ent8_rand32() | 1u)));
             a.mov(x86::rcx, x86::rax);
             a.or_(x86::rcx, x86::rdx);
             a.mov(x86::r15, x86::rax);
@@ -3599,7 +3600,7 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
         asmjit::Label inner_done = a.newLabel();
         asmjit::Label inner_trap = a.newLabel();
         emit_vm_core(*nested_inner, nullptr, seal_bind, anti_dbg, a, ch, inner_loop, inner_done, inner_trap, bc_spans,
-                     bc_blobs, raw_storage, seal_lea_offs, rng);
+                     bc_blobs, raw_storage, seal_lea_offs, rng, cookie_ok);
         a.bind(inner_done);
         a.mov(x86::r15, x86::qword_ptr(x86::r14, 152));
         for (int i = 0; i < 16; ++i) {
@@ -3998,7 +3999,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     bc_blobs.reserve(8);
     seal_lea_offs.reserve(2);
     emit_vm_core(outer, use_nested ? &inner : nullptr, seal_bind, anti_dbg, a, ch, loop_lbl, done_lbl, trap_lbl,
-                 bc_spans, bc_blobs, raw_storage, seal_lea_offs, rng);
+                 bc_spans, bc_blobs, raw_storage, seal_lea_offs, rng, cookie_ok_);
 
     a.bind(done_lbl);
     if (frame_mode == 0u) {

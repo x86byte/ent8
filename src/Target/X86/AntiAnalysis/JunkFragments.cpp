@@ -83,14 +83,15 @@ static void emit_tamper_fail(x86::Assembler& a, asmjit::Label fail_lbl, const x8
     }
 }
 
-static void emit_seal_cookie_check(x86::Assembler& a, const x86::Gp& r_seal, asmjit::Label fail_lbl) {
+static void emit_seal_cookie_check(x86::Assembler& a, const x86::Gp& r_seal, asmjit::Label fail_lbl,
+                                   uint32_t cookie_ok) {
     a.cmp(x86::dword_ptr(r_seal, (int32_t)(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
     a.jne(fail_lbl);
     a.cmp(x86::dword_ptr(r_seal, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)), 0);
     a.jne(fail_lbl);
     a.mov(x86::eax, x86::dword_ptr(r_seal, (int32_t)offsetof(obfuscator::Ent8SealHeader, tamper_cookie)));
     a.xor_(x86::eax, x86::dword_ptr(r_seal, (int32_t)offsetof(obfuscator::Ent8SealHeader, session_salt)));
-    a.cmp(x86::eax, (int32_t)ENT8_TAMPER_COOKIE_OK);
+    a.cmp(x86::eax, (int32_t)cookie_ok);
     a.jne(fail_lbl);
 }
 
@@ -186,7 +187,7 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
     a.cmp(x86::ecx, 8192);
     a.ja(fail_lbl);
 
-    emit_seal_cookie_check(a, x86::r10, fail_lbl);
+    emit_seal_cookie_check(a, x86::r10, fail_lbl, cookie_ok_);
 
     if ((ent8_rand32() % 2u) == 0u) {
         // Variant A: Full .rsdata entry stub keyed hash verification + PE MZ check
@@ -352,7 +353,7 @@ bool obfuscator::insert_stack_canary(vector<obfuscator::function_t>::iterator& f
     a.test(x86::ecx, x86::ecx);
     a.jz(fail_lbl);
 
-    emit_seal_cookie_check(a, x86::r10, fail_lbl);
+    emit_seal_cookie_check(a, x86::r10, fail_lbl, cookie_ok_);
 
     // Salted stack canary roundtrip coupled with session_salt & tamper_cookie
     a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
@@ -408,7 +409,7 @@ bool obfuscator::insert_control_flow_guard(vector<obfuscator::function_t>::itera
     a.cmp(x86::eax, 8192);
     a.ja(fail_lbl);
 
-    emit_seal_cookie_check(a, x86::r10, fail_lbl);
+    emit_seal_cookie_check(a, x86::r10, fail_lbl, cookie_ok_);
 
     a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, win_count)));
     a.test(x86::eax, x86::eax);
@@ -492,7 +493,7 @@ bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator
     a.test(x86::eax, x86::eax);
     a.jz(fail_lbl);
 
-    emit_seal_cookie_check(a, x86::r10, fail_lbl);
+    emit_seal_cookie_check(a, x86::r10, fail_lbl, cookie_ok_);
 
     a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
     a.add(x86::r9, x86::r8);
@@ -568,7 +569,7 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     a.test(x86::eax, x86::eax);
     a.jz(fail_lbl);
 
-    emit_seal_cookie_check(a, x86::r10, fail_lbl);
+    emit_seal_cookie_check(a, x86::r10, fail_lbl, cookie_ok_);
 
     // Verify PE header & section table structural hash against sealed_hdr_hash
     a.cmp(x86::word_ptr(x86::r8), 0x5A4D);

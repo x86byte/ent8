@@ -131,8 +131,9 @@ namespace {
                     : (isMax ? "Intra-VM CFG lifting (<400 insns)" : "Intra-VM CFG lifting (<260 insns)");
         const QString cffDetail =
             isLight ? "Disabled in light profile" : "Control-flow flattening on eligible functions";
-        const QString loopDetail =
-            isMax ? "Loop-bearing functions included (max profile)" : "Hot loops skipped to preserve runtime speed";
+        const QString loopDetail = isLight ? "Disabled in light profile"
+                                           : (isMax ? "Full ARX/MBA, induction, and VM loop obfuscation"
+                                                    : "Tiered flag-safe loop noise + O(1) preheader hoisting");
 
         return {
             {"Anti-Tamper", "ON", cOn, "Seals DOS/NT/section headers, .text, .rdata, stub tail, metadata"},
@@ -145,10 +146,10 @@ namespace {
             {"Import Hiding", "ON", cOn, "Custom resolver hides sensitive IAT entries"},
             {"Multi-Block VM", isLight ? "OFF" : "ON", isLight ? cOff : cOn, mbDetail},
             {"Flow Flatten", isLight ? "OFF" : "ON", isLight ? cOff : cOn, cffDetail},
-            {"Hot Loops", isMax ? "ON" : "SKIP", isMax ? cOn : cWarn, loopDetail},
+            {"Hot Loops", isLight ? "OFF" : "ON", isLight ? cOff : cOn, loopDetail},
             {"Debug Strip", "ON", cOn, "Removes CodeView/PDB path; preserves CET metadata"},
             {"Signature", sigState, sigColor, sigDetail},
-            {"Sections", "ON", cOn, "Randomized per-build names (optional --watermark)"},
+            {"Sections", "ON", cOn, "Watermarked .ent8<n> section names randomized per build"},
             {"Random / I/O", "ON", cOn, "BCryptGenRandom seed, atomic save, self-overwrite refusal"},
         };
     }
@@ -235,21 +236,21 @@ void MainWindow::applyTheme() {
         QStatusBar { background: #2D2D30; color: #CCCCCC; border-top: 1px solid #3E3E42; }
         QStatusBar::item { border: none; }
         QLabel#statusMuted { color: #969696; padding-left: 14px; padding-right: 4px; }
-        QFrame#welcomeBox { background: #252526; border: 1px solid #3E3E42; }
-        QFrame#welcomeHeader { background: #2D2D30; border-bottom: 1px solid #3E3E42; }
+        QFrame#welcomeBox { background: #252526; border: 1px solid #45454A; }
+        QFrame#welcomeHeader { background: #2D2D30; border-top: 2px solid #007ACC; border-bottom: 1px solid #3E3E42; }
         QFrame#welcomeFooter { background: #2D2D30; border-top: 1px solid #3E3E42; }
         QLabel#welcomeTitle { color: #EEEEEE; font-size: 16px; font-weight: 600; }
-        QLabel#welcomeSub { color: #969696; font-size: 11px; }
+        QLabel#welcomeSub { color: #9E9EA3; font-size: 11px; }
         QFrame#sidebar { background: #252526; border-right: 1px solid #3E3E42; }
-        QLabel#sideHeader { background: #2D2D30; color: #BBBBBB; font-size: 10px; font-weight: 600; padding: 5px 8px; border-bottom: 1px solid #3E3E42; border-top: 1px solid #3E3E42; }
-        QLabel#sideHeaderTop { background: #2D2D30; color: #BBBBBB; font-size: 10px; font-weight: 600; padding: 5px 8px; border-bottom: 1px solid #3E3E42; }
-        QLabel#sideFooter { background: #2D2D30; color: #969696; font-size: 11px; padding: 4px 8px; border-top: 1px solid #3E3E42; }
-        QListWidget#navList { background: #252526; border: none; outline: 0; }
-        QListWidget#navList::item { color: #CCCCCC; padding: 6px 12px; border-left: 2px solid transparent; border-bottom: 1px solid #2A2A2D; }
-        QListWidget#navList::item:selected { background: #094771; color: #FFFFFF; border-left: 2px solid #007ACC; }
-        QListWidget#navList::item:hover:!selected { background: #2A2D2E; color: #FFFFFF; }
-        QTreeWidget#sideLayers { background: #252526; border: none; outline: 0; font-size: 11px; }
-        QTreeWidget#sideLayers::item { padding: 3px 4px; border-bottom: 1px solid #2A2A2D; }
+        QLabel#sideHeader { background: #2D2D30; color: #C2C2C6; font-size: 10px; font-weight: 600; padding: 6px 10px; border-bottom: 1px solid #3E3E42; border-top: 1px solid #3E3E42; }
+        QLabel#sideHeaderTop { background: #2D2D30; color: #C2C2C6; font-size: 10px; font-weight: 600; padding: 6px 10px; border-bottom: 1px solid #3E3E42; }
+        QLabel#sideFooter { background: #2D2D30; color: #9E9EA3; font-size: 11px; padding: 5px 10px; border-top: 1px solid #3E3E42; }
+        QListWidget#navList { background: #252526; border: none; outline: 0; padding: 4px 0px; }
+        QListWidget#navList::item { color: #D0D0D4; padding: 8px 14px; border-left: 3px solid transparent; border-bottom: 1px solid #2A2A2D; }
+        QListWidget#navList::item:selected { background: #094771; color: #FFFFFF; border-left: 3px solid #007ACC; font-weight: 600; }
+        QListWidget#navList::item:hover:!selected { background: #2D3033; color: #FFFFFF; }
+        QTreeWidget#sideLayers { background: #252526; border: none; outline: 0; font-size: 11px; padding: 2px 0px; }
+        QTreeWidget#sideLayers::item { padding: 4px 6px; border-bottom: 1px solid #2A2A2D; }
         QTreeWidget#sideLayers::item:selected { background: #094771; color: #FFFFFF; }
         QTreeWidget#sideLayers::item:hover:!selected { background: #2A2D2E; }
         QListWidget, QTableWidget, QTreeWidget, QPlainTextEdit {
@@ -508,13 +509,18 @@ QWidget* MainWindow::buildWorkspacePage() {
 
     navList_ = new QListWidget(sidebar);
     navList_->setObjectName("navList");
-    navList_->setFixedHeight(124);
-    navList_->addItem("Overview");
-    navList_->addItem("Functions");
-    navList_->addItem("Options");
-    navList_->addItem("Build Log");
+    navList_->setUniformItemSizes(true);
+    navList_->setSpacing(2);
+    navList_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    navList_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    for (const char* label : {"Overview", "Functions", "Options", "Build Log"}) {
+        auto* item = new QListWidgetItem(label, navList_);
+        item->setSizeHint(QSize(0, 36));
+    }
+    navList_->setFixedHeight(4 * 36 + 3 * 2 + 12);
     navList_->setCurrentRow(0);
     sideLay->addWidget(navList_);
+    sideLay->addSpacing(8);
 
     auto* layerHdr = new QLabel("APPLIED LAYERS", sidebar);
     layerHdr->setObjectName("sideHeader");
@@ -524,6 +530,7 @@ QWidget* MainWindow::buildWorkspacePage() {
     sideLayers_->setObjectName("sideLayers");
     sideLayers_->setHeaderHidden(true);
     sideLayers_->setRootIsDecorated(false);
+    sideLayers_->setUniformRowHeights(true);
     sideLayers_->setColumnCount(2);
     sideLayers_->header()->setStretchLastSection(false);
     sideLayers_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
@@ -748,7 +755,7 @@ QWidget* MainWindow::buildOptionsView() {
     excludeEdit_->setPlaceholderText("Optional comma-separated function substrings");
     form->addRow("Exclude Filter:", excludeEdit_);
 
-    auto* wmLbl = new QLabel("Randomized per-build names (CLI --watermark restores .ent80/.ent81/.ent82)", cfgBox);
+    auto* wmLbl = new QLabel("Watermarked .ent8<n> section names randomized per build", cfgBox);
     wmLbl->setStyleSheet("color: #969696; font-family: \"Consolas\", monospace;");
     form->addRow("Sections:", wmLbl);
     root->addWidget(cfgBox);

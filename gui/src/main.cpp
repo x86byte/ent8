@@ -16,6 +16,7 @@
  */
 
 #include "MainWindow.hpp"
+#include "SplashScreen.hpp"
 
 #include <QApplication>
 #include <QIcon>
@@ -50,8 +51,14 @@ int main(int argc, char* argv[]) {
     app.setWindowIcon(QIcon(":/ent8.png"));
 
     MainWindow win;
-    win.show();
-    if (initial_file)
-        win.loadBinary(QString::fromLocal8Bit(initial_file));
+    const QString initPath = initial_file ? QString::fromLocal8Bit(initial_file) : QString();
+    auto* splash = new SplashScreen();
+    QObject::connect(splash, &SplashScreen::finished, &win, [&win, splash, initPath]() {
+        win.show();
+        if (!initPath.isEmpty())
+            win.loadBinary(initPath);
+        splash->deleteLater();
+    });
+    splash->show();
     return app.exec();
 }

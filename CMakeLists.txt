@@ -138,6 +138,8 @@ else()
             gui/src/MainWindow.cpp
             gui/src/PeInspector.hpp
             gui/src/PeInspector.cpp
+            gui/src/SplashScreen.hpp
+            gui/src/SplashScreen.cpp
             gui/resources/ent8.qrc
         )
         set_target_properties(ent8 PROPERTIES

@@ -1404,7 +1404,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     x86_oep_vm.init_random();
     const bool x86_is_dll = (pe->file_hdr()->Characteristics & IMAGE_FILE_DLL) != 0;
     auto x86_oep_eng =
-        x86_oep_vm.emit_x86(x86_oep_rt, x86_oep_slots, pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE, !x86_is_dll);
+        x86_oep_vm.emit_x86(x86_oep_rt, x86_oep_slots, pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE, !x86_is_dll, true);
     const uint32_t x86_vm_code_sz = x86_oep_eng.code_sz();
     const uint32_t x86_vm_htab_sz = 256u * 4u;
     const uint32_t x86_vm_sbox_sz = 512u;
@@ -2853,7 +2853,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     }
     ent8::oep::Plan::patch_integrity_checks(x86_oep_eng, x86_epi_rva, x86_epi_len, x86_epi_fnv, x86_prolog_len,
                                             x86_prolog_fnv);
-    ent8::oep::Plan::patch_decoy_fnv(x86_oep_eng, x86_oep_vm.hash_decoy_ndata(buf + ndata_rva, x86_oep_slots));
+    ent8::oep::Plan::patch_decoy_fnv(x86_oep_eng, x86_oep_vm.hash_decoy_ndata(buf + ndata_rva, x86_oep_slots, true));
     memcpy(buf + x86_code_rva, x86_oep_eng.code.data(), x86_oep_eng.code.size());
 
     hdr.stub_rva = stub_rva;

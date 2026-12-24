@@ -3185,7 +3185,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     summary_.ephemeral_strings = last_ephemeral_strings;
     summary_.hidden_imports = last_hidden_imports;
     summary_.cfg_cleared = (pe && !pe->has_cfg());
-    summary_.authenticode_stripped = false;
+    summary_.authenticode_stripped = (pe && pe->has_authenticode());
     summary_.is_rust = is_rust;
 
     // Release function/reloc metadata immediately before image writeout.

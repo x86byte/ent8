@@ -237,7 +237,6 @@ int wmain(int argc, wchar_t* argv[]) {
     const auto t0 = chrono::high_resolution_clock::now();
     int exit_code = 0;
     try {
-        srand(static_cast<unsigned>(time(nullptr)));
         const fs::path in_fpath = ent8_path_from_utf8(binary_path);
         fs::path out_fpath;
         if (output_path_override.empty()) {
@@ -248,6 +247,11 @@ int wmain(int argc, wchar_t* argv[]) {
         } else {
             out_fpath = ent8_path_from_utf8(output_path_override);
         }
+        error_code canon_ec;
+        const fs::path in_canon = fs::weakly_canonical(in_fpath, canon_ec);
+        const fs::path out_canon = fs::weakly_canonical(out_fpath, canon_ec);
+        if (!canon_ec && in_canon == out_canon)
+            throw runtime_error("Output path must differ from input path (refusing in-place overwrite)");
         const string out_path = ent8_wide_to_utf8(out_fpath.wstring());
 
         PeFile pe(binary_path);

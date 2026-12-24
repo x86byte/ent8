@@ -38,6 +38,8 @@
 
 #include <stdint.h>
 #include <intrin.h>
+#include <Windows.h>
+#include <bcrypt.h>
 
 static inline uint64_t ent8_splitmix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
@@ -60,14 +62,21 @@ static inline bool ent8_is_deterministic() {
     return g_ent8_global_seed != 0;
 }
 
+static inline uint64_t ent8_os_seed64() {
+    uint64_t v = 0;
+    if (BCryptGenRandom(nullptr, reinterpret_cast<PUCHAR>(&v), sizeof(v), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 &&
+        v != 0)
+        return v;
+    return __rdtsc() ^ (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&v)) * 0xD6E8FEB86659FD93ULL);
+}
+
 static inline uint64_t ent8_rand64() {
     thread_local uint64_t s = 0;
     if (s == 0) {
         const long long seq = _InterlockedIncrement64(&g_ent8_seed_seq);
         const uint64_t fixed = (uint64_t)g_ent8_global_seed;
         uint64_t seed = fixed ? (fixed ^ ((uint64_t)seq * 0x9E3779B97F4A7C15ULL))
-                              : (__rdtsc() ^ ((uint64_t)(uintptr_t)&s * 0xD6E8FEB86659FD93ULL) ^
-                                 ((uint64_t)seq * 0x9E3779B97F4A7C15ULL));
+                              : (ent8_os_seed64() ^ ((uint64_t)seq * 0x9E3779B97F4A7C15ULL));
         s = ent8_splitmix64(seed);
         if (s == 0)
             s = 0x9E3779B97F4A7C15ULL;

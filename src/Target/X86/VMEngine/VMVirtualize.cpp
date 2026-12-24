@@ -1722,8 +1722,14 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
         a.neg(x86::ecx);
         a.sbb(x86::ecx, x86::ecx);
         a.xor_(acc32, x86::ecx);
-        // 3. Saved caller RFLAGS.TF (0x100 = single-step trap flag)
+        // 3. Saved caller RFLAGS.TF + live RFLAGS.TF (0x100 = single-step trap flag)
         a.mov(x86::ecx, x86::dword_ptr(x86::r14, 128));
+        a.and_(x86::ecx, 0x100);
+        a.neg(x86::ecx);
+        a.sbb(x86::ecx, x86::ecx);
+        a.xor_(acc32, x86::ecx);
+        a.pushfq();
+        a.pop(x86::rcx);
         a.and_(x86::ecx, 0x100);
         a.neg(x86::ecx);
         a.sbb(x86::ecx, x86::ecx);
@@ -1910,6 +1916,15 @@ static void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, boo
     };
 
     a.bind(loop_lbl);
+    if (anti_dbg) {
+        // Branchlessly fold live RFLAGS.TF into rolling bytecode key on every dispatch step.
+        a.pushfq();
+        a.pop(x86::rax);
+        a.and_(x86::eax, 0x100);
+        a.neg(x86::eax);
+        a.sbb(x86::eax, x86::eax);
+        a.xor_(x86::r13d, x86::eax);
+    }
     emit_vreg_rekey();
     emit_vreg_toggle();
     next_byte();

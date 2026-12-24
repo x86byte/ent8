@@ -132,5 +132,4 @@ To build packages from a staged bundle directory:
 - `-o, --output <path>`: write protected PE to `<path>`
 - `--profile <mode>`: `light`, `balanced` (default), or `max`
 - `--include-fn <substr>` / `--exclude-fn <substr>`: filter functions by substring (repeatable)
-- `--watermark`: use `.ent80`/`.ent81`/`.ent82` section names instead of randomized per-build names
 - `-v, --version` / `-h, --help`: version and usage info

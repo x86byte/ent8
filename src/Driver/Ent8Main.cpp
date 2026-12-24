@@ -115,7 +115,6 @@ static void print_usage() {
     println("  --profile <mode>          Protection profile: light, balanced, max (default: balanced)");
     println("  --include-fn <substr>     Include only functions matching substring (repeatable)");
     println("  --exclude-fn <substr>     Exclude functions matching substring (repeatable)");
-    println("  --watermark               Use .ent80/.ent81/.ent82 section names instead of random names");
     println("  -v, --version             Show version and exit");
     println("  -h, --help                Show this help message\n");
 }
@@ -277,10 +276,6 @@ int main(int argc, char* argv[]) {
             prot_cfg.exclude_functions.push_back(next_arg());
             continue;
         }
-        if (arg == "--watermark") {
-            prot_cfg.watermark = true;
-            continue;
-        }
         if (!arg.empty() && arg[0] == '-') {
             println(MSG_ERR_FATAL "Unknown option: %s", arg.c_str());
             return 1;
@@ -367,39 +362,23 @@ int main(int argc, char* argv[]) {
             pe.reserve_buffer(static_cast<uint32_t>(total_reserve));
 
         auto make_unique_sec_name = [&](const vector<string>& taken) -> string {
-            if (prot_cfg.watermark) {
-                for (int idx = 0; idx < 1000; ++idx) {
-                    string nm = ".ent8" + to_string(idx);
-                    bool dup = false;
-                    for (const auto& t : taken) {
-                        if (t == nm) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (!dup && pe.section(nm) == nullptr)
-                        return nm;
+            auto is_taken = [&](const string& nm) -> bool {
+                for (const auto& t : taken) {
+                    if (t == nm)
+                        return true;
                 }
-            } else {
-                for (int attempt = 0; attempt < 1000; ++attempt) {
-                    const uint32_t len = 5u + (ent8_rand32() % 2u);
-                    string nm = ".";
-                    for (uint32_t k = 0; k < len; ++k)
-                        nm.push_back(static_cast<char>('a' + (ent8_rand32() % 26u)));
-                    if (nm.rfind(".ent8", 0) == 0 || nm == ".text" || nm == ".data" || nm == ".rdata" ||
-                        nm == ".pdata" || nm == ".xdata" || nm == ".reloc" || nm == ".rsrc" || nm == ".idata" ||
-                        nm == ".edata" || nm == ".00cfg" || nm == ".fptable")
-                        continue;
-                    bool dup = false;
-                    for (const auto& t : taken) {
-                        if (t == nm) {
-                            dup = true;
-                            break;
-                        }
-                    }
-                    if (!dup && pe.section(nm) == nullptr)
-                        return nm;
-                }
+                return pe.section(nm) != nullptr;
+            };
+            // Always watermark created sections as .ent8<random digit> (fallback to 10..999 if exhausted).
+            for (int attempt = 0; attempt < 64; ++attempt) {
+                string nm = ".ent8" + to_string(ent8_rand32() % 10u);
+                if (!is_taken(nm))
+                    return nm;
+            }
+            for (int idx = 0; idx < 1000; ++idx) {
+                string nm = ".ent8" + to_string(idx);
+                if (!is_taken(nm))
+                    return nm;
             }
             throw runtime_error("Failed to allocate unique section name");
         };

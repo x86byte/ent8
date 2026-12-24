@@ -1558,8 +1558,19 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
         pe->file_hdr()->TimeDateStamp = (ent8_rand32() | 1u);
         if (auto* cfg_s = pe->section(".00cfg")) {
-            if (config_.watermark) {
-                for (int ci = 3; ci <= 9; ++ci) {
+            bool renamed = false;
+            for (int attempt = 0; attempt < 64; ++attempt) {
+                snprintf(x86_cfg_buf, sizeof(x86_cfg_buf), ".ent8%u", ent8_rand32() % 10u);
+                if (!pe->section(x86_cfg_buf)) {
+                    memset(cfg_s->Name, 0, sizeof(cfg_s->Name));
+                    memcpy(cfg_s->Name, x86_cfg_buf, strlen(x86_cfg_buf));
+                    x86_cfg_name = x86_cfg_buf;
+                    renamed = true;
+                    break;
+                }
+            }
+            if (!renamed) {
+                for (int ci = 0; ci < 100; ++ci) {
                     snprintf(x86_cfg_buf, sizeof(x86_cfg_buf), ".ent8%d", ci);
                     if (!pe->section(x86_cfg_buf)) {
                         memset(cfg_s->Name, 0, sizeof(cfg_s->Name));
@@ -1567,20 +1578,6 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                         x86_cfg_name = x86_cfg_buf;
                         break;
                     }
-                }
-            } else {
-                for (int attempt = 0; attempt < 256; ++attempt) {
-                    const uint32_t len = 5u + (ent8_rand32() % 2u);
-                    x86_cfg_buf[0] = '.';
-                    for (uint32_t k = 0; k < len; ++k)
-                        x86_cfg_buf[1u + k] = static_cast<char>('a' + (ent8_rand32() % 26u));
-                    x86_cfg_buf[1u + len] = '\0';
-                    if (strncmp(x86_cfg_buf, ".ent8", 5) == 0 || pe->section(x86_cfg_buf))
-                        continue;
-                    memset(cfg_s->Name, 0, sizeof(cfg_s->Name));
-                    memcpy(cfg_s->Name, x86_cfg_buf, strlen(x86_cfg_buf));
-                    x86_cfg_name = x86_cfg_buf;
-                    break;
                 }
             }
         }

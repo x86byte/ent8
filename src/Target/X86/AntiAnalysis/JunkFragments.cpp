@@ -581,12 +581,13 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     a.jne(fail_lbl);
 
     a.mov(x86::eax, (int32_t)seal_hash_basis_);
-    // Hash DOS stub bytes [0x40..e_lfanew) matching Ent8Stub real_hdr_hash.
+    // Hash full DOS header [0x00..e_lfanew) and immutable NT/OptionalHeader64 DWORDs [0x04..0x88)
+    // matching Ent8Stub real_hdr_hash (skipping ImageBase 0x30/0x34, SizeOfImage 0x50, and CheckSum 0x58).
     {
         asmjit::Label dos_lp = a.newLabel(), dos_done = a.newLabel();
-        a.cmp(x86::edx, 0x44);
+        a.cmp(x86::edx, 4);
         a.jb(dos_done);
-        a.mov(x86::ecx, 0x40);
+        a.xor_(x86::ecx, x86::ecx);
         a.bind(dos_lp);
         a.lea(x86::r11d, x86::dword_ptr(x86::rcx, 4));
         a.cmp(x86::r11d, x86::edx);
@@ -597,23 +598,32 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
         a.jmp(dos_lp);
         a.bind(dos_done);
     }
+    {
+        asmjit::Label nt_lp = a.newLabel(), nt_skip = a.newLabel(), nt_done = a.newLabel();
+        a.mov(x86::ecx, 0x04);
+        a.bind(nt_lp);
+        a.cmp(x86::ecx, 0x88);
+        a.jae(nt_done);
+        a.cmp(x86::ecx, 0x30);
+        a.je(nt_skip);
+        a.cmp(x86::ecx, 0x34);
+        a.je(nt_skip);
+        a.cmp(x86::ecx, 0x50);
+        a.je(nt_skip);
+        a.cmp(x86::ecx, 0x58);
+        a.je(nt_skip);
+        a.mov(x86::edx, x86::dword_ptr(x86::r9, x86::rcx));
+        emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+        a.bind(nt_skip);
+        a.add(x86::ecx, 4);
+        a.jmp(nt_lp);
+        a.bind(nt_done);
+    }
     a.movzx(x86::ecx, x86::word_ptr(x86::r9, 0x06)); // NumberOfSections
     a.test(x86::ecx, x86::ecx);
     a.jz(fail_lbl);
     a.cmp(x86::ecx, 96);
     a.ja(fail_lbl);
-    emit_mix32_eax(a, x86::ecx, seal_hash_prime_, seal_hash_rot_);
-
-    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x08)); // TimeDateStamp
-    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
-    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x1C)); // SizeOfCode
-    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
-    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x28)); // AddressOfEntryPoint
-    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
-    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x54)); // SizeOfHeaders
-    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
-    a.mov(x86::edx, x86::dword_ptr(x86::r9, 0x5C)); // Subsystem | (DllCharacteristics << 16)
-    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
 
     asmjit::Label d1_ok = a.newLabel(), d3_ok = a.newLabel();
     a.xor_(x86::edx, x86::edx);
@@ -644,7 +654,19 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 4));
     emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+    {
+        asmjit::Label skip_sz = a.newLabel();
+        a.cmp(x86::ecx, 1);
+        a.je(skip_sz);
+        a.mov(x86::edx, x86::dword_ptr(x86::r9, 8));
+        emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+        a.mov(x86::edx, x86::dword_ptr(x86::r9, 16));
+        emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+        a.bind(skip_sz);
+    }
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 12));
+    emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
+    a.mov(x86::edx, x86::dword_ptr(x86::r9, 20));
     emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);
     a.mov(x86::edx, x86::dword_ptr(x86::r9, 36));
     emit_mix32_eax(a, x86::edx, seal_hash_prime_, seal_hash_rot_);

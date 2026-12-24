@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/">
+        <file alias="ent8.png">ent8.png</file>
+        <file alias="ent8.ico">ent8.ico</file>
+    </qresource>
+</RCC>

@@ -1,0 +1,81 @@
+ent8 END USER NOTICE AND LICENSE AGREEMENT
+
+Copyright (c) 2026 x86byte
+Repository: https://github.com/x86byte/ent8
+
+1. Ownership and Trademarks
+
+x86byte retains exclusive ownership of all copyrights, trademarks, logos,
+project names, and brand identity associated with ent8, including the
+default .ent80, .ent81, and .ent82 section naming convention.
+
+2. Open Source License (GNU AGPLv3)
+
+ent8 is open-source software licensed under the GNU Affero General Public
+License, Version 3.0 (GNU AGPLv3). The full text of GNU AGPLv3 is included
+with this installation in LICENSE and is also available at:
+
+    https://www.gnu.org/licenses/agpl-3.0.html
+
+Nothing in this Agreement restricts, diminishes, or replaces any right
+granted to you under the GNU AGPLv3, including your rights to inspect,
+modify, build, and redistribute the source code in compliance with GNU
+AGPLv3 terms.
+
+3. Updates and New Versions
+
+x86byte may publish updates and new versions of ent8. Each release is
+governed by the license terms and notices bundled with that release.
+
+4. Acceptable Use and Notices
+
+When using official ent8 binaries, installers, or branding distributed by
+x86byte, you agree to the following conditions:
+
+(a) Do not use ent8 to conceal malicious code, including viruses, Trojans,
+    ransomware, spyware, or keyloggers.
+(b) Do not use ent8 to protect software that infringes third-party
+    intellectual property rights, including unauthorized cracks, key
+    generators, patches, or loaders.
+(c) Do not alter, remove, or conceal copyright notices, trademark notices,
+    or GNU AGPLv3 license notices in distributed copies or derivative works.
+(d) Do not misrepresent modified or unofficial builds as official releases
+    published or endorsed by x86byte.
+
+5. Malicious Code and Antivirus Detections
+
+The official ent8 distribution built and published by x86byte contains no
+viruses, Trojans, or other malicious code. Because binary protection and
+virtualization techniques transform executable structure, some antivirus
+engines may produce heuristic false-positive detections on ent8 or on
+software protected with ent8. Such detections do not indicate malicious
+intent in the official software.
+
+6. Disclaimer of Warranties and Liability
+
+ent8 IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR
+A PARTICULAR PURPOSE, AND NONINFRINGEMENT. YOU USE ent8 AT YOUR OWN RISK.
+IN NO EVENT SHALL x86byte OR ITS CONTRIBUTORS BE LIABLE FOR ANY LOSS OF
+DATA, DAMAGES, LOSS OF PROFITS, OR OTHER LIABILITY ARISING FROM THE USE OR
+MISUSE OF THE SOFTWARE, AS FURTHER SET FORTH IN GNU AGPLv3 SECTIONS 15-17.
+
+7. Acceptance and Termination
+
+By installing or using the official ent8 distribution, you acknowledge
+the notices and terms in this Agreement. Any violation of the acceptable
+use terms applies strictly to your use of official branding, distribution
+channels, and support; your rights in the open-source code remain governed
+by GNU AGPLv3, including Section 8 (Termination).
+
+8. Rejection of Terms
+
+If you do not agree to the terms of this Agreement or GNU AGPLv3, cancel
+this setup wizard, remove any installed ent8 files from your storage
+devices, and stop using the software.
+
+9. Contact
+
+For project documentation, source code, and issue reporting, visit:
+
+    https://github.com/x86byte/ent8

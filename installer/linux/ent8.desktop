@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=ent8
+GenericName=PE Software Protector
+Comment=Bin2Bin Windows PE x64/x86 Software Protection
+Exec=/opt/ent8/ent8 --gui %f
+Icon=ent8
+Terminal=false
+Categories=Development;Security;Utility;
+MimeType=application/x-ms-dos-executable;application/x-msdownload;

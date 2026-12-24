@@ -795,6 +795,10 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     auto fnv1a_span = [&](const uint8_t* p, size_t n) -> uint32_t { return keyed_hash_span(p, n); };
     auto mix32_hdr = [&](uint32_t& h, uint32_t v) { keyed_mix32(h, v); };
 
+    // Break verbatim TimeDateStamp correlation with the original PE on user-mode images.
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE)
+        const_cast<IMAGE_FILE_HEADER&>(nt->FileHeader).TimeDateStamp = (ent8_rand32() | 1u);
+
     uint32_t real_hdr_hash = seal_hash_basis_;
     // Hash full DOS header [0x00..e_lfanew) and immutable NT/OptionalHeader64 DWORDs [0x04..0x88)
     // excluding only ImageBase (0x30/0x34, rebased by ASLR), SizeOfImage (0x50), and CheckSum (0x58).
@@ -1145,36 +1149,39 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         }
     }
 
-    // Build full reloc/table-free .rdata manifest verified once inside init_go before string decryption.
+    // Build full reloc/table-free .rdata/.pdata/.00cfg manifest verified once inside init_go before string decryption.
     vector<SpanEntry> rd_spans;
     uint32_t rd_mf_rva = 0u, rd_mf_cnt = 0u, rd_mf_meta = seal_hash_basis_, rd_mf_fnv = seal_hash_basis_;
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && sec_textx) {
-        if (auto* rd_s = pe->section(".rdata")) {
-            if ((rd_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u && rd_s->VirtualAddress < buf_sz64) {
-                const uint32_t rd_start = rd_s->VirtualAddress;
-                const uint32_t rd_span = min(rd_s->Misc.VirtualSize, rd_s->SizeOfRawData);
-                const uint32_t rd_end =
-                    static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(rd_start) + rd_span));
-                uint32_t cur = rd_start;
-                uint32_t added = 0u;
-                const uint32_t rd_cap = 16u * 1024u * 1024u;
-                while (cur < rd_end && added < rd_cap && rd_spans.size() < 8192u) {
-                    auto it = upper_bound(rdata_excl.begin(), rdata_excl.end(), cur,
-                                          [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
-                    if (it != rdata_excl.begin() && (it - 1)->second > cur) {
-                        cur = (it - 1)->second;
-                        continue;
+        for (const char* sec_nm : {".rdata", ".pdata", ".00cfg"}) {
+            if (auto* rd_s = pe->section(sec_nm)) {
+                if ((rd_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u && rd_s->VirtualAddress < buf_sz64) {
+                    const uint32_t rd_start = rd_s->VirtualAddress;
+                    const uint32_t rd_span = min(rd_s->Misc.VirtualSize, rd_s->SizeOfRawData);
+                    const uint32_t rd_end =
+                        static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(rd_start) + rd_span));
+                    uint32_t cur = rd_start;
+                    uint32_t added = 0u;
+                    const uint32_t rd_cap = 16u * 1024u * 1024u;
+                    while (cur < rd_end && added < rd_cap && rd_spans.size() < 8192u) {
+                        auto it =
+                            upper_bound(rdata_excl.begin(), rdata_excl.end(), cur,
+                                        [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+                        if (it != rdata_excl.begin() && (it - 1)->second > cur) {
+                            cur = (it - 1)->second;
+                            continue;
+                        }
+                        const uint32_t seg_end = (it != rdata_excl.end() && it->first < rd_end) ? it->first : rd_end;
+                        if (seg_end > cur) {
+                            const uint32_t take = min<uint32_t>(seg_end - cur, rd_cap - added);
+                            if (!rd_spans.empty() && rd_spans.back().rva + rd_spans.back().len == cur)
+                                rd_spans.back().len += take;
+                            else
+                                rd_spans.push_back({cur, take});
+                            added += take;
+                        }
+                        cur = (seg_end < rd_end) ? seg_end : rd_end;
                     }
-                    const uint32_t seg_end = (it != rdata_excl.end() && it->first < rd_end) ? it->first : rd_end;
-                    if (seg_end > cur) {
-                        const uint32_t take = min<uint32_t>(seg_end - cur, rd_cap - added);
-                        if (!rd_spans.empty() && rd_spans.back().rva + rd_spans.back().len == cur)
-                            rd_spans.back().len += take;
-                        else
-                            rd_spans.push_back({cur, take});
-                        added += take;
-                    }
-                    cur = (seg_end < rd_end) ? seg_end : rd_end;
                 }
             }
         }
@@ -1977,6 +1984,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.cmp(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, sealed_hdr_hash)));
         a.je(hdr_match);
         a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+        a.ud2();
         a.bind(hdr_match);
         a.xor_(x86::r12d, (int32_t)seal_hash_basis_);
     }
@@ -2062,6 +2070,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.cmp(x86::eax, x86::edx);
         a.je(w_match);
         a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+        a.ud2();
         a.bind(w_match);
 
         a.xor_(x86::r12d, x86::eax);
@@ -2284,10 +2293,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     {
         a.push(x86::r12);
 
-        // Atomic 0 -> 2 -> 1 init guard prevents repeat-attach double decryption and gates cookie arming
+        // Atomic 0 -> 2 -> 1 init guard prevents repeat-attach double decryption and fails closed on corrupt state.
         asmjit::Label init_wait = a.newLabel(), init_skip = a.newLabel(), init_go = a.newLabel();
+        asmjit::Label init_bad = a.newLabel();
         asmjit::Label arm_ok = a.newLabel(), post_ok = a.newLabel();
         a.lea(x86::r14, x86::qword_ptr(x86::r11, (int32_t)(ndata_rva + PE_NDATA_INIT_FLAG_OFF)));
+        a.mov(x86::r13d, 0x00200000);
         a.bind(init_wait);
         a.xor_(x86::eax, x86::eax);
         a.mov(x86::ecx, 2);
@@ -2295,8 +2306,16 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jz(init_go);
         a.cmp(x86::eax, 1);
         a.je(init_skip);
+        a.cmp(x86::eax, 2);
+        a.jne(init_bad);
+        a.dec(x86::r13d);
+        a.jz(init_bad);
         a.pause();
         a.jmp(init_wait);
+        a.bind(init_bad);
+        a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
+        a.lock().inc(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+        a.ud2();
         a.bind(init_go);
 
         // Verify .ndata descriptor tables, pre-stub padding, standalone resolver, and .pdata/.unwind before init.

@@ -3062,6 +3062,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         }
     }
     ent8::oep::Plan::patch_integrity_checks(oep_eng, epi_rva, epi_len, epi_fnv, prolog_len, prolog_fnv);
+    ent8::oep::Plan::patch_decoy_fnv(oep_eng, oep_vm.hash_decoy_ndata(buf + ndata_rva, oep_slots));
     memcpy(buf + vm_code_rva, oep_eng.code.data(), oep_eng.code.size());
 
     // Seal table-driven OEP VM handler table, encrypted S-boxes, bytecode, masked RVAs, and split target shares.

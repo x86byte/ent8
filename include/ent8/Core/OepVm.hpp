@@ -177,6 +177,7 @@ namespace ent8::oep {
         size_t epi_fnv_imm_end = 0;
         size_t prolog_len_imm_end = 0;
         size_t prolog_fnv_imm_end = 0;
+        size_t decoy_fnv_imm_end = 0;
 
         uint32_t code_sz() const { return static_cast<uint32_t>(code.size()); }
     };
@@ -245,6 +246,47 @@ namespace ent8::oep {
             patch_u32_end(eng.code, eng.epi_fnv_imm_end, epi_fnv);
             patch_u32_end(eng.code, eng.prolog_len_imm_end, prolog_len);
             patch_u32_end(eng.code, eng.prolog_fnv_imm_end, prolog_fnv);
+        }
+
+        static uint64_t decoy_dword_mask(const ScatteredSlots& slots) {
+            uint64_t mask = ~0ULL;
+            auto clear_slot = [&](uint32_t off) {
+                const uint32_t idx = off >> 2;
+                if (idx < 64u)
+                    mask &= ~(1ULL << idx);
+            };
+            for (size_t i = 0; i < 4; ++i) {
+                clear_slot(slots.key_offs[i]);
+                clear_slot(slots.ep_acc_offs[i]);
+                clear_slot(slots.ep_aux_offs[i]);
+                clear_slot(slots.tls_acc_offs[i]);
+                clear_slot(slots.tls_aux_offs[i]);
+            }
+            clear_slot(slots.vm_code_off);
+            clear_slot(slots.vm_htab_off);
+            clear_slot(slots.vm_sbox_off);
+            clear_slot(slots.vm_bc_off);
+            clear_slot(slots.vm_bc_cnt_off);
+            return mask;
+        }
+
+        uint32_t hash_decoy_ndata(const uint8_t* ndata0, const ScatteredSlots& slots) const {
+            const uint64_t mask = decoy_dword_mask(slots);
+            uint32_t h = 2166136261u ^ tag_dom;
+            for (uint32_t i = 0; i < 64u; ++i) {
+                if ((mask & (1ULL << i)) == 0ULL)
+                    continue;
+                uint32_t w = 0u;
+                memcpy(&w, ndata0 + i * 4u, 4u);
+                h ^= w;
+                h *= sp_mul;
+                h = _rotl(h, sp_rot);
+            }
+            return h;
+        }
+
+        static void patch_decoy_fnv(EmittedEngine& eng, uint32_t decoy_fnv) {
+            patch_u32_end(eng.code, eng.decoy_fnv_imm_end, decoy_fnv);
         }
 
         uint32_t compute_code_mask(uint32_t win_mix, uint32_t tail_fnv, uint32_t key_sh0) const {
@@ -1830,6 +1872,32 @@ namespace ent8::oep {
                 a.bind(skip_pr64);
             }
 
+            // Seal all unused/decoy DWORDs (and resolver_off) in .ent80[0..256) so flipping any byte fails closed.
+            const uint64_t dmask64 = decoy_dword_mask(slots);
+            a.mov(x::edx, 0x66778899);
+            const size_t x64_decoy_fnv_end = ch.textSection()->buffer().size();
+            asmjit::Label skip_dec64 = a.newLabel();
+            a.test(x::edx, x::edx);
+            a.jz(skip_dec64);
+            a.mov(x::rsi, x::qword_ptr(x::rsp, frame::kNdataBase));
+            a.mov(x::rdi, static_cast<int64_t>(dmask64));
+            a.mov(x::eax, static_cast<int32_t>(2166136261u ^ tag_dom));
+            a.xor_(x::ecx, x::ecx);
+            asmjit::Label dec64_lp = a.newLabel(), dec64_nx = a.newLabel();
+            a.bind(dec64_lp);
+            a.bt(x::rdi, x::rcx);
+            a.jnc(dec64_nx);
+            a.xor_(x::eax, x::dword_ptr(x::rsi, x::rcx, 2, 0));
+            a.imul(x::eax, x::eax, static_cast<int32_t>(sp_mul));
+            a.rol(x::eax, sp_rot);
+            a.bind(dec64_nx);
+            a.inc(x::ecx);
+            a.cmp(x::ecx, 64);
+            a.jb(dec64_lp);
+            a.xor_(x::eax, x::edx);
+            a.or_(x::dword_ptr(x::rsp, frame::kBadDelta), x::eax);
+            a.bind(skip_dec64);
+
             a.mov(x::eax, x::r12d);
             a.xor_(x::eax, x::dword_ptr(x::rsp, frame::kSponge + 24));
             a.rol(x::eax, 13);
@@ -1852,10 +1920,10 @@ namespace ent8::oep {
             a.xor_(x::r12d, x::r14d); // r12d = target_ep ^ ret_blind
 
             if (allow_wipe) {
-                // Overwrite all 25 OEP secret slots in .ent80 on single-shot entry (mode == 2).
-                asmjit::Label skip_wipe = a.newLabel();
-                a.cmp(x::dword_ptr(x::rsp, frame::kMode), 2);
-                a.jne(skip_wipe);
+                // Overwrite EP shares on mode==0 (non-DLL TLS EXE), and all 25 OEP slots on mode==2 (non-TLS EXE).
+                asmjit::Label skip_wipe = a.newLabel(), wipe_ep_only = a.newLabel();
+                a.cmp(x::dword_ptr(x::rsp, frame::kMode), 1);
+                a.je(skip_wipe);
                 a.mov(x::rsi, x::qword_ptr(x::rsp, frame::kNdataBase));
                 a.mov(x::ebx, x::dword_ptr(x::rsp, frame::kSponge + 0));
                 auto wipe_slot = [&](uint32_t off) {
@@ -1864,9 +1932,13 @@ namespace ent8::oep {
                     a.mov(x::dword_ptr(x::rsi, static_cast<int32_t>(off)), x::ebx);
                 };
                 for (size_t i = 0; i < 4; ++i) {
-                    wipe_slot(slots.key_offs[i]);
                     wipe_slot(slots.ep_acc_offs[i]);
                     wipe_slot(slots.ep_aux_offs[i]);
+                }
+                a.cmp(x::dword_ptr(x::rsp, frame::kMode), 2);
+                a.jne(wipe_ep_only);
+                for (size_t i = 0; i < 4; ++i) {
+                    wipe_slot(slots.key_offs[i]);
                     wipe_slot(slots.tls_acc_offs[i]);
                     wipe_slot(slots.tls_aux_offs[i]);
                 }
@@ -1875,6 +1947,7 @@ namespace ent8::oep {
                 wipe_slot(slots.vm_sbox_off);
                 wipe_slot(slots.vm_bc_off);
                 wipe_slot(slots.vm_bc_cnt_off);
+                a.bind(wipe_ep_only);
                 a.bind(skip_wipe);
             }
 
@@ -1908,6 +1981,7 @@ namespace ent8::oep {
             out.epi_fnv_imm_end = x64_epi_fnv_end;
             out.prolog_len_imm_end = x64_prolog_len_end;
             out.prolog_fnv_imm_end = x64_prolog_fnv_end;
+            out.decoy_fnv_imm_end = x64_decoy_fnv_end;
             const int32_t disp_off = static_cast<int32_t>(ch.labelOffsetFromBase(disp_base));
             const int32_t trap_rel = static_cast<int32_t>(ch.labelOffsetFromBase(trap_lbl)) - disp_off;
             out.raw_handler_offs.assign(256u, trap_rel);
@@ -2705,6 +2779,46 @@ namespace ent8::oep {
                 a.bind(skip_pr32);
             }
 
+            // Seal all unused/decoy DWORDs in .ent80[0..256) so flipping any byte fails closed.
+            const uint64_t dmask32 = decoy_dword_mask(slots);
+            const uint32_t dm_lo = static_cast<uint32_t>(dmask32 & 0xFFFFFFFFu);
+            const uint32_t dm_hi = static_cast<uint32_t>(dmask32 >> 32);
+            a.mov(x::eax, 0x66778899);
+            const size_t x86_decoy_fnv_end = ch.textSection()->buffer().size();
+            asmjit::Label skip_dec32 = a.newLabel();
+            a.test(x::eax, x::eax);
+            a.jz(skip_dec32);
+            a.push(x::eax); // [esp] = expected decoy fnv
+            a.mov(x::ebp, x::dword_ptr(x::esp, frame::kNdataBase + 4));
+            a.mov(x::eax, static_cast<int32_t>(2166136261u ^ tag_dom));
+            a.xor_(x::ecx, x::ecx);
+            asmjit::Label dec32_lp = a.newLabel(), dec32_nx = a.newLabel(), dec32_hi = a.newLabel(),
+                          dec32_do = a.newLabel();
+            a.bind(dec32_lp);
+            a.cmp(x::ecx, 32);
+            a.jae(dec32_hi);
+            a.mov(x::ebx, static_cast<int32_t>(dm_lo));
+            a.bt(x::ebx, x::ecx);
+            a.jnc(dec32_nx);
+            a.jmp(dec32_do);
+            a.bind(dec32_hi);
+            a.mov(x::ebx, static_cast<int32_t>(dm_hi));
+            a.lea(x::edx, x::dword_ptr(x::ecx, -32));
+            a.bt(x::ebx, x::edx);
+            a.jnc(dec32_nx);
+            a.bind(dec32_do);
+            a.xor_(x::eax, x::dword_ptr(x::ebp, x::ecx, 2, 0));
+            a.imul(x::eax, x::eax, static_cast<int32_t>(sp_mul));
+            a.rol(x::eax, sp_rot);
+            a.bind(dec32_nx);
+            a.inc(x::ecx);
+            a.cmp(x::ecx, 64);
+            a.jb(dec32_lp);
+            a.pop(x::ebx);
+            a.xor_(x::eax, x::ebx);
+            a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::eax);
+            a.bind(skip_dec32);
+
             a.mov(x::eax, x::esi);
             a.xor_(x::eax, x::dword_ptr(x::esp, frame::kSponge + 24));
             a.rol(x::eax, 13);
@@ -2781,6 +2895,7 @@ namespace ent8::oep {
             out.epi_fnv_imm_end = x86_epi_fnv_end;
             out.prolog_len_imm_end = x86_prolog_len_end;
             out.prolog_fnv_imm_end = x86_prolog_fnv_end;
+            out.decoy_fnv_imm_end = x86_decoy_fnv_end;
             const int32_t disp_off = static_cast<int32_t>(ch.labelOffsetFromBase(disp_base));
             const int32_t pic_off = static_cast<int32_t>(ch.labelOffsetFromBase(pic_lbl));
             const int32_t pic_delta = disp_off - pic_off;

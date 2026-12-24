@@ -2006,7 +2006,8 @@ namespace ent8::oep {
         //   cdecl pushed args: image_base, win_mix, tail_fnv, vm_fnv, mode_flag, bad_delta, ndata_rva
         // Returns resolved target RVA in eax (wipes frame and faults with ud2 on tamper).
         EmittedEngine emit_x86(asmjit::JitRuntime&, const ScatteredSlots& slots, bool is_native = false,
-                               bool allow_wipe = false, bool seal_tls_slots = false) const {
+                               bool allow_wipe = false, bool seal_tls_slots = false,
+                               uint32_t cookie_ok = ENT8_TAMPER_COOKIE_OK) const {
             namespace x = asmjit::x86;
             asmjit::CodeHolder ch;
             ch.init(asmjit::Environment(asmjit::Arch::kX86));
@@ -2051,7 +2052,7 @@ namespace ent8::oep {
             a.or_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_STRIKE_OFF)));
             a.mov(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 16u)));
             a.xor_(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 0u)));
-            a.xor_(x::edx, static_cast<int32_t>(ENT8_TAMPER_COOKIE_OK));
+            a.xor_(x::edx, static_cast<int32_t>(cookie_ok));
             a.or_(x::eax, x::edx);
             a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::eax);
 

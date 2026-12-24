@@ -1403,8 +1403,8 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     ent8::oep::Plan x86_oep_vm{};
     x86_oep_vm.init_random();
     const bool x86_is_dll = (pe->file_hdr()->Characteristics & IMAGE_FILE_DLL) != 0;
-    auto x86_oep_eng =
-        x86_oep_vm.emit_x86(x86_oep_rt, x86_oep_slots, pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE, !x86_is_dll, true);
+    auto x86_oep_eng = x86_oep_vm.emit_x86(x86_oep_rt, x86_oep_slots, pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE,
+                                           !x86_is_dll, true, cookie_ok_);
     const uint32_t x86_vm_code_sz = x86_oep_eng.code_sz();
     const uint32_t x86_vm_htab_sz = 256u * 4u;
     const uint32_t x86_vm_sbox_sz = 512u;
@@ -1580,7 +1580,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     hdr.sealed_hdr_hash = x86_dos_hash ^ hdr.session_salt;
 
     // 10. Emit pure PIC x86-32 polymorphic entry stub (zero relocations needed!).
-    constexpr uint32_t kPreInitCookiePoison = 0x5A3C96C3u;
+    const uint32_t kPreInitCookiePoison = cookie_poison_;
     const uint32_t x86_stub_off = (4u + (ent8_rand32() % 124u)) * 16u;
     const uint32_t stub_rva = sec_stub->VirtualAddress + x86_stub_off;
     for (uint32_t p = 0; p < x86_stub_off;) {
@@ -1718,7 +1718,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, tamper_cookie))));
         a.xor_(x::eax,
                x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
-        a.cmp(x::eax, static_cast<int32_t>(ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison));
+        a.cmp(x::eax, static_cast<int32_t>(cookie_ok_ ^ kPreInitCookiePoison));
         a.je(pi_ok);
         a.bind(pi_bad);
         a.ud2();
@@ -2233,7 +2233,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     }
 
     // Arm tamper cookie only after all one-time init checks & decryption succeed.
-    a.mov(x::eax, static_cast<int32_t>(ENT8_TAMPER_COOKIE_OK));
+    a.mov(x::eax, static_cast<int32_t>(cookie_ok_));
     a.xor_(x::eax,
            x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
     a.mov(x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, tamper_cookie))),
@@ -2251,7 +2251,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, tamper_cookie))));
         a.xor_(x::eax,
                x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
-        a.cmp(x::eax, static_cast<int32_t>(ENT8_TAMPER_COOKIE_OK));
+        a.cmp(x::eax, static_cast<int32_t>(cookie_ok_));
         a.je(ask_ok);
         a.bind(ask_bad);
         a.ud2();
@@ -2894,7 +2894,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         memcpy(buf + ndata_rva + x86_oep_slots.ep_aux_offs[i], &x86_aux_sh[i], 4);
     }
     hdr.sealed_stub_fnv = real_hash ^ seal_mask_mul_;
-    hdr.tamper_cookie = (ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison) ^ hdr.session_salt;
+    hdr.tamper_cookie = (cookie_ok_ ^ kPreInitCookiePoison) ^ hdr.session_salt;
     memcpy(buf + ndata_seal_rva_, &hdr, sizeof(hdr));
 
     pe->set_entry_rva(stub_rva);

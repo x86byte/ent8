@@ -1235,6 +1235,170 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         str_cnt = 0;
     }
 
+    // Seal x64 .ndata descriptor tables, pre-stub padding, standalone resolver, and .pdata/.unwind metadata.
+    const uint32_t tables_chk_len = (nd_off > PE_NDATA_TABLES_OFFSET) ? (nd_off - PE_NDATA_TABLES_OFFSET) : 0u;
+    const uint32_t tables_chk_fnv =
+        (tables_chk_len > 0u) ? fnv1a_span(buf + ndata_rva + PE_NDATA_TABLES_OFFSET, tables_chk_len) : 0u;
+
+    for (uint32_t p = 0; p < stub_entry_off_;) {
+        const uint32_t rem = stub_entry_off_ - p;
+        const uint32_t pick = ent8_rand32() % 4u;
+        if (pick == 0u && rem >= 3u) {
+            buf[sec_stub->VirtualAddress + p] = 0x0F;
+            buf[sec_stub->VirtualAddress + p + 1u] = 0x1F;
+            buf[sec_stub->VirtualAddress + p + 2u] = 0x00;
+            p += 3u;
+        } else if (pick == 1u && rem >= 2u) {
+            buf[sec_stub->VirtualAddress + p] = 0x66;
+            buf[sec_stub->VirtualAddress + p + 1u] = 0x90;
+            p += 2u;
+        } else {
+            buf[sec_stub->VirtualAddress + p] = (ent8_rand32() & 1u) ? 0xCCu : 0x90u;
+            ++p;
+        }
+    }
+    const uint32_t pre_stub_fnv =
+        (stub_entry_off_ > 0u) ? fnv1a_span(buf + sec_stub->VirtualAddress, stub_entry_off_) : 0u;
+
+    constexpr uint32_t kResolverOff = 7680u;
+    uint32_t resolver_rva_sealed = 0u;
+    uint32_t resolver_sz_sealed = 0u;
+    uint32_t resolver_fnv_sealed = 0u;
+    const uint64_t res_limit =
+        min<uint64_t>(buf_sz64, (uint64_t)sec_stub->VirtualAddress + min<uint32_t>(8192u, sec_stub->SizeOfRawData));
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE &&
+        (uint64_t)sec_stub->VirtualAddress + kResolverOff + 128u <= res_limit) {
+        const uint32_t resolver_rva = sec_stub->VirtualAddress + kResolverOff;
+        asmjit::CodeHolder rch;
+        rch.init(rt.environment());
+        asmjit::x86::Assembler ra(&rch);
+        const uint32_t h_k32 = keyed_hash_cstr("kernel32.dll");
+        const uint32_t h_kb = keyed_hash_cstr("kernelbase.dll");
+        const uint32_t h_nt = keyed_hash_cstr("ntdll.dll");
+        asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
+        peb_m.setSegment(x86::gs);
+        ra.mov(x86::rax, peb_m);
+        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18));
+        ra.lea(x86::r8, x86::qword_ptr(x86::rax, 0x20));
+        ra.mov(x86::rax, x86::qword_ptr(x86::r8));
+        asmjit::Label rm_lp = ra.newLabel(), rm_hl = ra.newLabel(), rm_lc = ra.newLabel();
+        asmjit::Label rm_next = ra.newLabel(), rm_match = ra.newLabel(), not_found = ra.newLabel();
+        asmjit::Label loop_n = ra.newLabel(), hash_l = ra.newLabel(), hash_done = ra.newLabel();
+        ra.push(x86::rbx);
+        ra.push(x86::r12);
+        ra.mov(x86::r12d, x86::ecx);
+        ra.mov(x86::rbx, x86::rax);
+        ra.bind(rm_lp);
+        ra.cmp(x86::rbx, x86::r8);
+        ra.je(not_found);
+        ra.movzx(x86::ecx, x86::word_ptr(x86::rbx, 0x48));
+        ra.shr(x86::ecx, 1);
+        ra.test(x86::ecx, x86::ecx);
+        ra.jz(rm_next);
+        ra.mov(x86::r10, x86::qword_ptr(x86::rbx, 0x50));
+        ra.test(x86::r10, x86::r10);
+        ra.jz(rm_next);
+        ra.mov(x86::eax, (int32_t)seal_hash_basis_);
+        ra.bind(rm_hl);
+        ra.movzx(x86::esi, x86::word_ptr(x86::r10));
+        ra.cmp(x86::esi, 'A');
+        ra.jb(rm_lc);
+        ra.cmp(x86::esi, 'Z');
+        ra.ja(rm_lc);
+        ra.or_(x86::esi, 0x20);
+        ra.bind(rm_lc);
+        ra.xor_(x86::eax, x86::esi);
+        ra.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+        ra.rol(x86::eax, seal_hash_rot_);
+        ra.add(x86::r10, 2);
+        ra.dec(x86::ecx);
+        ra.jnz(rm_hl);
+        ra.cmp(x86::eax, (int32_t)h_k32);
+        ra.je(rm_match);
+        ra.cmp(x86::eax, (int32_t)h_kb);
+        ra.je(rm_match);
+        ra.cmp(x86::eax, (int32_t)h_nt);
+        ra.je(rm_match);
+        ra.bind(rm_next);
+        ra.mov(x86::rbx, x86::qword_ptr(x86::rbx));
+        ra.jmp(rm_lp);
+        ra.bind(rm_match);
+        ra.mov(x86::r9, x86::qword_ptr(x86::rbx, 0x20));
+        ra.test(x86::r9, x86::r9);
+        ra.jz(rm_next);
+        ra.mov(x86::edx, x86::dword_ptr(x86::r9, 0x3C));
+        ra.add(x86::rdx, x86::r9);
+        ra.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88));
+        ra.test(x86::edx, x86::edx);
+        ra.jz(rm_next);
+        ra.add(x86::rdx, x86::r9);
+        ra.mov(x86::ecx, x86::dword_ptr(x86::rdx, 0x18));
+        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20));
+        ra.add(x86::r10, x86::r9);
+        ra.bind(loop_n);
+        ra.test(x86::ecx, x86::ecx);
+        ra.jz(rm_next);
+        ra.dec(x86::ecx);
+        ra.mov(x86::r11d, x86::dword_ptr(x86::r10, x86::rcx, 2));
+        ra.add(x86::r11, x86::r9);
+        ra.mov(x86::eax, (int32_t)seal_hash_basis_);
+        ra.bind(hash_l);
+        ra.movzx(x86::esi, x86::byte_ptr(x86::r11));
+        ra.test(x86::esi, x86::esi);
+        ra.jz(hash_done);
+        ra.xor_(x86::eax, x86::esi);
+        ra.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
+        ra.rol(x86::eax, seal_hash_rot_);
+        ra.inc(x86::r11);
+        ra.jmp(hash_l);
+        ra.bind(hash_done);
+        ra.cmp(x86::eax, x86::r12d);
+        ra.jne(loop_n);
+        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x24));
+        ra.add(x86::r10, x86::r9);
+        ra.movzx(x86::ecx, x86::word_ptr(x86::r10, x86::rcx, 1));
+        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C));
+        ra.add(x86::r10, x86::r9);
+        ra.mov(x86::eax, x86::dword_ptr(x86::r10, x86::rcx, 2));
+        ra.add(x86::rax, x86::r9);
+        ra.pop(x86::r12);
+        ra.pop(x86::rbx);
+        ra.ret();
+        ra.bind(not_found);
+        ra.pop(x86::r12);
+        ra.pop(x86::rbx);
+        ra.xor_(x86::eax, x86::eax);
+        ra.ret();
+        const uint8_t* rb = rch.textSection()->buffer().data();
+        const size_t rsz = rch.textSection()->buffer().size();
+        if (resolver_rva + rsz <= res_limit) {
+            memcpy(buf + resolver_rva, rb, rsz);
+            if (resolver_slot_off + 4u <= sec_keys->SizeOfRawData) {
+                memcpy(buf + ndata_rva + resolver_slot_off, &resolver_rva, sizeof(resolver_rva));
+            }
+            resolver_rva_sealed = resolver_rva;
+            resolver_sz_sealed = static_cast<uint32_t>(rsz);
+            resolver_fnv_sealed = fnv1a_span(rb, rsz);
+        }
+    }
+
+    uint32_t pdata_seal_rva = 0u;
+    uint32_t pdata_seal_len = 0u;
+    uint32_t pdata_seal_fnv = 0u;
+    if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION && sec_stub->SizeOfRawData > 8192u) {
+        const uint32_t ex_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
+        const uint32_t ex_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+        if (ex_rva == sec_stub->VirtualAddress + 8200u && ex_sz > 0u) {
+            const uint32_t avail = sec_stub->SizeOfRawData - 8192u;
+            pdata_seal_rva = sec_stub->VirtualAddress + 8192u;
+            pdata_seal_len = min<uint32_t>(avail, 8u + ex_sz);
+            if (static_cast<uint64_t>(pdata_seal_rva) + pdata_seal_len <= buf_sz64)
+                pdata_seal_fnv = fnv1a_span(buf + pdata_seal_rva, pdata_seal_len);
+            else
+                pdata_seal_len = 0u;
+        }
+    }
+
     /* ---- Locate pre-OEP TLS callback slot if IMAGE_DIRECTORY_ENTRY_TLS has active callbacks ---- */
     bool has_tls = false;
     uint32_t cb_arr_rva = 0u;
@@ -2016,6 +2180,39 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jmp(init_wait);
         a.bind(init_go);
 
+        // Verify .ndata descriptor tables, pre-stub padding, standalone resolver, and .pdata/.unwind before init.
+        auto emit_seal_span_check = [&](uint32_t rva, uint32_t len, uint32_t expected_fnv) {
+            if (rva == 0u || len == 0u)
+                return;
+            asmjit::Label sc_lp = a.newLabel(), sc_ok = a.newLabel();
+            a.lea(x86::rsi, x86::qword_ptr(x86::r11, static_cast<int32_t>(rva)));
+            a.mov(x86::ecx, static_cast<int32_t>(len));
+            a.mov(x86::eax, static_cast<int32_t>(seal_hash_basis_));
+            a.bind(sc_lp);
+            a.movzx(x86::edx, x86::byte_ptr(x86::rsi));
+            a.xor_(x86::eax, x86::edx);
+            a.imul(x86::eax, x86::eax, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::eax, seal_hash_rot_);
+            a.inc(x86::rsi);
+            a.dec(x86::ecx);
+            a.jnz(sc_lp);
+            a.xor_(x86::eax, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.cmp(x86::eax, static_cast<int32_t>(expected_fnv ^ seal_hdr.session_salt));
+            a.je(sc_ok);
+            a.mov(x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, tamper_cookie))), 0);
+            a.lock().inc(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+            a.ud2();
+            a.bind(sc_ok);
+        };
+        if (tables_chk_len > 0u)
+            emit_seal_span_check(ndata_rva + PE_NDATA_TABLES_OFFSET, tables_chk_len, tables_chk_fnv);
+        if (stub_entry_off_ > 0u)
+            emit_seal_span_check(sec_stub->VirtualAddress, stub_entry_off_, pre_stub_fnv);
+        if (resolver_rva_sealed != 0u && resolver_sz_sealed > 0u)
+            emit_seal_span_check(resolver_rva_sealed, resolver_sz_sealed, resolver_fnv_sealed);
+        if (pdata_seal_rva != 0u && pdata_seal_len > 0u)
+            emit_seal_span_check(pdata_seal_rva, pdata_seal_len, pdata_seal_fnv);
+
         if (tramp_table_rva_ != 0u && tramp_table_cnt_ > 0u) {
             asmjit::Label tt_h = a.newLabel(), tt_ok = a.newLabel(), tt_d = a.newLabel();
             a.lea(x86::rsi, x86::qword_ptr(x86::r11, static_cast<int32_t>(tramp_table_rva_)));
@@ -2609,26 +2806,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
 
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
-    if ((uint64_t)stub_entry_off_ + ssz > 8192u || (uint64_t)stub_rva + ssz > buf_sz64 ||
+    if ((uint64_t)stub_entry_off_ + ssz > kResolverOff || (uint64_t)stub_rva + ssz > buf_sz64 ||
         (uint64_t)stub_entry_off_ + ssz > sec_stub->SizeOfRawData)
         throw runtime_error("Entry stub exceeded reserved stub region");
-    for (uint32_t p = 0; p < stub_entry_off_;) {
-        const uint32_t rem = stub_entry_off_ - p;
-        const uint32_t pick = ent8_rand32() % 4u;
-        if (pick == 0u && rem >= 3u) {
-            buf[sec_stub->VirtualAddress + p] = 0x0F;
-            buf[sec_stub->VirtualAddress + p + 1u] = 0x1F;
-            buf[sec_stub->VirtualAddress + p + 2u] = 0x00;
-            p += 3u;
-        } else if (pick == 1u && rem >= 2u) {
-            buf[sec_stub->VirtualAddress + p] = 0x66;
-            buf[sec_stub->VirtualAddress + p + 1u] = 0x90;
-            p += 2u;
-        } else {
-            buf[sec_stub->VirtualAddress + p] = (ent8_rand32() & 1u) ? 0xCCu : 0x90u;
-            ++p;
-        }
-    }
     memcpy(buf + stub_rva, sb, ssz);
     if (has_tls && tls_thunk_rva != 0 && (uint64_t)cb_arr_rva + sizeof(uint64_t) <= buf_sz64) {
         const uint64_t patched_cb0 = opt->ImageBase + (uint64_t)tls_thunk_rva;
@@ -2693,124 +2873,5 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
 
     dbg_log("[dbg] OEP VM: code_rva=0x%08X code_sz=%u insns=%zu stub_size=%zu stub_fnv=0x%08X windows=%u hdr=0x%08X\n",
             vm_code_rva, vm_code_sz, oep_vm.insns.size(), ssz, full_stub_fnv, seal_hdr.win_count, real_hdr_hash);
-
-    // Emit position-independent PEB + Export Table FNV-1a API resolver into .rsdata
-    // (after the entry stub, before kNullUnwindOffset=8192) so runtime checks can resolve
-    // kernel32/ntdll APIs dynamically without static .idata entries.
-    const uint32_t resolver_rva = stub_rva + (uint32_t)((ssz + 15) & ~15ull);
-    const uint64_t stub_limit =
-        min<uint64_t>(buf_sz64, (uint64_t)sec_stub->VirtualAddress + min<uint32_t>(8192u, sec_stub->SizeOfRawData));
-    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && (uint64_t)resolver_rva + 128u <= stub_limit) {
-        asmjit::CodeHolder rch;
-        rch.init(rt.environment());
-        asmjit::x86::Assembler ra(&rch);
-        // uint64_t ent8_resolve_api(uint32_t fnv_hash_in_ecx)
-        // Walks PEB -> Ldr -> InMemoryOrderModuleList matching kernel32/kernelbase/ntdll by BaseDllName hash.
-        const uint32_t h_k32 = keyed_hash_cstr("kernel32.dll");
-        const uint32_t h_kb = keyed_hash_cstr("kernelbase.dll");
-        const uint32_t h_nt = keyed_hash_cstr("ntdll.dll");
-        asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
-        peb_m.setSegment(x86::gs);
-        ra.mov(x86::rax, peb_m);
-        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18)); // Ldr
-        ra.lea(x86::r8, x86::qword_ptr(x86::rax, 0x20));  // &InMemoryOrderModuleList head
-        ra.mov(x86::rax, x86::qword_ptr(x86::r8));        // first entry
-        asmjit::Label rm_lp = ra.newLabel(), rm_hl = ra.newLabel(), rm_lc = ra.newLabel();
-        asmjit::Label rm_next = ra.newLabel(), rm_match = ra.newLabel(), not_found = ra.newLabel();
-        asmjit::Label loop_n = ra.newLabel(), hash_l = ra.newLabel(), hash_done = ra.newLabel();
-        ra.push(x86::rbx);
-        ra.push(x86::r12);
-        ra.mov(x86::r12d, x86::ecx); // target api hash
-        ra.mov(x86::rbx, x86::rax);  // current list entry
-        ra.bind(rm_lp);
-        ra.cmp(x86::rbx, x86::r8);
-        ra.je(not_found);
-        ra.movzx(x86::ecx, x86::word_ptr(x86::rbx, 0x48)); // BaseDllName.Length
-        ra.shr(x86::ecx, 1);
-        ra.test(x86::ecx, x86::ecx);
-        ra.jz(rm_next);
-        ra.mov(x86::r10, x86::qword_ptr(x86::rbx, 0x50)); // BaseDllName.Buffer
-        ra.test(x86::r10, x86::r10);
-        ra.jz(rm_next);
-        ra.mov(x86::eax, (int32_t)seal_hash_basis_);
-        ra.bind(rm_hl);
-        ra.movzx(x86::esi, x86::word_ptr(x86::r10));
-        ra.cmp(x86::esi, 'A');
-        ra.jb(rm_lc);
-        ra.cmp(x86::esi, 'Z');
-        ra.ja(rm_lc);
-        ra.or_(x86::esi, 0x20);
-        ra.bind(rm_lc);
-        ra.xor_(x86::eax, x86::esi);
-        ra.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
-        ra.rol(x86::eax, seal_hash_rot_);
-        ra.add(x86::r10, 2);
-        ra.dec(x86::ecx);
-        ra.jnz(rm_hl);
-        ra.cmp(x86::eax, (int32_t)h_k32);
-        ra.je(rm_match);
-        ra.cmp(x86::eax, (int32_t)h_kb);
-        ra.je(rm_match);
-        ra.cmp(x86::eax, (int32_t)h_nt);
-        ra.je(rm_match);
-        ra.bind(rm_next);
-        ra.mov(x86::rbx, x86::qword_ptr(x86::rbx));
-        ra.jmp(rm_lp);
-        ra.bind(rm_match);
-        ra.mov(x86::r9, x86::qword_ptr(x86::rbx, 0x20)); // DllBase
-        ra.test(x86::r9, x86::r9);
-        ra.jz(rm_next);
-        ra.mov(x86::edx, x86::dword_ptr(x86::r9, 0x3C));  // e_lfanew
-        ra.add(x86::rdx, x86::r9);                        // IMAGE_NT_HEADERS64
-        ra.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88)); // ExportDir RVA
-        ra.test(x86::edx, x86::edx);
-        ra.jz(rm_next);
-        ra.add(x86::rdx, x86::r9);                         // IMAGE_EXPORT_DIRECTORY
-        ra.mov(x86::ecx, x86::dword_ptr(x86::rdx, 0x18));  // NumberOfNames
-        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20)); // AddressOfNames RVA
-        ra.add(x86::r10, x86::r9);
-        ra.bind(loop_n);
-        ra.test(x86::ecx, x86::ecx);
-        ra.jz(rm_next);
-        ra.dec(x86::ecx);
-        ra.mov(x86::r11d, x86::dword_ptr(x86::r10, x86::rcx, 2));
-        ra.add(x86::r11, x86::r9); // name ptr
-        ra.mov(x86::eax, (int32_t)seal_hash_basis_);
-        ra.bind(hash_l);
-        ra.movzx(x86::esi, x86::byte_ptr(x86::r11));
-        ra.test(x86::esi, x86::esi);
-        ra.jz(hash_done);
-        ra.xor_(x86::eax, x86::esi);
-        ra.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
-        ra.rol(x86::eax, seal_hash_rot_);
-        ra.inc(x86::r11);
-        ra.jmp(hash_l);
-        ra.bind(hash_done);
-        ra.cmp(x86::eax, x86::r12d);
-        ra.jne(loop_n);
-        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x24)); // AddressOfNameOrdinals
-        ra.add(x86::r10, x86::r9);
-        ra.movzx(x86::ecx, x86::word_ptr(x86::r10, x86::rcx, 1));
-        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C)); // AddressOfFunctions
-        ra.add(x86::r10, x86::r9);
-        ra.mov(x86::eax, x86::dword_ptr(x86::r10, x86::rcx, 2));
-        ra.add(x86::rax, x86::r9);
-        ra.pop(x86::r12);
-        ra.pop(x86::rbx);
-        ra.ret();
-        ra.bind(not_found);
-        ra.pop(x86::r12);
-        ra.pop(x86::rbx);
-        ra.xor_(x86::eax, x86::eax);
-        ra.ret();
-        const uint8_t* rb = rch.textSection()->buffer().data();
-        const size_t rsz = rch.textSection()->buffer().size();
-        if (resolver_rva + rsz <= stub_limit) {
-            memcpy(buf + resolver_rva, rb, rsz);
-            if (resolver_slot_off + 4u <= sec_keys->SizeOfRawData) {
-                memcpy(buf + ndata_rva + resolver_slot_off, &resolver_rva, sizeof(resolver_rva));
-            }
-        }
-    }
     vector<str_cand_t>().swap(cached_str_cands);
 }

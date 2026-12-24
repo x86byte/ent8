@@ -17,6 +17,8 @@ set(GUI_SOURCES
     src/MainWindow.cpp
     src/PeInspector.hpp
     src/PeInspector.cpp
+    src/SplashScreen.hpp
+    src/SplashScreen.cpp
     resources/ent8.qrc
 )
 if(WIN32)

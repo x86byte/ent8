@@ -470,7 +470,7 @@ class obfuscator {
 
     struct ProtectionConfig {
         ProtectionProfile profile = ProtectionProfile::Balanced;
-        bool skip_hot_loops = true;
+        bool skip_hot_loops = false;
         bool watermark = false;
         vector<string> include_functions;
         vector<string> exclude_functions;
@@ -482,6 +482,8 @@ class obfuscator {
         uint32_t fns_virtualized = 0;
         uint32_t fns_flattened = 0;
         uint32_t fns_skipped = 0;
+        uint32_t loops_obfuscated = 0;
+        uint32_t loop_hoisted = 0;
         uint32_t enc_strings = 0;
         uint32_t lazy_strings = 0;
         uint32_t ephemeral_strings = 0;
@@ -665,6 +667,9 @@ class obfuscator {
                           const InstrInfo& ii);
     bool obfuscate_loop_instr(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
                               const InstrInfo& ii);
+    int obfuscate_loop_preheaders(vector<function_t>::iterator& func, const FuncAnalysis& fa, uint64_t buf_base,
+                                  uint64_t fn_va_start, bool is_kernel, bool allow_tamper, int& out_opaque,
+                                  int& out_integrity, int& out_anti_patch);
     bool insert_opaque_predicate(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
                                  const InstrInfo& ii);
     bool insert_advanced_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,

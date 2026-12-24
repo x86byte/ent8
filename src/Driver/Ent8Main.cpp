@@ -551,6 +551,7 @@ int main(int argc, char* argv[]) {
             log_printf("    Toolchain : Rust\n");
         log_printf("    Functions : %u protected, %u skipped (of %u)\n", sm.fns_protected, sm.fns_skipped,
                    sm.fns_total);
+        log_printf("    Loops     : %u obfuscated (%u hoisted)\n", sm.loops_obfuscated, sm.loop_hoisted);
         log_printf("    Strings   : %u eager, %u lazy (%u ephemeral)\n", sm.enc_strings, sm.lazy_strings,
                    sm.ephemeral_strings);
         if (sm.total_imports > 0) {

@@ -1561,7 +1561,8 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     hdr.sealed_hdr_hash = x86_dos_hash ^ hdr.session_salt;
 
     // 10. Emit pure PIC x86-32 polymorphic entry stub (zero relocations needed!).
-    const uint32_t stub_rva = sec_stub->VirtualAddress;
+    const uint32_t x86_stub_off = (4u + (ent8_rand32() % 60u)) * 16u;
+    const uint32_t stub_rva = sec_stub->VirtualAddress + x86_stub_off;
     asmjit::Environment env(asmjit::Arch::kX86);
     asmjit::CodeHolder ch;
     ch.init(env);
@@ -2496,8 +2497,19 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     emit_x86_resolver(resolver_lbl, false);
 
     const auto& sb = ch.textSection()->buffer();
-    if (sb.size() > 4096u || (uint64_t)stub_rva + sb.size() > buf_sz)
+    if ((uint64_t)x86_stub_off + sb.size() > 4096u || (uint64_t)stub_rva + sb.size() > buf_sz)
         throw runtime_error("x86: entry stub exceeded 4096 bytes");
+    for (uint32_t p = 0; p < x86_stub_off;) {
+        const uint32_t rem = x86_stub_off - p;
+        if ((ent8_rand32() & 1u) && rem >= 2u) {
+            buf[sec_stub->VirtualAddress + p] = 0x66;
+            buf[sec_stub->VirtualAddress + p + 1u] = 0x90;
+            p += 2u;
+        } else {
+            buf[sec_stub->VirtualAddress + p] = (ent8_rand32() & 1u) ? 0xCCu : 0x90u;
+            ++p;
+        }
+    }
     memcpy(buf + stub_rva, sb.data(), sb.size());
 
     hdr.stub_rva = stub_rva;

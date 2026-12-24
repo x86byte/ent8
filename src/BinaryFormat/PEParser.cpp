@@ -275,7 +275,7 @@ bool PeFile::is_already_protected() const {
         (code_sec.Characteristics == (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_READ | IMAGE_SCN_CNT_CODE));
     if (!chars_match)
         return false;
-    if (keys_sec.SizeOfRawData != PE_NDATA_SIZE && keys_sec.SizeOfRawData != 32768u)
+    if (keys_sec.SizeOfRawData < PE_NDATA_SIZE)
         return false;
     const uint64_t seal_off = static_cast<uint64_t>(keys_sec.VirtualAddress) + PE_NDATA_SEAL_OFFSET;
     if (seal_off + 32u > buf_.size())
@@ -288,8 +288,8 @@ bool PeFile::is_already_protected() const {
     memcpy(&win_cnt, buf_.data() + seal_off + 20u, 4);
     const uint32_t unmasked = cookie ^ salt;
     constexpr uint32_t kDisarmedCookie = ENT8_TAMPER_COOKIE_OK ^ 0x5A3C96C3u;
-    if ((unmasked == kDisarmedCookie || unmasked == ENT8_TAMPER_COOKIE_OK) && stub_rva == stub_sec.VirtualAddress &&
-        stub_len > 0u && win_cnt > 0u && win_cnt <= 16u) {
+    if ((unmasked == kDisarmedCookie || unmasked == ENT8_TAMPER_COOKIE_OK) && stub_rva >= stub_sec.VirtualAddress &&
+        stub_rva < stub_sec.VirtualAddress + 8192u && stub_len > 0u && win_cnt > 0u && win_cnt <= 16u) {
         return true;
     }
     return false;

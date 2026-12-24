@@ -573,6 +573,7 @@ class obfuscator {
     uint32_t tramp_table_add_ = 0;
     vector<uint32_t> tramp_table_dsts_;
     PIMAGE_SECTION_HEADER sec_stub_ = nullptr;
+    uint32_t stub_entry_off_ = 0;
     uint8_t stub_prologue_mode_ = 0;
     vector<uint8_t> stub_prologue_bytes_;
     uint32_t seal_hash_basis_ = 0;

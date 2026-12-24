@@ -1402,7 +1402,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     asmjit::JitRuntime x86_oep_rt;
     ent8::oep::Plan x86_oep_vm{};
     x86_oep_vm.init_random();
-    const auto x86_oep_eng = x86_oep_vm.emit_x86(x86_oep_rt, x86_oep_slots);
+    const auto x86_oep_eng = x86_oep_vm.emit_x86(x86_oep_rt, x86_oep_slots, pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE);
     const uint32_t x86_vm_code_sz = x86_oep_eng.code_sz();
     const uint32_t x86_vm_htab_sz = 256u * 4u;
     const uint32_t x86_vm_sbox_sz = 512u;
@@ -2593,9 +2593,25 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         }
         a.push(x::eax); // bad_delta temporarily at [esp]
 
-        // Unmask x86_code_rva from scattered .ndata slot using (win_mix * sp_mul) ^ ptr_mask.
+        // Unmask x86_code_rva via non-invertible 3-round ARX PRF(win_mix, tail_fnv, key_sh0).
         a.mov(x::eax, x::edi);
-        a.imul(x::eax, x::eax, static_cast<int32_t>(x86_oep_vm.sp_mul));
+        a.xor_(x::eax, static_cast<int32_t>(x86_oep_vm.code_mix_k0));
+        a.xor_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_rva + x86_oep_slots.key_offs[0])));
+        a.mov(x::ecx, x::edi);
+        a.rol(x::ecx, x86_oep_vm.code_mix_rot);
+        a.add(x::ecx, static_cast<int32_t>(x86_oep_vm.code_mix_k1));
+        for (int r = 0; r < 3; ++r) {
+            a.xor_(x::eax, x::ecx);
+            a.imul(x::eax, x::eax, static_cast<int32_t>(x86_oep_vm.sp_mul));
+            a.rol(x::eax, x86_oep_vm.sp_rot);
+            a.add(x::eax, static_cast<int32_t>(x86_oep_vm.code_mix_k2));
+            a.add(x::ecx, x::eax);
+            a.imul(x::ecx, x::ecx, static_cast<int32_t>(x86_oep_vm.ks_mul));
+            a.ror(x::ecx, x86_oep_vm.ks_rot);
+            a.xor_(x::ecx, x::esi);
+        }
+        a.rol(x::ecx, 13);
+        a.xor_(x::eax, x::ecx);
         a.xor_(x::eax, static_cast<int32_t>(x86_oep_vm.ptr_mask));
         a.xor_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_rva + x86_oep_slots.vm_code_off)));
         a.add(x::eax, x::ebp); // eax = vm_code VA
@@ -2814,7 +2830,8 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     memcpy(buf + x86_sbox_rva, x86_sbox.data(), x86_sbox.size());
     memcpy(buf + x86_bc_rva, x86_bc.data(), x86_bc.size());
 
-    const uint32_t x86_masked_code = x86_code_rva ^ ((x86_win_mix * x86_oep_vm.sp_mul) ^ x86_oep_vm.ptr_mask);
+    const uint32_t x86_masked_code =
+        x86_code_rva ^ x86_oep_vm.compute_code_mask(x86_win_mix, real_hash, x86_key_shares[0]);
     const uint32_t x86_masked_htab = x86_htab_rva ^ x86_oep_vm.ptr_mask ^ x86_state[2];
     const uint32_t x86_masked_sbox = x86_sbox_rva ^ x86_oep_vm.ptr_mask ^ x86_state[3];
     const uint32_t x86_masked_bc = x86_bc_rva ^ x86_oep_vm.ptr_mask ^ x86_state[4];

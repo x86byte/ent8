@@ -91,9 +91,9 @@ namespace ent8::oep {
         uint32_t imm = 0;
     };
 
-    // Shared stack frame layout (0x340 bytes, 16-byte aligned).
+    // Shared stack frame layout (0x350 bytes base + per-build random pad, 16-byte aligned).
     namespace frame {
-        constexpr int32_t kSize = 0x340;
+        constexpr int32_t kSize = 0x350;
         constexpr int32_t kVreg = 0x000;      // 16 x u32
         constexpr int32_t kSponge = 0x040;    // 8 x u32
         constexpr int32_t kKsLo = 0x060;      // u32
@@ -122,6 +122,8 @@ namespace ent8::oep {
         constexpr int32_t kImgBase = 0x320;   // ptr
         constexpr int32_t kBadDelta = 0x328;  // u32
         constexpr int32_t kNdataBase = 0x330; // ptr
+        constexpr int32_t kT0Lo = 0x340;      // u32 (rdtsc baseline low)
+        constexpr int32_t kT0Hi = 0x344;      // u32 (rdtsc baseline high)
     } // namespace frame
 
     // Scattered .ent80 slot indices (26 non-overlapping 4-byte slots in [16..244]).
@@ -192,8 +194,28 @@ namespace ent8::oep {
         uint32_t mba_variant = 0;
         uint32_t feistel_rounds = 4;
         uint32_t mac_init = 0;
+        uint32_t code_mix_k0 = 0;
+        uint32_t code_mix_k1 = 0;
+        uint32_t code_mix_k2 = 0;
+        uint8_t code_mix_rot = 11;
+        uint32_t frame_pad = 0;
+        uint32_t prologue_variant = 0;
+        array<uint8_t, 8> push_order64{};
+        array<uint8_t, 4> push_order32{};
         array<uint32_t, 4> round_keys{};
         vector<Insn> insns;
+
+        int32_t total_frame() const { return frame::kSize + static_cast<int32_t>(frame_pad); }
+
+        uint32_t compute_code_mask(uint32_t win_mix, uint32_t tail_fnv, uint32_t key_sh0) const {
+            uint32_t x = win_mix ^ code_mix_k0 ^ key_sh0;
+            uint32_t y = _rotl(win_mix, code_mix_rot) + code_mix_k1;
+            for (int r = 0; r < 3; ++r) {
+                x = _rotl((x ^ y) * sp_mul, sp_rot) + code_mix_k2;
+                y = _rotr((y + x) * ks_mul, ks_rot) ^ tail_fnv;
+            }
+            return (x ^ _rotl(y, 13)) ^ ptr_mask;
+        }
 
         static uint32_t modinv32(uint32_t a) {
             uint32_t x = a;
@@ -400,6 +422,24 @@ namespace ent8::oep {
             mba_variant = ent8_rand32() & 1u;
             feistel_rounds = 4u;
             mac_init = ent8_rand32() | 0x01010101u;
+            code_mix_k0 = ent8_rand32() | 0x01010101u;
+            code_mix_k1 = ent8_rand32() | 0x01010101u;
+            code_mix_k2 = ent8_rand32() | 0x01010101u;
+            code_mix_rot = static_cast<uint8_t>(1u + (ent8_rand32() % 29u));
+            frame_pad = (ent8_rand32() & 0xFu) * 16u;
+            prologue_variant = ent8_rand32() & 3u;
+            for (size_t i = 0; i < 8; ++i)
+                push_order64[i] = static_cast<uint8_t>(i);
+            for (size_t i = 7; i > 0; --i) {
+                const size_t j = ent8_rand32() % (i + 1u);
+                swap(push_order64[i], push_order64[j]);
+            }
+            for (size_t i = 0; i < 4; ++i)
+                push_order32[i] = static_cast<uint8_t>(i);
+            for (size_t i = 3; i > 0; --i) {
+                const size_t j = ent8_rand32() % (i + 1u);
+                swap(push_order32[i], push_order32[j]);
+            }
             for (auto& rk : round_keys)
                 rk = ent8_rand32() | 0x01010101u;
 
@@ -922,25 +962,27 @@ namespace ent8::oep {
         //   rcx = image_base, edx = win_mix, r8d = tail_fnv, r9d = vm_fnv
         //   stack before call: [rsp+0]=mode_flag, [rsp+8]=bad_delta, [rsp+16]=ndata_rva
         // Returns resolved target RVA in eax (wipes frame and faults with ud2 on tamper).
-        EmittedEngine emit_x64(asmjit::JitRuntime& rt, const ScatteredSlots& slots, bool has_tls) const {
+        EmittedEngine emit_x64(asmjit::JitRuntime& rt, const ScatteredSlots& slots, bool has_tls,
+                               bool is_native = false) const {
             namespace x = asmjit::x86;
             asmjit::CodeHolder ch;
             ch.init(rt.environment());
             x::Assembler a(&ch);
 
-            // Save callee-saved regs (8 pushes = 64B) + allocate 0x340B frame.
-            a.push(x::rbx);
-            a.push(x::rbp);
-            a.push(x::rsi);
-            a.push(x::rdi);
-            a.push(x::r12);
-            a.push(x::r13);
-            a.push(x::r14);
-            a.push(x::r15);
-            a.sub(x::rsp, frame::kSize);
+            const x::Gp callee64[8] = {x::rbx, x::rbp, x::rsi, x::rdi, x::r12, x::r13, x::r14, x::r15};
+            const int32_t fsz = total_frame();
+            for (size_t i = 0; i < 8; ++i)
+                a.push(callee64[push_order64[i]]);
+            if (prologue_variant == 1u)
+                a.lea(x::rax, x::qword_ptr(x::rsp, -fsz));
+            else if (prologue_variant == 2u)
+                a.xor_(x::eax, x::eax);
+            else if (prologue_variant == 3u)
+                a.mov(x::eax, static_cast<int32_t>(code_mix_k0));
+            a.sub(x::rsp, fsz);
 
-            // Stack args sit at [rsp + frame::kSize + 64 + 8 + {0,8,16}].
-            constexpr int32_t kArgBase = frame::kSize + 72;
+            // Stack args sit at [rsp + fsz + 64 + 8 + {0,8,16}].
+            const int32_t kArgBase = fsz + 72;
             a.mov(x::qword_ptr(x::rsp, frame::kImgBase), x::rcx);
             a.mov(x::eax, x::dword_ptr(x::rsp, kArgBase + 0));
             a.mov(x::dword_ptr(x::rsp, frame::kMode), x::eax);
@@ -955,6 +997,35 @@ namespace ent8::oep {
             a.mov(x::r12d, x::edx);
             a.mov(x::r13d, x::r8d);
             a.mov(x::r14d, x::r9d);
+
+            // Independent seal-header verification (blocks direct VM call bypassing init_go).
+            a.mov(x::eax, x::dword_ptr(x::r11, static_cast<int32_t>(PE_NDATA_INIT_FLAG_OFF)));
+            a.xor_(x::eax, 1);
+            a.or_(x::eax, x::dword_ptr(x::r11, static_cast<int32_t>(PE_NDATA_STRIKE_OFF)));
+            a.mov(x::ebx, x::dword_ptr(x::r11, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 16u)));
+            a.xor_(x::ebx, x::dword_ptr(x::r11, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 0u)));
+            a.xor_(x::ebx, static_cast<int32_t>(ENT8_TAMPER_COOKIE_OK));
+            a.or_(x::eax, x::ebx);
+            a.or_(x::dword_ptr(x::rsp, frame::kBadDelta), x::eax);
+
+            if (!is_native) {
+                // Independent PEB.BeingDebugged / NtGlobalFlag / RFLAGS.TF checks + RDTSC baseline.
+                x::Mem peb_m = x::qword_ptr(0x60);
+                peb_m.setSegment(x::gs);
+                a.mov(x::rax, peb_m);
+                a.movzx(x::ebx, x::byte_ptr(x::rax, 2));
+                a.mov(x::esi, x::dword_ptr(x::rax, 0xBC));
+                a.and_(x::esi, 0x70);
+                a.or_(x::ebx, x::esi);
+                a.pushfq();
+                a.pop(x::rax);
+                a.and_(x::eax, 0x100);
+                a.or_(x::ebx, x::eax);
+                a.or_(x::dword_ptr(x::rsp, frame::kBadDelta), x::ebx);
+                a.rdtsc();
+                a.mov(x::dword_ptr(x::rsp, frame::kT0Lo), x::eax);
+                a.mov(x::dword_ptr(x::rsp, frame::kT0Hi), x::edx);
+            }
 
             // Compute initial 8-word sponge state directly into [rsp + kSponge + 0..28].
             a.mov(x::eax, x::r12d);
@@ -1101,7 +1172,7 @@ namespace ent8::oep {
             a.mov(x::eax, x::dword_ptr(x::rsp, frame::kBcCount));
             a.xor_(x::eax, static_cast<int32_t>(bytecode_count()));
             a.or_(x::r15d, x::eax);
-            a.mov(x::dword_ptr(x::rsp, frame::kBadDelta), x::r15d);
+            a.or_(x::dword_ptr(x::rsp, frame::kBadDelta), x::r15d);
 
             // Initialize vregs[0..15]: v[i] = rotl(s[i&7] + i*0x9E3779B9, i+3).
             for (int i = 0; i < 16; ++i) {
@@ -1242,6 +1313,12 @@ namespace ent8::oep {
 
             // ---- Fetch / Decrypt / Ratchet / Encrypted Table Indirect Dispatch ----
             a.bind(disp_base);
+            if (!is_native) {
+                a.pushfq();
+                a.pop(x::rax);
+                a.and_(x::eax, 0x100);
+                a.or_(x::dword_ptr(x::rsp, frame::kBadDelta), x::eax);
+            }
             a.mov(x::eax, x::dword_ptr(x::rsp, frame::kStepCnt));
             a.cmp(x::eax, 512);
             a.jae(trap_lbl);
@@ -1611,8 +1688,24 @@ namespace ent8::oep {
                 a.jmp(disp_base);
             }
 
-            // ---- Halt: verify tag, wipe full 0x340B stack frame, return resolved RVA in eax ----
+            // ---- Halt: verify tag, wipe full stack frame, return resolved RVA in eax ----
             a.bind(halt_lbl);
+            if (!is_native) {
+                a.pushfq();
+                a.pop(x::rax);
+                a.and_(x::eax, 0x100);
+                a.or_(x::dword_ptr(x::rsp, frame::kBadDelta), x::eax);
+                a.rdtsc();
+                a.shl(x::rdx, 32);
+                a.or_(x::rax, x::rdx);
+                a.mov(x::ecx, x::dword_ptr(x::rsp, frame::kT0Hi));
+                a.shl(x::rcx, 32);
+                a.mov(x::edx, x::dword_ptr(x::rsp, frame::kT0Lo));
+                a.or_(x::rcx, x::rdx);
+                a.sub(x::rax, x::rcx);
+                a.shr(x::rax, 30);
+                a.or_(x::dword_ptr(x::rsp, frame::kBadDelta), x::eax);
+            }
             a.mov(x::r12d, x::dword_ptr(x::rsp, frame::kVreg + pr(R_ACC) * 4));
             a.mov(x::r13d, x::dword_ptr(x::rsp, frame::kVreg + pr(R_AUX) * 4));
             a.test(x::r12d, x::r12d);
@@ -1627,30 +1720,24 @@ namespace ent8::oep {
             a.cmp(x::eax, x::r13d);
             a.jne(trap_lbl);
 
-            // Wipe frame (zero sbox, inv_sbox, vregs, sponge, ks, vstack) before returning.
+            // Wipe frame (zero sbox, inv_sbox, vregs, sponge, ks, vstack, pad) before returning.
             a.cld();
             a.mov(x::rdi, x::rsp);
-            a.mov(x::ecx, frame::kSize / 8);
+            a.mov(x::ecx, fsz / 8);
             a.xor_(x::eax, x::eax);
             a.rep().stosq();
 
             a.mov(x::eax, x::r12d);
-            a.add(x::rsp, frame::kSize);
-            a.pop(x::r15);
-            a.pop(x::r14);
-            a.pop(x::r13);
-            a.pop(x::r12);
-            a.pop(x::rdi);
-            a.pop(x::rsi);
-            a.pop(x::rbp);
-            a.pop(x::rbx);
+            a.add(x::rsp, fsz);
+            for (int i = 7; i >= 0; --i)
+                a.pop(callee64[push_order64[static_cast<size_t>(i)]]);
             a.ret();
 
             // ---- Poison/Trap Handler: wipe frame and fault ----
             a.bind(trap_lbl);
             a.cld();
             a.mov(x::rdi, x::rsp);
-            a.mov(x::ecx, frame::kSize / 8);
+            a.mov(x::ecx, fsz / 8);
             a.xor_(x::eax, x::eax);
             a.rep().stosq();
             a.ud2();
@@ -1677,20 +1764,26 @@ namespace ent8::oep {
         // Calling convention from stub:
         //   cdecl pushed args: image_base, win_mix, tail_fnv, vm_fnv, mode_flag, bad_delta, ndata_rva
         // Returns resolved target RVA in eax (wipes frame and faults with ud2 on tamper).
-        EmittedEngine emit_x86(asmjit::JitRuntime&, const ScatteredSlots& slots) const {
+        EmittedEngine emit_x86(asmjit::JitRuntime&, const ScatteredSlots& slots, bool is_native = false) const {
             namespace x = asmjit::x86;
             asmjit::CodeHolder ch;
             ch.init(asmjit::Environment(asmjit::Arch::kX86));
             x::Assembler a(&ch);
 
-            a.push(x::ebx);
-            a.push(x::ebp);
-            a.push(x::esi);
-            a.push(x::edi);
-            a.sub(x::esp, frame::kSize);
+            const x::Gp callee32[4] = {x::ebx, x::ebp, x::esi, x::edi};
+            const int32_t fsz = total_frame();
+            for (size_t i = 0; i < 4; ++i)
+                a.push(callee32[push_order32[i]]);
+            if (prologue_variant == 1u)
+                a.lea(x::eax, x::dword_ptr(x::esp, -fsz));
+            else if (prologue_variant == 2u)
+                a.xor_(x::eax, x::eax);
+            else if (prologue_variant == 3u)
+                a.mov(x::eax, static_cast<int32_t>(code_mix_k0));
+            a.sub(x::esp, fsz);
 
-            // Args sit at [esp + frame::kSize + 16 + 4 + idx*4].
-            constexpr int32_t kArg = frame::kSize + 20;
+            // Args sit at [esp + fsz + 16 + 4 + idx*4].
+            const int32_t kArg = fsz + 20;
             a.mov(x::eax, x::dword_ptr(x::esp, kArg + 0));
             a.mov(x::dword_ptr(x::esp, frame::kImgBase), x::eax); // img_base
             a.mov(x::ecx, x::dword_ptr(x::esp, kArg + 24));
@@ -1706,6 +1799,34 @@ namespace ent8::oep {
             a.mov(x::esi, x::dword_ptr(x::esp, kArg + 8));  // tail_fnv
             a.mov(x::edi, x::dword_ptr(x::esp, kArg + 12)); // vm_fnv
             a.mov(x::ebp, x::ecx);                          // ebp = ndata_base
+
+            // Independent seal-header verification (blocks direct VM call bypassing init_go).
+            a.mov(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_INIT_FLAG_OFF)));
+            a.xor_(x::eax, 1);
+            a.or_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_STRIKE_OFF)));
+            a.mov(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 16u)));
+            a.xor_(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 0u)));
+            a.xor_(x::edx, static_cast<int32_t>(ENT8_TAMPER_COOKIE_OK));
+            a.or_(x::eax, x::edx);
+            a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::eax);
+
+            if (!is_native) {
+                x::Mem peb_m = x::dword_ptr(0x30);
+                peb_m.setSegment(x::fs);
+                a.mov(x::eax, peb_m);
+                a.movzx(x::ecx, x::byte_ptr(x::eax, 2));
+                a.mov(x::edx, x::dword_ptr(x::eax, 0x68));
+                a.and_(x::edx, 0x70);
+                a.or_(x::ecx, x::edx);
+                a.pushfd();
+                a.pop(x::eax);
+                a.and_(x::eax, 0x100);
+                a.or_(x::ecx, x::eax);
+                a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::ecx);
+                a.rdtsc();
+                a.mov(x::dword_ptr(x::esp, frame::kT0Lo), x::eax);
+                a.mov(x::dword_ptr(x::esp, frame::kT0Hi), x::edx);
+            }
 
             // Initial 8-word sponge state.
             a.mov(x::eax, x::ebx);
@@ -1850,7 +1971,7 @@ namespace ent8::oep {
             a.mov(x::eax, x::dword_ptr(x::esp, frame::kBcCount));
             a.xor_(x::eax, static_cast<int32_t>(bytecode_count()));
             a.or_(x::edi, x::eax);
-            a.mov(x::dword_ptr(x::esp, frame::kBadDelta), x::edi);
+            a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::edi);
 
             // Init vregs[0..15].
             for (int i = 0; i < 16; ++i) {
@@ -1974,6 +2095,12 @@ namespace ent8::oep {
 
             // ---- Fetch / Decrypt / Ratchet / Encrypted Table Indirect Dispatch ----
             a.bind(disp_base);
+            if (!is_native) {
+                a.pushfd();
+                a.pop(x::eax);
+                a.and_(x::eax, 0x100);
+                a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::eax);
+            }
             a.mov(x::eax, x::dword_ptr(x::esp, frame::kStepCnt));
             a.cmp(x::eax, 512);
             a.jae(trap_lbl);
@@ -2339,8 +2466,21 @@ namespace ent8::oep {
                 a.jmp(disp_base);
             }
 
-            // ---- Halt: verify tag, wipe full 0x340B stack frame, return resolved RVA in eax ----
+            // ---- Halt: verify tag, wipe full stack frame, return resolved RVA in eax ----
             a.bind(halt_lbl);
+            if (!is_native) {
+                a.pushfd();
+                a.pop(x::eax);
+                a.and_(x::eax, 0x100);
+                a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::eax);
+                a.rdtsc();
+                a.sub(x::eax, x::dword_ptr(x::esp, frame::kT0Lo));
+                a.sbb(x::edx, x::dword_ptr(x::esp, frame::kT0Hi));
+                a.shrd(x::eax, x::edx, 30);
+                a.shr(x::edx, 30);
+                a.or_(x::eax, x::edx);
+                a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::eax);
+            }
             a.mov(x::esi, x::dword_ptr(x::esp, frame::kVreg + pr(R_ACC) * 4));
             a.mov(x::edi, x::dword_ptr(x::esp, frame::kVreg + pr(R_AUX) * 4));
             a.test(x::esi, x::esi);
@@ -2357,23 +2497,21 @@ namespace ent8::oep {
 
             a.cld();
             a.mov(x::edi, x::esp);
-            a.mov(x::ecx, frame::kSize / 4);
+            a.mov(x::ecx, fsz / 4);
             a.xor_(x::eax, x::eax);
             a.rep().stosd();
 
             a.mov(x::eax, x::esi);
-            a.add(x::esp, frame::kSize);
-            a.pop(x::edi);
-            a.pop(x::esi);
-            a.pop(x::ebp);
-            a.pop(x::ebx);
+            a.add(x::esp, fsz);
+            for (int i = 3; i >= 0; --i)
+                a.pop(callee32[push_order32[static_cast<size_t>(i)]]);
             a.ret();
 
             // ---- Poison/Trap Handler: wipe frame and fault ----
             a.bind(trap_lbl);
             a.cld();
             a.mov(x::edi, x::esp);
-            a.mov(x::ecx, frame::kSize / 4);
+            a.mov(x::ecx, fsz / 4);
             a.xor_(x::eax, x::eax);
             a.rep().stosd();
             a.ud2();

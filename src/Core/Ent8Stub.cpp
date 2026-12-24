@@ -76,10 +76,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     for (size_t i = 0; i < 4; ++i)
         memcpy(buf + ndata_rva + oep_slots.key_offs[i], &oep_key_shares[i], 4);
 
+    static_assert(offsetof(Ent8SealHeader, session_salt) == 0u, "Ent8SealHeader::session_salt offset mismatch");
+    static_assert(offsetof(Ent8SealHeader, tamper_cookie) == 16u, "Ent8SealHeader::tamper_cookie offset mismatch");
     asmjit::JitRuntime oep_rt;
     ent8::oep::Plan oep_vm{};
     oep_vm.init_random();
-    const auto oep_eng = oep_vm.emit_x64(oep_rt, oep_slots, true);
+    const auto oep_eng = oep_vm.emit_x64(oep_rt, oep_slots, true, opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE);
     const uint32_t vm_code_sz = oep_eng.code_sz();
     const uint32_t vm_htab_sz = 256u * 4u;
     const uint32_t vm_sbox_sz = 512u;
@@ -2766,9 +2768,25 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.or_(x86::ebp, x86::ecx);
         }
 
-        // Unmask vm_code_rva from scattered .ndata slot using (win_mix * sp_mul) ^ ptr_mask.
+        // Unmask vm_code_rva via non-invertible 3-round ARX PRF(win_mix, tail_fnv, key_sh0).
         a.mov(x86::eax, x86::r12d);
-        a.imul(x86::eax, x86::eax, static_cast<int32_t>(oep_vm.sp_mul));
+        a.xor_(x86::eax, static_cast<int32_t>(oep_vm.code_mix_k0));
+        a.xor_(x86::eax, x86::dword_ptr(x86::r11, static_cast<int32_t>(ndata_rva + oep_slots.key_offs[0])));
+        a.mov(x86::ecx, x86::r12d);
+        a.rol(x86::ecx, oep_vm.code_mix_rot);
+        a.add(x86::ecx, static_cast<int32_t>(oep_vm.code_mix_k1));
+        for (int r = 0; r < 3; ++r) {
+            a.xor_(x86::eax, x86::ecx);
+            a.imul(x86::eax, x86::eax, static_cast<int32_t>(oep_vm.sp_mul));
+            a.rol(x86::eax, oep_vm.sp_rot);
+            a.add(x86::eax, static_cast<int32_t>(oep_vm.code_mix_k2));
+            a.add(x86::ecx, x86::eax);
+            a.imul(x86::ecx, x86::ecx, static_cast<int32_t>(oep_vm.ks_mul));
+            a.ror(x86::ecx, oep_vm.ks_rot);
+            a.xor_(x86::ecx, x86::ebx);
+        }
+        a.rol(x86::ecx, 13);
+        a.xor_(x86::eax, x86::ecx);
         a.xor_(x86::eax, static_cast<int32_t>(oep_vm.ptr_mask));
         a.xor_(x86::eax, x86::dword_ptr(x86::r11, static_cast<int32_t>(ndata_rva + oep_slots.vm_code_off)));
         a.lea(x86::rsi, x86::qword_ptr(x86::r11, x86::rax)); // rsi = vm_code VA
@@ -2994,7 +3012,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     memcpy(buf + vm_sbox_rva, oep_sbox.data(), oep_sbox.size());
     memcpy(buf + vm_bc_rva, oep_bc.data(), oep_bc.size());
 
-    const uint32_t masked_code_rva = vm_code_rva ^ ((real_win_mix * oep_vm.sp_mul) ^ oep_vm.ptr_mask);
+    const uint32_t masked_code_rva =
+        vm_code_rva ^ oep_vm.compute_code_mask(real_win_mix, real_tail_fnv, oep_key_shares[0]);
     const uint32_t masked_htab_rva = vm_htab_rva ^ oep_vm.ptr_mask ^ oep_state[2];
     const uint32_t masked_sbox_rva = vm_sbox_rva ^ oep_vm.ptr_mask ^ oep_state[3];
     const uint32_t masked_bc_rva = vm_bc_rva ^ oep_vm.ptr_mask ^ oep_state[4];

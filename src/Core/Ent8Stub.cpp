@@ -777,23 +777,25 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     auto mix32_hdr = [&](uint32_t& h, uint32_t v) { keyed_mix32(h, v); };
 
     uint32_t real_hdr_hash = seal_hash_basis_;
-    // Hash DOS stub bytes [0x40..e_lfanew) so static DOS stub patches break integrity.
+    // Hash full DOS header [0x00..e_lfanew) and immutable NT/OptionalHeader64 DWORDs [0x04..0x88)
+    // excluding only ImageBase (0x30/0x34, rebased by ASLR), SizeOfImage (0x50), and CheckSum (0x58).
     {
         const uint32_t lfanew = static_cast<uint32_t>(pe->dos()->e_lfanew);
-        if (lfanew > 0x40u && lfanew < PE_HEADER_CAP && lfanew <= buf_sz64) {
-            for (uint32_t di = 0x40u; di + 4u <= lfanew; di += 4u) {
+        if (lfanew >= 4u && lfanew < PE_HEADER_CAP && lfanew <= buf_sz64) {
+            for (uint32_t di = 0u; di + 4u <= lfanew; di += 4u) {
                 uint32_t dw = 0;
                 memcpy(&dw, buf + di, 4);
                 mix32_hdr(real_hdr_hash, dw);
             }
         }
     }
-    mix32_hdr(real_hdr_hash, (uint32_t)fh->NumberOfSections);
-    mix32_hdr(real_hdr_hash, (uint32_t)fh->TimeDateStamp);
-    mix32_hdr(real_hdr_hash, opt->SizeOfCode);
-    mix32_hdr(real_hdr_hash, opt->AddressOfEntryPoint);
-    mix32_hdr(real_hdr_hash, opt->SizeOfHeaders);
-    mix32_hdr(real_hdr_hash, (uint32_t)opt->Subsystem | ((uint32_t)opt->DllCharacteristics << 16));
+    for (uint32_t no = 0x04u; no + 4u <= 0x88u; no += 4u) {
+        if (no == 0x30u || no == 0x34u || no == 0x50u || no == 0x58u)
+            continue;
+        uint32_t dw = 0;
+        memcpy(&dw, reinterpret_cast<const uint8_t*>(nt) + no, 4);
+        mix32_hdr(real_hdr_hash, dw);
+    }
     if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT) {
         mix32_hdr(real_hdr_hash, opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress);
         mix32_hdr(real_hdr_hash, opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size);
@@ -817,7 +819,12 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             memcpy(&n1, sh0[si].Name + 4, 4);
             mix32_hdr(real_hdr_hash, n0);
             mix32_hdr(real_hdr_hash, n1);
+            if (si + 1u < nsec0) {
+                mix32_hdr(real_hdr_hash, sh0[si].Misc.VirtualSize);
+                mix32_hdr(real_hdr_hash, sh0[si].SizeOfRawData);
+            }
             mix32_hdr(real_hdr_hash, sh0[si].VirtualAddress);
+            mix32_hdr(real_hdr_hash, sh0[si].PointerToRawData);
             mix32_hdr(real_hdr_hash, sh0[si].Characteristics);
         }
     }
@@ -1776,14 +1783,14 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.mov(x86::edx, x86::dword_ptr(x86::r11, 0x3C));
         a.lea(x86::rsi, x86::qword_ptr(x86::r11, x86::rdx));
         a.mov(x86::eax, (int32_t)seal_hash_basis_);
-        // Hash DOS stub bytes [0x40..e_lfanew) matching compile-time real_hdr_hash.
+        // Hash full DOS header [0x00..e_lfanew) matching compile-time real_hdr_hash.
         {
             asmjit::Label dos_lp = a.newLabel(), dos_done = a.newLabel();
-            a.cmp(x86::edx, 0x44);
+            a.cmp(x86::edx, 4);
             a.jb(dos_done);
             a.cmp(x86::edx, (int32_t)PE_HEADER_CAP);
             a.jae(dos_done);
-            a.mov(x86::ecx, 0x40);
+            a.xor_(x86::ecx, x86::ecx);
             a.bind(dos_lp);
             a.lea(x86::r14d, x86::dword_ptr(x86::rcx, 4));
             a.cmp(x86::r14d, x86::edx);
@@ -1794,20 +1801,34 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.jmp(dos_lp);
             a.bind(dos_done);
         }
-        a.movzx(x86::edx, x86::word_ptr(x86::rsi, 0x06));
-        a.mov(x86::r14d, x86::edx);
-        mix_r32(x86::edx);
-
-        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x08)); // TimeDateStamp
-        mix_r32(x86::edx);
-        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x1C)); // SizeOfCode
-        mix_r32(x86::edx);
-        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x28)); // AddressOfEntryPoint
-        mix_r32(x86::edx);
-        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x54)); // SizeOfHeaders
-        mix_r32(x86::edx);
-        a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x5C)); // Subsystem | (DllCharacteristics << 16)
-        mix_r32(x86::edx);
+        // Hash immutable NT/OptionalHeader64 DWORDs [0x04..0x88) skipping ImageBase (0x30/0x34), 0x50, and 0x58.
+        {
+            asmjit::Label nt_lp = a.newLabel(), nt_skip = a.newLabel(), nt_done = a.newLabel();
+            a.mov(x86::ecx, 0x04);
+            a.bind(nt_lp);
+            a.cmp(x86::ecx, 0x88);
+            a.jae(nt_done);
+            a.cmp(x86::ecx, 0x30);
+            a.je(nt_skip);
+            a.cmp(x86::ecx, 0x34);
+            a.je(nt_skip);
+            a.cmp(x86::ecx, 0x50);
+            a.je(nt_skip);
+            a.cmp(x86::ecx, 0x58);
+            a.je(nt_skip);
+            a.mov(x86::edx, x86::dword_ptr(x86::rsi, x86::rcx));
+            mix_r32(x86::edx);
+            a.bind(nt_skip);
+            a.add(x86::ecx, 4);
+            a.jmp(nt_lp);
+            a.bind(nt_done);
+        }
+        a.movzx(x86::r14d, x86::word_ptr(x86::rsi, 0x06));
+        a.cmp(x86::r14d, 96);
+        asmjit::Label nsec_ok = a.newLabel();
+        a.jbe(nsec_ok);
+        a.mov(x86::r14d, 96);
+        a.bind(nsec_ok);
 
         a.xor_(x86::edx, x86::edx);
         a.xor_(x86::ecx, x86::ecx);
@@ -1839,7 +1860,19 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         mix_r32(x86::edx);
         a.mov(x86::edx, x86::dword_ptr(x86::rcx, 4));
         mix_r32(x86::edx);
+        {
+            asmjit::Label skip_sz = a.newLabel();
+            a.cmp(x86::r14d, 1);
+            a.je(skip_sz);
+            a.mov(x86::edx, x86::dword_ptr(x86::rcx, 8));
+            mix_r32(x86::edx);
+            a.mov(x86::edx, x86::dword_ptr(x86::rcx, 16));
+            mix_r32(x86::edx);
+            a.bind(skip_sz);
+        }
         a.mov(x86::edx, x86::dword_ptr(x86::rcx, 12));
+        mix_r32(x86::edx);
+        a.mov(x86::edx, x86::dword_ptr(x86::rcx, 20));
         mix_r32(x86::edx);
         a.mov(x86::edx, x86::dword_ptr(x86::rcx, 36));
         mix_r32(x86::edx);

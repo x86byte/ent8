@@ -179,11 +179,11 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
     emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
     emit_lea_rip_patch(a, ch, x86::r8, rip_patches, fb);
 
-    // Require valid seal stub_len in [1..4096] and valid tamper_cookie
+    // Require valid seal stub_len in [1..8192] and valid tamper_cookie
     a.mov(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_len)));
     a.test(x86::ecx, x86::ecx);
     a.jz(fail_lbl);
-    a.cmp(x86::ecx, 4096);
+    a.cmp(x86::ecx, 8192);
     a.ja(fail_lbl);
 
     emit_seal_cookie_check(a, x86::r10, fail_lbl);
@@ -405,7 +405,7 @@ bool obfuscator::insert_control_flow_guard(vector<obfuscator::function_t>::itera
     a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_len)));
     a.cmp(x86::eax, 64);
     a.jb(fail_lbl);
-    a.cmp(x86::eax, 4096);
+    a.cmp(x86::eax, 8192);
     a.ja(fail_lbl);
 
     emit_seal_cookie_check(a, x86::r10, fail_lbl);
@@ -519,6 +519,16 @@ bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator
     a.cmp(x86::eax, 0xE9);
     a.je(jmp_ok);
     a.cmp(x86::eax, 0xEB);
+    a.je(jmp_ok);
+    a.cmp(x86::eax, 0xFF);
+    a.je(jmp_ok);
+    a.cmp(x86::eax, 0x0F);
+    a.je(jmp_ok);
+    a.cmp(x86::eax, 0x66);
+    a.je(jmp_ok);
+    a.cmp(x86::eax, 0x48);
+    a.je(jmp_ok);
+    a.cmp(x86::eax, 0x49);
     a.jne(fail_lbl);
     a.bind(jmp_ok);
     a.bind(t_next);

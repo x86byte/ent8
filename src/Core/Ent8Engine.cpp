@@ -1645,9 +1645,63 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
     }
     auto* base = pe->buffer()->data();
     uint32_t buf_size = (uint32_t)pe->buffer()->size();
+    auto* opt_hdr = &pe->nt()->OptionalHeader;
+    tramp_table_rva_ = 0;
+    tramp_table_off_ = 0;
+    tramp_table_pages_sz_ = 0;
+    tramp_table_cnt_ = 0;
+    tramp_table_dsts_.clear();
+
+    // Reserve a page-aligned encrypted indirect jump table in .ent80 (below lazy pool)
+    // so .text trampolines use FF 25 [rip+disp32] instead of plain E9 rel32 links.
+    vector<size_t> indir_fn_indices;
+    if (sec_keys_ && opt_hdr->Subsystem != IMAGE_SUBSYSTEM_NATIVE && opt_hdr->AddressOfEntryPoint != 0) {
+        indir_fn_indices.reserve(functions.size());
+        for (size_t fi = 0; fi < functions.size(); ++fi) {
+            const auto& fn = functions[fi];
+            if (fn.has_jumptables || fn.offset == (uint32_t)-1 || fn.compacted_size == 0 ||
+                fn.reloc_base_va < (uint64_t)base)
+                continue;
+            const uint64_t src_rva64 = (uint64_t)txt->VirtualAddress + fn.offset;
+            if (fn.size >= 6u && src_rva64 + 6ULL <= buf_size)
+                indir_fn_indices.push_back(fi);
+        }
+        const uint32_t tbl_end = (lazy_pool_start_ > 0u) ? lazy_pool_start_ : sec_keys_->SizeOfRawData;
+        const uint32_t needed_bytes = static_cast<uint32_t>(indir_fn_indices.size() * sizeof(uint64_t));
+        const uint32_t pages_sz = (needed_bytes + 0xFFFu) & ~0xFFFu;
+        if (!indir_fn_indices.empty() && tbl_end > pages_sz + PE_NDATA_TABLES_OFFSET + 8192u &&
+            (uint64_t)sec_keys_->VirtualAddress + tbl_end <= buf_size) {
+            const uint32_t tbl_off = (tbl_end - pages_sz) & ~0xFFFu;
+            tramp_table_off_ = tbl_off;
+            tramp_table_rva_ = sec_keys_->VirtualAddress + tbl_off;
+            tramp_table_pages_sz_ = pages_sz;
+            tramp_table_cnt_ = static_cast<uint32_t>(indir_fn_indices.size());
+            tramp_table_key_ = ent8_rand32() | 0x01010101u;
+            tramp_table_mul_ = (ent8_rand32() | 1u) | 0x01000001u;
+            tramp_table_add_ = ent8_rand32() | 0x01010101u;
+            tramp_table_dsts_.assign(tramp_table_cnt_, 0u);
+            memset(base + tramp_table_rva_, 0, pages_sz);
+        } else {
+            indir_fn_indices.clear();
+        }
+    }
+    vector<uint32_t> slot_perm(tramp_table_cnt_);
+    for (uint32_t i = 0; i < tramp_table_cnt_; ++i)
+        slot_perm[i] = i;
+    for (uint32_t i = tramp_table_cnt_; i > 1u; --i) {
+        const uint32_t j = ent8_rand32() % i;
+        std::swap(slot_perm[i - 1u], slot_perm[j]);
+    }
+    unordered_map<size_t, uint32_t> fn_to_slot;
+    fn_to_slot.reserve(indir_fn_indices.size());
+    for (size_t i = 0; i < indir_fn_indices.size(); ++i)
+        fn_to_slot[indir_fn_indices[i]] = slot_perm[i];
+
     int n_written = 0;
     int n_skipped = 0;
-    for (const auto& fn : functions) {
+    int n_indirect = 0;
+    for (size_t fi = 0; fi < functions.size(); ++fi) {
+        const auto& fn = functions[fi];
         if (fn.has_jumptables || fn.offset == (uint32_t)-1)
             continue;
         if (fn.compacted_size == 0 || fn.reloc_base_va == 0) {
@@ -1712,27 +1766,83 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             }
         };
 
-        const bool use_skip_wrap = (fn.size >= 16u && (uint64_t)src_rva + 16ULL <= buf_size && (ent8_rand32() & 1u));
-        if (use_skip_wrap) {
-            const uint32_t skip = 2u + (ent8_rand32() % 5u);
-            const uint32_t jmp_off = 2u + skip;
-            const int32_t disp = (int32_t)((int64_t)dst_rva - (int64_t)(src_rva + jmp_off + 5u));
-            base[src_rva] = 0xEB;
-            base[src_rva + 1u] = (uint8_t)skip;
-            fill_code_decoys(src_rva + 2u, src_rva + jmp_off);
-            base[src_rva + jmp_off] = 0xE9;
-            *(int32_t*)(base + src_rva + jmp_off + 1u) = disp;
-            fill_code_decoys(src_rva + jmp_off + 5u, poison_end);
-        } else {
-            const int32_t disp = (int32_t)((int64_t)dst_rva - (int64_t)(src_rva + 5u));
-            fill_code_decoys(src_rva + 5u, poison_end);
-            base[src_rva] = 0xE9;
-            *(int32_t*)(base + src_rva + 1u) = disp;
+        auto write_ff25 = [&](uint32_t at_rva, uint32_t slot_rva) {
+            const int32_t disp = (int32_t)((int64_t)slot_rva - (int64_t)(at_rva + 6u));
+            base[at_rva + 0u] = 0xFF;
+            base[at_rva + 1u] = 0x25;
+            *(int32_t*)(base + at_rva + 2u) = disp;
+        };
+        auto slot_it = fn_to_slot.find(fi);
+        bool emitted_indir = false;
+        if (slot_it != fn_to_slot.end() && tramp_table_rva_ != 0u) {
+            const uint32_t sidx = slot_it->second;
+            const uint32_t slot_rva = tramp_table_rva_ + sidx * static_cast<uint32_t>(sizeof(uint64_t));
+            const int64_t max_disp = (int64_t)slot_rva - (int64_t)src_rva;
+            if (max_disp > -0x7FFF0000LL && max_disp < 0x7FFF0000LL) {
+                tramp_table_dsts_[sidx] = dst_rva;
+                const uint32_t form = ent8_rand32() % 4u;
+                if (form == 1u && fn.size >= 14u && (uint64_t)src_rva + 14ULL <= buf_size) {
+                    const uint32_t skip = 2u + (ent8_rand32() % 5u);
+                    const uint32_t jmp_off = 2u + skip;
+                    base[src_rva] = 0xEB;
+                    base[src_rva + 1u] = (uint8_t)skip;
+                    fill_code_decoys(src_rva + 2u, src_rva + jmp_off);
+                    write_ff25(src_rva + jmp_off, slot_rva);
+                    fill_code_decoys(src_rva + jmp_off + 6u, poison_end);
+                } else if (form == 2u && fn.size >= 12u && (uint64_t)src_rva + 12ULL <= buf_size) {
+                    static const uint8_t kNops[][6] = {
+                        {3, 0x0F, 0x1F, 0x00, 0x00, 0x00},
+                        {4, 0x0F, 0x1F, 0x40, 0x00, 0x00},
+                        {5, 0x0F, 0x1F, 0x44, 0x00, 0x00},
+                    };
+                    const auto& np = kNops[ent8_rand32() % ARRAY_SIZE(kNops)];
+                    for (uint32_t k = 0; k < np[0]; ++k)
+                        base[src_rva + k] = np[1u + k];
+                    write_ff25(src_rva + np[0], slot_rva);
+                    fill_code_decoys(src_rva + np[0] + 6u, poison_end);
+                } else if (form == 3u && fn.size >= 9u && (uint64_t)src_rva + 9ULL <= buf_size) {
+                    static const uint8_t kIdMovs[][3] = {
+                        {0x48, 0x89, 0xC0}, // mov rax, rax
+                        {0x48, 0x89, 0xC9}, // mov rcx, rcx
+                        {0x48, 0x89, 0xD2}, // mov rdx, rdx
+                    };
+                    const auto& mv = kIdMovs[ent8_rand32() % ARRAY_SIZE(kIdMovs)];
+                    memcpy(base + src_rva, mv, 3u);
+                    write_ff25(src_rva + 3u, slot_rva);
+                    fill_code_decoys(src_rva + 9u, poison_end);
+                } else {
+                    fill_code_decoys(src_rva + 6u, poison_end);
+                    write_ff25(src_rva, slot_rva);
+                }
+                emitted_indir = true;
+                ++n_indirect;
+            }
+        }
+        if (!emitted_indir) {
+            const bool use_skip_wrap =
+                (fn.size >= 16u && (uint64_t)src_rva + 16ULL <= buf_size && (ent8_rand32() & 1u));
+            if (use_skip_wrap) {
+                const uint32_t skip = 2u + (ent8_rand32() % 5u);
+                const uint32_t jmp_off = 2u + skip;
+                const int32_t disp = (int32_t)((int64_t)dst_rva - (int64_t)(src_rva + jmp_off + 5u));
+                base[src_rva] = 0xEB;
+                base[src_rva + 1u] = (uint8_t)skip;
+                fill_code_decoys(src_rva + 2u, src_rva + jmp_off);
+                base[src_rva + jmp_off] = 0xE9;
+                *(int32_t*)(base + src_rva + jmp_off + 1u) = disp;
+                fill_code_decoys(src_rva + jmp_off + 5u, poison_end);
+            } else {
+                const int32_t disp = (int32_t)((int64_t)dst_rva - (int64_t)(src_rva + 5u));
+                fill_code_decoys(src_rva + 5u, poison_end);
+                base[src_rva] = 0xE9;
+                *(int32_t*)(base + src_rva + 1u) = disp;
+            }
         }
 
         ++n_written;
     }
-    dbg_log("[dbg] emit_trampolines: %d trampolines written, %d skipped\n", n_written, n_skipped);
+    dbg_log("[dbg] emit_trampolines: %d trampolines written (%d indirect), %d skipped\n", n_written, n_indirect,
+            n_skipped);
 }
 
 void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_stub) {
@@ -1761,10 +1871,10 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
         }
     }
     dbg_log("[dbg] emit_textx_pdata: loaded %zu original .pdata entries\n", orig_unwind.size());
-    // Reserve the first 4096 bytes of .rsdata for the polymorphic entry decryptor
+    // Reserve the first 8192 bytes of .rsdata for the polymorphic entry decryptor
     // stub and multi-DLL PEB export resolver so UNWIND_INFO and .pdata never collide.
-    constexpr uint32_t kNullUnwindOffset = 4096u;
-    constexpr uint32_t kPdataOffset = 4104u;
+    constexpr uint32_t kNullUnwindOffset = 8192u;
+    constexpr uint32_t kPdataOffset = 8200u;
     const uint64_t null_unwind_rva64 = (uint64_t)sec_stub->VirtualAddress + kNullUnwindOffset;
     if (kNullUnwindOffset + 4u > sec_stub->SizeOfRawData || null_unwind_rva64 + 4ULL > buf_size) {
         println(MSG_WARN "emit_textx_pdata: no space for null UNWIND_INFO — skipped");
@@ -2080,6 +2190,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     if (!index_reloc_refs())
         throw runtime_error("couldn't index relative references");
     ndata_seal_rva_ = sec_keys ? (sec_keys->VirtualAddress + PE_NDATA_SEAL_OFFSET) : 0u;
+    sec_keys_ = sec_keys;
     sec_code_ = sec_code;
     sec_stub_ = sec_stub;
     stub_prologue_mode_ = (uint8_t)(ent8_rand32() % 4u);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(ent8_gui LANGUAGES CXX)
+project(ent8_gui VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -15,6 +15,10 @@ add_executable(ent8_gui
     src/main.cpp
     src/MainWindow.hpp
     src/MainWindow.cpp
+    src/PeInspector.hpp
+    src/PeInspector.cpp
+    resources/ent8.qrc
+    resources/ent8.rc
 )
 
 target_link_libraries(ent8_gui PRIVATE Qt6::Widgets)

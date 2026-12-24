@@ -849,6 +849,15 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         // Keep .reloc mapped read-only so init_go can authenticate it instead of relying on discarded pages.
         if (auto* rel_s = pe->section(".reloc"))
             rel_s->Characteristics &= ~IMAGE_SCN_MEM_DISCARDABLE;
+
+        // Embed visible ent8 ownership signature in the DOS stub [0x40..e_lfanew); covered by real_hdr_hash ->
+        // real_win_mix key derivation so editing or removing any byte breaks runtime unpacking.
+        const uint32_t sig_lfanew = static_cast<uint32_t>(pe->dos()->e_lfanew);
+        static constexpr char kEnt8DosSig[] = "Protected by ent8 - x86byte";
+        if (sig_lfanew >= 0x80u && sig_lfanew < PE_HEADER_CAP && sig_lfanew <= buf_sz64) {
+            memset(buf + 0x40u, 0, sig_lfanew - 0x40u);
+            memcpy(buf + 0x40u, kEnt8DosSig, sizeof(kEnt8DosSig));
+        }
     }
 
     uint32_t real_hdr_hash = seal_hash_basis_;

@@ -25,13 +25,16 @@
 
 class QAction;
 class QComboBox;
+class QDialog;
 class QLabel;
 class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
+class QProgressBar;
 class QPushButton;
 class QStackedWidget;
 class QTableWidget;
+class QTimer;
 class QTreeWidget;
 class QWidget;
 
@@ -83,6 +86,8 @@ class MainWindow : public QMainWindow {
     void recordRecentFile(const QString& path);
     void setRunning(bool running);
     void appendLog(const QString& text);
+    void openProtectDialog(const QString& targetName, const QString& outPath);
+    void updateProtectDialogDone(bool ok, bool cancelled, double secs, const QString& summary);
     QString resolveOutputPath() const;
     QString defaultEnginePath() const;
 
@@ -91,6 +96,8 @@ class MainWindow : public QMainWindow {
     QString lastProtectedPath_;
     QString partialLine_;
     QElapsedTimer runTimer_;
+    QTimer* runTickTimer_ = nullptr;
+    bool cancelRequested_ = false;
 
     QStackedWidget* rootStack_ = nullptr;
     QListWidget* recentList_ = nullptr;
@@ -146,4 +153,16 @@ class MainWindow : public QMainWindow {
     QPushButton* protectBtn_ = nullptr;
     QPushButton* cancelBtn_ = nullptr;
     QProcess* proc_ = nullptr;
+
+    // Modal protection progress/result dialog
+    QDialog* protDlg_ = nullptr;
+    QLabel* protTitle_ = nullptr;
+    QLabel* protStatus_ = nullptr;
+    QLabel* protSavedLbl_ = nullptr;
+    QLineEdit* protPathEdit_ = nullptr;
+    QProgressBar* protBar_ = nullptr;
+    QPushButton* protOpenDirBtn_ = nullptr;
+    QPushButton* protViewLogBtn_ = nullptr;
+    QPushButton* protCloseBtn_ = nullptr;
+    QPushButton* protCancelBtn_ = nullptr;
 };

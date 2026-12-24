@@ -1561,8 +1561,84 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     hdr.sealed_hdr_hash = x86_dos_hash ^ hdr.session_salt;
 
     // 10. Emit pure PIC x86-32 polymorphic entry stub (zero relocations needed!).
+    constexpr uint32_t kPreInitCookiePoison = 0x5A3C96C3u;
     const uint32_t x86_stub_off = (4u + (ent8_rand32() % 60u)) * 16u;
     const uint32_t stub_rva = sec_stub->VirtualAddress + x86_stub_off;
+    for (uint32_t p = 0; p < x86_stub_off;) {
+        const uint32_t rem = x86_stub_off - p;
+        if ((ent8_rand32() & 1u) && rem >= 2u) {
+            buf[sec_stub->VirtualAddress + p] = 0x66;
+            buf[sec_stub->VirtualAddress + p + 1u] = 0x90;
+            p += 2u;
+        } else {
+            buf[sec_stub->VirtualAddress + p] = (ent8_rand32() & 1u) ? 0xCCu : 0x90u;
+            ++p;
+        }
+    }
+    const uint32_t x86_pre_stub_fnv = x86_fnv1a_span(buf + sec_stub->VirtualAddress, x86_stub_off, seal_hash_basis_,
+                                                     seal_hash_prime_, seal_hash_rot_);
+    const uint32_t x86_gap_off = ndata_rva + PE_NDATA_EXT_SEAL_OFF;
+    const uint32_t x86_gap_len = PE_NDATA_TABLES_OFFSET - PE_NDATA_EXT_SEAL_OFF;
+    const uint32_t x86_gap_fnv =
+        x86_fnv1a_span(buf + x86_gap_off, x86_gap_len, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
+
+    // Build full reloc/table-free .rdata manifest verified once inside init_go before string decryption.
+    struct X86RdSpan {
+        uint32_t rva;
+        uint32_t len;
+    };
+
+    vector<X86RdSpan> x86_rd_spans;
+    if (auto* rd_s = pe->section(".rdata")) {
+        const uint32_t rs = rd_s->VirtualAddress;
+        const uint32_t re = min<uint32_t>(buf_sz, rs + min(rd_s->Misc.VirtualSize, rd_s->SizeOfRawData));
+        uint32_t cur = rs;
+        while (cur < re && x86_rd_spans.size() < 8192u) {
+            auto it = upper_bound(x86_relocs.begin(), x86_relocs.end(), cur,
+                                  [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+            if (it != x86_relocs.begin() && (it - 1)->second > cur) {
+                cur = (it - 1)->second;
+                continue;
+            }
+            const uint32_t seg_end = (it != x86_relocs.end() && it->first < re) ? it->first : re;
+            if (seg_end > cur) {
+                if (!x86_rd_spans.empty() && x86_rd_spans.back().rva + x86_rd_spans.back().len == cur)
+                    x86_rd_spans.back().len += (seg_end - cur);
+                else
+                    x86_rd_spans.push_back({cur, seg_end - cur});
+            }
+            cur = (seg_end < re) ? seg_end : re;
+        }
+    }
+    uint32_t x86_rd_rva = 0u, x86_rd_cnt = 0u, x86_rd_meta = seal_hash_basis_, x86_rd_fnv = seal_hash_basis_;
+    if (!x86_rd_spans.empty()) {
+        const uint32_t rm_off = (total_size_used + 15u) & ~15u;
+        const uint32_t rm_bytes = static_cast<uint32_t>(x86_rd_spans.size() * sizeof(X86RdSpan));
+        if (rm_off + rm_bytes <= sec_code->SizeOfRawData &&
+            static_cast<uint64_t>(sec_code->VirtualAddress) + rm_off + rm_bytes <= buf_sz) {
+            x86_rd_rva = sec_code->VirtualAddress + rm_off;
+            x86_rd_cnt = static_cast<uint32_t>(x86_rd_spans.size());
+            memcpy(buf + x86_rd_rva, x86_rd_spans.data(), rm_bytes);
+            total_size_used = rm_off + rm_bytes;
+            for (const auto& sp : x86_rd_spans) {
+                x86_mix32(x86_rd_meta, sp.rva);
+                x86_mix32(x86_rd_meta, sp.len);
+                const uint8_t* p = buf + sp.rva;
+                uint32_t rem = sp.len;
+                while (rem >= 4u) {
+                    uint32_t dw = 0;
+                    memcpy(&dw, p, 4);
+                    x86_mix32(x86_rd_fnv, dw);
+                    p += 4;
+                    rem -= 4u;
+                }
+                while (rem > 0u) {
+                    x86_mix32(x86_rd_fnv, static_cast<uint32_t>(*p++));
+                    --rem;
+                }
+            }
+        }
+    }
     asmjit::Environment env(asmjit::Arch::kX86);
     asmjit::CodeHolder ch;
     ch.init(env);
@@ -1613,6 +1689,132 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     a.pause();
     a.jmp(init_wait);
     a.bind(init_go);
+
+    // Enforce strike==0 and poisoned pre-init tamper cookie before running one-time init.
+    {
+        asmjit::Label pi_ok = a.newLabel(), pi_bad = a.newLabel();
+        a.cmp(x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_rva + PE_NDATA_STRIKE_OFF)), 0);
+        a.jne(pi_bad);
+        a.mov(x::eax,
+              x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, tamper_cookie))));
+        a.xor_(x::eax,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::eax, static_cast<int32_t>(ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison));
+        a.je(pi_ok);
+        a.bind(pi_bad);
+        a.ud2();
+        a.bind(pi_ok);
+    }
+
+    // Verify pre-stub padding and unused .ent80 gap before decryption.
+    {
+        asmjit::Label ps_l = a.newLabel(), ps_ok = a.newLabel();
+        a.lea(x::esi, x::dword_ptr(x::ebp, static_cast<int32_t>(sec_stub->VirtualAddress)));
+        a.mov(x::ecx, static_cast<int32_t>(x86_stub_off));
+        a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
+        a.bind(ps_l);
+        a.movzx(x::edx, x::byte_ptr(x::esi));
+        a.xor_(x::eax, x::edx);
+        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::eax, seal_hash_rot_);
+        a.inc(x::esi);
+        a.dec(x::ecx);
+        a.jnz(ps_l);
+        a.xor_(x::eax,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::eax, static_cast<int32_t>(x86_pre_stub_fnv ^ hdr.session_salt));
+        a.je(ps_ok);
+        a.ud2();
+        a.bind(ps_ok);
+
+        asmjit::Label gp_l = a.newLabel(), gp_ok = a.newLabel();
+        a.lea(x::esi, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_gap_off)));
+        a.mov(x::ecx, static_cast<int32_t>(x86_gap_len));
+        a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
+        a.bind(gp_l);
+        a.movzx(x::edx, x::byte_ptr(x::esi));
+        a.xor_(x::eax, x::edx);
+        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::eax, seal_hash_rot_);
+        a.inc(x::esi);
+        a.dec(x::ecx);
+        a.jnz(gp_l);
+        a.xor_(x::eax,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::eax, static_cast<int32_t>(x86_gap_fnv ^ hdr.session_salt));
+        a.je(gp_ok);
+        a.ud2();
+        a.bind(gp_ok);
+    }
+
+    // Verify full reloc/table-free .rdata manifest once before string decryption.
+    if (x86_rd_cnt > 0u && x86_rd_rva != 0u) {
+        asmjit::Label rm_lp = a.newLabel(), rm_dw = a.newLabel(), rm_bc = a.newLabel();
+        asmjit::Label rm_bl = a.newLabel(), rm_nx = a.newLabel(), rm_dn = a.newLabel();
+        asmjit::Label rm_bad = a.newLabel(), rm_ok = a.newLabel();
+        a.push(x::ebp);
+        a.push(static_cast<int32_t>(x86_rd_cnt)); // [esp+8]
+        a.lea(x::esi, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_rd_rva)));
+        a.push(static_cast<int32_t>(seal_hash_basis_)); // meta [esp+4]
+        a.push(static_cast<int32_t>(seal_hash_basis_)); // fnv  [esp+0]
+        a.bind(rm_lp);
+        a.cmp(x::dword_ptr(x::esp, 8), 0);
+        a.je(rm_dn);
+        a.mov(x::eax, x::dword_ptr(x::esi, 0));
+        a.mov(x::ecx, x::dword_ptr(x::esi, 4));
+        a.add(x::esi, 8);
+        a.mov(x::edx, x::dword_ptr(x::esp, 4));
+        a.xor_(x::edx, x::eax);
+        a.imul(x::edx, x::edx, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::edx, seal_hash_rot_);
+        a.xor_(x::edx, x::ecx);
+        a.imul(x::edx, x::edx, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::edx, seal_hash_rot_);
+        a.mov(x::dword_ptr(x::esp, 4), x::edx);
+        a.mov(x::edi, x::dword_ptr(x::esp, 12));
+        a.add(x::edi, x::eax);
+        a.mov(x::eax, x::dword_ptr(x::esp, 0));
+        a.bind(rm_dw);
+        a.cmp(x::ecx, 4);
+        a.jb(rm_bc);
+        a.xor_(x::eax, x::dword_ptr(x::edi));
+        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::eax, seal_hash_rot_);
+        a.add(x::edi, 4);
+        a.sub(x::ecx, 4);
+        a.jmp(rm_dw);
+        a.bind(rm_bc);
+        a.test(x::ecx, x::ecx);
+        a.jz(rm_nx);
+        a.bind(rm_bl);
+        a.movzx(x::edx, x::byte_ptr(x::edi));
+        a.xor_(x::eax, x::edx);
+        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::eax, seal_hash_rot_);
+        a.inc(x::edi);
+        a.dec(x::ecx);
+        a.jnz(rm_bl);
+        a.bind(rm_nx);
+        a.mov(x::dword_ptr(x::esp, 0), x::eax);
+        a.dec(x::dword_ptr(x::esp, 8));
+        a.jmp(rm_lp);
+        a.bind(rm_dn);
+        a.pop(x::eax); // fnv
+        a.pop(x::edx); // meta
+        a.add(x::esp, 4);
+        a.pop(x::ebp);
+        a.xor_(x::edx,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::edx, static_cast<int32_t>(x86_rd_meta ^ hdr.session_salt));
+        a.jne(rm_bad);
+        a.xor_(x::eax,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::eax, static_cast<int32_t>(x86_rd_fnv ^ hdr.session_salt));
+        a.je(rm_ok);
+        a.bind(rm_bad);
+        a.ud2();
+        a.bind(rm_ok);
+    }
 
     // Verify and decrypt indirect trampoline slot table before exposing pointers.
     if (x86_tramp_rva != 0u && x86_tramp_cnt > 0u) {
@@ -2011,8 +2213,31 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.bind(skip_prot);
     }
 
+    // Arm tamper cookie only after all one-time init checks & decryption succeed.
+    a.mov(x::eax, static_cast<int32_t>(ENT8_TAMPER_COOKIE_OK));
+    a.xor_(x::eax,
+           x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+    a.mov(x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, tamper_cookie))),
+          x::eax);
     a.mov(x::dword_ptr(x::ebp, (int32_t)(ndata_rva + PE_NDATA_INIT_FLAG_OFF)), 1);
     a.bind(init_skip);
+    // Reject forged init_flag=1 with disarmed/corrupted cookie or non-zero strike count.
+    {
+        asmjit::Label ask_ok = a.newLabel(), ask_bad = a.newLabel();
+        a.cmp(x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_rva + PE_NDATA_INIT_FLAG_OFF)), 1);
+        a.jne(ask_bad);
+        a.cmp(x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_rva + PE_NDATA_STRIKE_OFF)), 0);
+        a.jne(ask_bad);
+        a.mov(x::eax,
+              x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, tamper_cookie))));
+        a.xor_(x::eax,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::eax, static_cast<int32_t>(ENT8_TAMPER_COOKIE_OK));
+        a.je(ask_ok);
+        a.bind(ask_bad);
+        a.ud2();
+        a.bind(ask_ok);
+    }
 
     // Self-integrity check over stub code emitted before this point.
     const size_t hash_end_off = ch.textSection()->buffer().size();
@@ -2499,17 +2724,6 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     const auto& sb = ch.textSection()->buffer();
     if ((uint64_t)x86_stub_off + sb.size() > 4096u || (uint64_t)stub_rva + sb.size() > buf_sz)
         throw runtime_error("x86: entry stub exceeded 4096 bytes");
-    for (uint32_t p = 0; p < x86_stub_off;) {
-        const uint32_t rem = x86_stub_off - p;
-        if ((ent8_rand32() & 1u) && rem >= 2u) {
-            buf[sec_stub->VirtualAddress + p] = 0x66;
-            buf[sec_stub->VirtualAddress + p + 1u] = 0x90;
-            p += 2u;
-        } else {
-            buf[sec_stub->VirtualAddress + p] = (ent8_rand32() & 1u) ? 0xCCu : 0x90u;
-            ++p;
-        }
-    }
     memcpy(buf + stub_rva, sb.data(), sb.size());
 
     hdr.stub_rva = stub_rva;
@@ -2549,7 +2763,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         memcpy(buf + ndata_rva + x86_oep_slots.ep_aux_offs[i], &x86_aux_sh[i], 4);
     }
     hdr.sealed_stub_fnv = real_hash ^ seal_mask_mul_;
-    hdr.tamper_cookie = ENT8_TAMPER_COOKIE_OK ^ hdr.session_salt;
+    hdr.tamper_cookie = (ENT8_TAMPER_COOKIE_OK ^ kPreInitCookiePoison) ^ hdr.session_salt;
     memcpy(buf + ndata_seal_rva_, &hdr, sizeof(hdr));
 
     pe->set_entry_rva(stub_rva);

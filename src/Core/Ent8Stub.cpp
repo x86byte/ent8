@@ -615,7 +615,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             }
         }
         sort(rdata_excl.begin(), rdata_excl.end());
-        vector<const char*> ro_secs = {".rdata", ".pdata", ".xdata", ".idata", ".tls", cfg_sec_name, ".reloc"};
+        vector<const char*> ro_secs = {".rdata", ".pdata",     ".xdata",   ".idata",
+                                       ".tls",   cfg_sec_name, ".fptable", ".reloc"};
         // On non-DLL EXEs, .data (minus SecurityCookie and relocs) is untouched before init_go runs.
         if (!is_dll_img)
             ro_secs.push_back(".data");
@@ -1749,6 +1750,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
 
     asmjit::Label resolver_lbl = a.newLabel();
     size_t stub_gap_rva_end = 0, stub_gap_len_end = 0, stub_gap_fnv_end = 0;
+    size_t hdr_soi_imm_end = 0, hdr_lvsz_imm_end = 0;
     {
         a.push(x86::r12);
 
@@ -1831,6 +1833,22 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             emit_seal_span_check(ndata_rva + PE_NDATA_TABLES_OFFSET, tables_chk_len, tables_chk_fnv);
         if (ent80_tail_len > 0u)
             emit_seal_span_check(ndata_rva + ent80_tail_off, ent80_tail_len, ent80_tail_fnv);
+        if (sec_textx) {
+            const uint32_t code_trimmed = PeFile::align_up(total_size_used, pe->section_alignment());
+            if (code_trimmed > total_size_used &&
+                static_cast<uint64_t>(sec_textx->VirtualAddress) + code_trimmed <= buf_sz64) {
+                const uint32_t ct_rva = sec_textx->VirtualAddress + total_size_used;
+                const uint32_t ct_len = code_trimmed - total_size_used;
+                const uint32_t ct_fnv = fnv1a_span(buf + ct_rva, ct_len);
+                emit_seal_span_check(ct_rva, ct_len, ct_fnv);
+            }
+        }
+        if (lazy_slot_start_ > 0u && sec_keys->SizeOfRawData > lazy_slot_start_ &&
+            static_cast<uint64_t>(ndata_rva) + sec_keys->SizeOfRawData <= buf_sz64) {
+            const uint32_t ls_len = sec_keys->SizeOfRawData - lazy_slot_start_;
+            const uint32_t ls_fnv = fnv1a_span(buf + ndata_rva + lazy_slot_start_, ls_len);
+            emit_seal_span_check(ndata_rva + lazy_slot_start_, ls_len, ls_fnv);
+        }
         if (lazy_desc_end_ > 0u && lazy_slot_start_ > lazy_desc_end_ &&
             static_cast<uint64_t>(ndata_rva) + lazy_slot_start_ <= buf_sz64) {
             const uint32_t lg_len = lazy_slot_start_ - lazy_desc_end_;
@@ -1889,6 +1907,32 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.mov(x86::eax, 0x33445566);
         stub_gap_fnv_end = ch.textSection()->buffer().size();
         a.call(span_chk_lbl);
+        // Verify predicted post-save SizeOfImage and final section sizes (CheckSum stays excluded for signing).
+        if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && fh->NumberOfSections > 0u) {
+            asmjit::Label soi_ok = a.newLabel();
+            const int32_t soi_off = static_cast<int32_t>(pe->dos()->e_lfanew) + 0x50;
+            const int32_t last_sec_off =
+                static_cast<int32_t>(pe->dos()->e_lfanew) + 0x18 + static_cast<int32_t>(fh->SizeOfOptionalHeader) +
+                static_cast<int32_t>(fh->NumberOfSections - 1u) * static_cast<int32_t>(sizeof(IMAGE_SECTION_HEADER));
+            a.mov(x86::eax, 0x44556677);
+            hdr_soi_imm_end = ch.textSection()->buffer().size();
+            a.xor_(x86::eax, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.cmp(x86::dword_ptr(x86::r11, soi_off), x86::eax);
+            asmjit::Label soi_bad = a.newLabel();
+            a.jne(soi_bad);
+            a.mov(x86::eax, 0x55667788);
+            hdr_lvsz_imm_end = ch.textSection()->buffer().size();
+            a.xor_(x86::eax, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.cmp(x86::dword_ptr(x86::r11, last_sec_off + 8), x86::eax);
+            a.jne(soi_bad);
+            a.cmp(x86::dword_ptr(x86::r11, last_sec_off + 16), x86::eax);
+            a.je(soi_ok);
+            a.bind(soi_bad);
+            a.mov(x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, tamper_cookie))), 0);
+            a.lock().inc(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+            a.ud2();
+            a.bind(soi_ok);
+        }
         if (resolver_rva_sealed != 0u && resolver_sz_sealed > 0u)
             emit_seal_span_check(resolver_rva_sealed, resolver_sz_sealed, resolver_fnv_sealed);
         if (pdata_seal_rva != 0u && pdata_seal_len > 0u)
@@ -2323,7 +2367,10 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     {
         asmjit::Label th_loop = a.newLabel();
         a.mov(x86::ebx, (int32_t)seal_hash_basis_);
-        a.lea(x86::rsi, x86::qword_ptr(x86::r11, (int32_t)stub_rva));
+        a.mov(x86::esi, static_cast<int32_t>(stub_rva ^ seal_hdr.session_salt ^ kSealDomStubRva));
+        a.xor_(x86::esi, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+        a.xor_(x86::esi, static_cast<int32_t>(kSealDomStubRva));
+        a.add(x86::rsi, x86::r11);
         a.xor_(x86::edx, x86::edx);
         emit_loop_t0_begin();
         a.bind(th_loop);
@@ -2799,6 +2846,20 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             memcpy(buf + stub_rva + stub_gap_len_end - 4, &gap_len, 4);
         if (stub_gap_fnv_end >= 4 && stub_gap_fnv_end <= ssz)
             memcpy(buf + stub_rva + stub_gap_fnv_end - 4, &gap_fnv, 4);
+        if (sec_textx && fh->NumberOfSections > 0u) {
+            auto* last_sec = &IMAGE_FIRST_SECTION(nt)[fh->NumberOfSections - 1u];
+            const uint32_t trimmed = PeFile::align_up(total_size_used, pe->section_alignment());
+            const uint32_t final_soi = (last_sec == sec_textx && last_sec->Misc.VirtualSize > trimmed)
+                                           ? (opt->SizeOfImage - (last_sec->Misc.VirtualSize - trimmed))
+                                           : opt->SizeOfImage;
+            const uint32_t final_vsz = (last_sec == sec_textx) ? trimmed : last_sec->Misc.VirtualSize;
+            const uint32_t m_soi = final_soi ^ seal_hdr.session_salt;
+            const uint32_t m_vsz = final_vsz ^ seal_hdr.session_salt;
+            if (hdr_soi_imm_end >= 4 && hdr_soi_imm_end <= ssz)
+                memcpy(buf + stub_rva + hdr_soi_imm_end - 4, &m_soi, 4);
+            if (hdr_lvsz_imm_end >= 4 && hdr_lvsz_imm_end <= ssz)
+                memcpy(buf + stub_rva + hdr_lvsz_imm_end - 4, &m_vsz, 4);
+        }
     }
     if (has_tls && tls_thunk_rva != 0 && (uint64_t)cb_arr_rva + sizeof(uint64_t) <= buf_sz64) {
         const uint64_t patched_cb0 = opt->ImageBase + (uint64_t)tls_thunk_rva;
@@ -2886,8 +2947,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     // Populate Ent8SealHeader in .ndata for cross-function runtime tamper checks
     const uint32_t full_stub_fnv = fnv1a_span(buf + stub_rva, ssz);
     const uint32_t head_fnv = fnv1a_span(buf + stub_rva, min<size_t>(ssz, 128u));
-    seal_hdr.stub_rva = stub_rva;
-    seal_hdr.stub_len = (uint32_t)ssz;
+    seal_hdr.stub_rva = stub_rva ^ (seal_hdr.session_salt ^ kSealDomStubRva);
+    seal_hdr.stub_len = static_cast<uint32_t>(ssz) ^ (seal_hdr.session_salt ^ kSealDomStubLen);
     seal_hdr.sealed_stub_fnv = full_stub_fnv ^ seal_domain_mask(seal_hdr.session_salt, kSealDomStub);
     seal_hdr.tamper_cookie = (cookie_ok ^ kPreInitCookiePoison) ^ seal_hdr.session_salt;
     seal_hdr.sealed_head_fnv = head_fnv ^ seal_domain_mask(seal_hdr.session_salt, kSealDomHead);

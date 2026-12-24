@@ -610,6 +610,8 @@ class obfuscator {
     static constexpr uint32_t kSealDomHead = 0x22B7u;
     static constexpr uint32_t kSealDomHdr = 0x33C9u;
     static constexpr uint32_t kSealDomWin = 0x4400u;
+    static constexpr uint32_t kSealDomStubRva = ENT8_SEAL_DOM_STUB_RVA;
+    static constexpr uint32_t kSealDomStubLen = ENT8_SEAL_DOM_STUB_LEN;
     uint32_t keyed_hash_span(const uint8_t* p, size_t n) const;
     uint32_t keyed_hash_cstr(const char* s) const;
     void keyed_mix32(uint32_t& h, uint32_t v) const;

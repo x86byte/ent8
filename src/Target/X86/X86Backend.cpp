@@ -921,6 +921,37 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 ++stat_op;
             }
 
+            // Inline post-init x86 anti-debug (PEB.BeingDebugged, NtGlobalFlag, pushfd TF).
+            if (!is_tgt && !xi.is_branch && pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE && (rng() % 24u) == 0u) {
+                asmjit::Environment env(asmjit::Arch::kX86);
+                asmjit::CodeHolder ch;
+                ch.init(env);
+                asmjit::x86::Assembler a(&ch);
+                asmjit::Label ok_l = a.newLabel(), bad_l = a.newLabel();
+                asmjit::x86::Mem peb_m = asmjit::x86::dword_ptr(0x30);
+                peb_m.setSegment(asmjit::x86::fs);
+                a.pushfd();
+                a.push(asmjit::x86::eax);
+                a.mov(asmjit::x86::eax, peb_m);
+                a.cmp(asmjit::x86::byte_ptr(asmjit::x86::eax, 2), 0);
+                a.jne(bad_l);
+                a.test(asmjit::x86::dword_ptr(asmjit::x86::eax, 0x68), 0x70);
+                a.jnz(bad_l);
+                a.pushfd();
+                a.pop(asmjit::x86::eax);
+                a.test(asmjit::x86::eax, 0x100);
+                a.jz(ok_l);
+                a.bind(bad_l);
+                a.ud2();
+                a.bind(ok_l);
+                a.pop(asmjit::x86::eax);
+                a.popfd();
+                X86Insn ai{};
+                const auto& ab = ch.textSection()->buffer();
+                ai.bytes.assign(ab.data(), ab.data() + ab.size());
+                out_insns.push_back(move(ai));
+            }
+
             // Flag-neutral MOV r32, imm32 mutation via imm split + LEA.
             if (!xi.is_branch && !xi.has_hl_reloc && xi.info.mnemonic == ZYDIS_MNEMONIC_MOV &&
                 xi.info.operand_count_visible == 2 && xi.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -1808,7 +1839,9 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     a.pop(x::ebp);
     a.sub(x::ebp, (int32_t)(stub_rva + pic_off)); // ebp = runtime image_base
 
-    // Anti-debug via fs:[0x30] PEB.BeingDebugged (+0x02) & PEB.NtGlobalFlag (+0x68).
+    asmjit::Label nt_find_lbl = a.newLabel();
+    // Anti-debug via fs:[0x30] PEB.BeingDebugged (+0x02), NtGlobalFlag (+0x68),
+    // NtQueryInformationProcess (7, 0x1E, 0x1F), NtGetContextThread(-2) DR0..DR3, and inline-hook checks.
     asmjit::Label dbg_ok = a.newLabel();
     asmjit::Label bad_trap = a.newLabel();
     if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
@@ -1819,6 +1852,107 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.jne(bad_trap);
         a.mov(x::eax, x::dword_ptr(x::eax, 0x68));
         a.test(x::eax, 0x70);
+        a.jnz(bad_trap);
+
+        auto x86_hook_chk = [&](const x::Gp& fn_reg) {
+            a.cmp(x::byte_ptr(fn_reg), static_cast<int8_t>(0xCC));
+            a.je(bad_trap);
+            a.cmp(x::byte_ptr(fn_reg), static_cast<int8_t>(0xE9));
+            a.je(bad_trap);
+            a.cmp(x::byte_ptr(fn_reg), static_cast<int8_t>(0xEB));
+            a.je(bad_trap);
+            a.cmp(x::word_ptr(fn_reg), static_cast<int16_t>(0x25FF));
+            a.je(bad_trap);
+        };
+        const uint32_t h_nqip =
+            x86_fnv1a_cstr("NtQueryInformationProcess", seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
+        const uint32_t h_ngct =
+            x86_fnv1a_cstr("NtGetContextThread", seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
+
+        a.push(x::ebp);
+        a.mov(x::ecx, static_cast<int32_t>(h_nqip));
+        a.call(nt_find_lbl);
+        a.pop(x::ebp);
+        a.test(x::eax, x::eax);
+        a.jz(bad_trap);
+        x86_hook_chk(x::eax);
+        a.mov(x::esi, x::eax);
+        a.sub(x::esp, 8); // [esp]=out_val
+
+        // Class 7: ProcessDebugPort (0 expected)
+        a.mov(x::dword_ptr(x::esp), 0);
+        a.lea(x::edx, x::dword_ptr(x::esp));
+        a.push(0);
+        a.push(4);
+        a.push(x::edx);
+        a.push(7);
+        a.push(-1);
+        a.call(x::esi);
+        a.test(x::eax, x::eax);
+        a.jnz(bad_trap);
+        a.cmp(x::dword_ptr(x::esp), 0);
+        a.jne(bad_trap);
+
+        // Class 0x1E: ProcessDebugObjectHandle (STATUS_PORT_NOT_SET expected)
+        asmjit::Label dgo_ok = a.newLabel();
+        a.mov(x::dword_ptr(x::esp), 0);
+        a.lea(x::edx, x::dword_ptr(x::esp));
+        a.push(0);
+        a.push(4);
+        a.push(x::edx);
+        a.push(0x1E);
+        a.push(-1);
+        a.call(x::esi);
+        a.cmp(x::eax, static_cast<int32_t>(0xC0000353u));
+        a.je(dgo_ok);
+        a.test(x::eax, x::eax);
+        a.jnz(bad_trap);
+        a.cmp(x::dword_ptr(x::esp), 0);
+        a.jne(bad_trap);
+        a.bind(dgo_ok);
+
+        // Class 0x1F: ProcessDebugFlags (non-zero expected)
+        a.mov(x::dword_ptr(x::esp), 0);
+        a.lea(x::edx, x::dword_ptr(x::esp));
+        a.push(0);
+        a.push(4);
+        a.push(x::edx);
+        a.push(0x1F);
+        a.push(-1);
+        a.call(x::esi);
+        a.test(x::eax, x::eax);
+        a.jnz(bad_trap);
+        a.cmp(x::dword_ptr(x::esp), 0);
+        a.je(bad_trap);
+        a.add(x::esp, 8);
+
+        // NtGetContextThread(-2, &ctx32) DR0..DR3 check (CONTEXT_i386 | CONTEXT_DEBUG_REGISTERS = 0x10010).
+        a.push(x::ebp);
+        a.mov(x::ecx, static_cast<int32_t>(h_ngct));
+        a.call(nt_find_lbl);
+        a.pop(x::ebp);
+        a.test(x::eax, x::eax);
+        a.jz(bad_trap);
+        x86_hook_chk(x::eax);
+        a.sub(x::esp, 0x2D0);
+        a.mov(x::dword_ptr(x::esp, 0x00), 0x00010010);
+        a.xor_(x::edx, x::edx);
+        a.mov(x::dword_ptr(x::esp, 0x04), x::edx);
+        a.mov(x::dword_ptr(x::esp, 0x08), x::edx);
+        a.mov(x::dword_ptr(x::esp, 0x0C), x::edx);
+        a.mov(x::dword_ptr(x::esp, 0x10), x::edx);
+        a.mov(x::edx, x::esp);
+        a.push(x::edx);
+        a.push(-2);
+        a.call(x::eax);
+        a.test(x::eax, x::eax);
+        a.jnz(bad_trap);
+        a.mov(x::eax, x::dword_ptr(x::esp, 0x04));
+        a.or_(x::eax, x::dword_ptr(x::esp, 0x08));
+        a.or_(x::eax, x::dword_ptr(x::esp, 0x0C));
+        a.or_(x::eax, x::dword_ptr(x::esp, 0x10));
+        a.add(x::esp, 0x2D0);
+        a.test(x::eax, x::eax);
         a.jz(dbg_ok);
         a.bind(bad_trap);
         a.ud2();
@@ -1829,7 +1963,6 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     asmjit::Label init_wait = a.newLabel(), init_go = a.newLabel(), init_skip = a.newLabel();
     asmjit::Label init_bad = a.newLabel();
     asmjit::Label resolver_lbl = a.newLabel();
-    asmjit::Label nt_find_lbl = a.newLabel();
     asmjit::Label x86_tf_slow_lbl = a.newLabel();
     asmjit::Label x86_span_chk_lbl = a.newLabel();
     size_t x86_sg_rva_end = 0, x86_sg_len_end = 0, x86_sg_fnv_end = 0;

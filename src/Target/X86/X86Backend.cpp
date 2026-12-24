@@ -1402,7 +1402,9 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     asmjit::JitRuntime x86_oep_rt;
     ent8::oep::Plan x86_oep_vm{};
     x86_oep_vm.init_random();
-    const auto x86_oep_eng = x86_oep_vm.emit_x86(x86_oep_rt, x86_oep_slots, pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE);
+    const bool x86_is_dll = (pe->file_hdr()->Characteristics & IMAGE_FILE_DLL) != 0;
+    const auto x86_oep_eng =
+        x86_oep_vm.emit_x86(x86_oep_rt, x86_oep_slots, pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE, !x86_is_dll);
     const uint32_t x86_vm_code_sz = x86_oep_eng.code_sz();
     const uint32_t x86_vm_htab_sz = 256u * 4u;
     const uint32_t x86_vm_sbox_sz = 512u;
@@ -1579,7 +1581,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
 
     // 10. Emit pure PIC x86-32 polymorphic entry stub (zero relocations needed!).
     constexpr uint32_t kPreInitCookiePoison = 0x5A3C96C3u;
-    const uint32_t x86_stub_off = (4u + (ent8_rand32() % 60u)) * 16u;
+    const uint32_t x86_stub_off = (4u + (ent8_rand32() % 40u)) * 16u;
     const uint32_t stub_rva = sec_stub->VirtualAddress + x86_stub_off;
     for (uint32_t p = 0; p < x86_stub_off;) {
         const uint32_t rem = x86_stub_off - p;
@@ -2636,22 +2638,38 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.pop(x::ecx);         // vm_code VA
         a.pop(x::edx);         // bad_delta
 
-        // Push cdecl args: ndata_rva, bad_delta, mode_flag(0), vm_fnv, tail_fnv, win_mix, image_base.
+        // Compute ephemeral return blinding mask -> eax, push it across call ecx.
+        a.mov(x::eax, x::edi);
+        a.xor_(x::eax, x::esi);
+        a.xor_(x::eax, static_cast<int32_t>(x86_oep_vm.ret_blind_k0));
+        a.imul(x::eax, x::eax, static_cast<int32_t>(x86_oep_vm.sp_mul));
+        a.rol(x::eax, x86_oep_vm.ret_blind_rot);
+        a.push(x::ecx);
+        a.mov(x::ecx, x::ebx);
+        a.add(x::ecx, static_cast<int32_t>(x86_oep_vm.ret_blind_k1));
+        a.xor_(x::eax, x::ecx);
+        a.pop(x::ecx);
+        a.push(x::eax); // save ret_blind at [esp], img_base at [esp+4]
+
+        // Push cdecl args: ndata_rva, bad_delta, mode_flag (2=wipe for EXEs), vm_fnv, tail_fnv, win_mix, image_base.
         a.push(static_cast<int32_t>(ndata_rva));
         a.push(x::edx);
-        a.push(0);
+        a.push(x86_is_dll ? 0 : 2);
         a.push(x::ebx);
         a.push(x::esi);
         a.push(x::edi);
         a.push(x::ebp);
         a.call(x::ecx);
         a.add(x::esp, 28);
+        a.pop(x::edx); // restore ret_blind
         a.pop(x::ebp); // restore image_base
         asmjit::Label vm32_ok = a.newLabel();
-        a.test(x::eax, x::eax);
-        a.jnz(vm32_ok);
+        a.cmp(x::eax, x::edx);
+        a.jne(vm32_ok);
         a.ud2();
         a.bind(vm32_ok);
+        a.xor_(x::eax, x::edx);
+        a.xor_(x::edx, x::edx);
         a.add(x::eax, x::ebp);
         if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
             asmjit::Label x86_t_ok = a.newLabel();

@@ -81,7 +81,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     asmjit::JitRuntime oep_rt;
     ent8::oep::Plan oep_vm{};
     oep_vm.init_random();
-    const auto oep_eng = oep_vm.emit_x64(oep_rt, oep_slots, true, opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE);
+    const bool is_dll_img = (fh->Characteristics & IMAGE_FILE_DLL) != 0;
+    const auto oep_eng =
+        oep_vm.emit_x64(oep_rt, oep_slots, true, opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE, !is_dll_img);
     const uint32_t vm_code_sz = oep_eng.code_sz();
     const uint32_t vm_htab_sz = 256u * 4u;
     const uint32_t vm_sbox_sz = 512u;
@@ -2804,11 +2806,25 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.cmp(x86::edx, static_cast<int32_t>(vm_code_sz));
         a.jb(vmh_lp);
 
-        // Save mode_flag in edi before pushing args.
-        a.xor_(x86::edi, x86::edi);
+        // Compute ephemeral return blinding mask -> r10d (saved across VM call alongside r11).
+        a.mov(x86::r10d, x86::r12d);
+        a.xor_(x86::r10d, x86::ebx);
+        a.xor_(x86::r10d, static_cast<int32_t>(oep_vm.ret_blind_k0));
+        a.imul(x86::r10d, x86::r10d, static_cast<int32_t>(oep_vm.sp_mul));
+        a.rol(x86::r10d, oep_vm.ret_blind_rot);
+        a.mov(x86::eax, x86::r9d);
+        a.add(x86::eax, static_cast<int32_t>(oep_vm.ret_blind_k1));
+        a.xor_(x86::r10d, x86::eax);
+
+        // Save mode_flag in edi before pushing args (2 = single-shot EXE -> wipe 25 OEP slots in .ent80).
         if (has_tls) {
             a.mov(x86::edi, x86::dword_ptr(x86::rsp, 0));
+        } else if (!is_dll_img) {
+            a.mov(x86::edi, 2);
+        } else {
+            a.xor_(x86::edi, x86::edi);
         }
+        a.push(x86::r10); // preserve ret_blind across VM call
         a.push(x86::r11); // preserve image_base across VM call
         a.push(static_cast<int32_t>(ndata_rva));
         a.push(x86::rbp);
@@ -2816,19 +2832,20 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.mov(x86::rcx, x86::r11);  // image_base
         a.mov(x86::edx, x86::r12d); // win_mix
         a.mov(x86::r8d, x86::ebx);  // tail_fnv
-        a.call(x86::rsi);           // returns resolved target RVA in eax
+        a.call(x86::rsi);           // returns blinded target RVA (target_ep ^ ret_blind) in eax
         a.add(x86::rsp, 24);
         a.pop(x86::r11); // restore image_base
-        a.test(x86::eax, x86::eax);
+        a.pop(x86::r10); // restore ret_blind
+        a.cmp(x86::eax, x86::r10d);
         asmjit::Label vm_ok = a.newLabel();
-        a.jnz(vm_ok);
+        a.jne(vm_ok);
         a.ud2();
         a.bind(vm_ok);
         if (has_tls)
             a.add(x86::rsp, 8); // discard saved mode slot
     }
 
-    // Restore caller entry registers and verify no software breakpoint at resolved target VA.
+    // Restore caller entry registers, unblind target RVA, verify no 0xCC, CET-safe indirect transfer.
     a.pop(x86::r15);
     a.pop(x86::r14);
     a.pop(x86::r13);
@@ -2842,15 +2859,43 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     a.pop(x86::rdx);
     a.pop(x86::rcx);
 
-    a.add(x86::rax, x86::r11); // rax = image_base + resolved_target_rva
-    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
-        asmjit::Label target_ok = a.newLabel();
-        a.cmp(x86::byte_ptr(x86::rax), static_cast<int8_t>(0xCC));
-        a.jne(target_ok);
-        a.ud2();
-        a.bind(target_ok);
+    a.xor_(x86::eax, x86::r10d); // eax = resolved target RVA (32-bit zero-extended)
+    a.xor_(x86::r10d, x86::r10d);
+    if (oep_vm.transfer_variant == 1u) {
+        a.lea(x86::r10, x86::qword_ptr(x86::r11, x86::rax));
+        a.xor_(x86::eax, x86::eax);
+        a.xor_(x86::r11d, x86::r11d);
+        if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+            asmjit::Label target_ok = a.newLabel();
+            a.cmp(x86::byte_ptr(x86::r10), static_cast<int8_t>(0xCC));
+            a.jne(target_ok);
+            a.ud2();
+            a.bind(target_ok);
+        }
+        a.jmp(x86::r10);
+    } else if (oep_vm.transfer_variant == 2u) {
+        a.add(x86::r11, x86::rax);
+        a.xor_(x86::eax, x86::eax);
+        if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+            asmjit::Label target_ok = a.newLabel();
+            a.cmp(x86::byte_ptr(x86::r11), static_cast<int8_t>(0xCC));
+            a.jne(target_ok);
+            a.ud2();
+            a.bind(target_ok);
+        }
+        a.jmp(x86::r11);
+    } else {
+        a.add(x86::rax, x86::r11);
+        a.xor_(x86::r11d, x86::r11d);
+        if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+            asmjit::Label target_ok = a.newLabel();
+            a.cmp(x86::byte_ptr(x86::rax), static_cast<int8_t>(0xCC));
+            a.jne(target_ok);
+            a.ud2();
+            a.bind(target_ok);
+        }
+        a.jmp(x86::rax);
     }
-    a.jmp(x86::rax);
     if (iat_cnt > 0) {
         const uint32_t h_k32 = keyed_hash_cstr("kernel32.dll");
         const uint32_t h_kb = keyed_hash_cstr("kernelbase.dll");

@@ -91,9 +91,9 @@ namespace ent8::oep {
         uint32_t imm = 0;
     };
 
-    // Shared stack frame layout (0x350 bytes base + per-build random pad, 16-byte aligned).
+    // Shared stack frame layout (0x360 bytes base + per-build random pad, 16-byte aligned).
     namespace frame {
-        constexpr int32_t kSize = 0x350;
+        constexpr int32_t kSize = 0x360;
         constexpr int32_t kVreg = 0x000;      // 16 x u32
         constexpr int32_t kSponge = 0x040;    // 8 x u32
         constexpr int32_t kKsLo = 0x060;      // u32
@@ -124,6 +124,9 @@ namespace ent8::oep {
         constexpr int32_t kNdataBase = 0x330; // ptr
         constexpr int32_t kT0Lo = 0x340;      // u32 (rdtsc baseline low)
         constexpr int32_t kT0Hi = 0x344;      // u32 (rdtsc baseline high)
+        constexpr int32_t kWinMix = 0x348;    // u32
+        constexpr int32_t kTailFnv = 0x34C;   // u32
+        constexpr int32_t kVmFnv = 0x350;     // u32
     } // namespace frame
 
     // Scattered .ent80 slot indices (26 non-overlapping 4-byte slots in [16..244]).
@@ -198,6 +201,10 @@ namespace ent8::oep {
         uint32_t code_mix_k1 = 0;
         uint32_t code_mix_k2 = 0;
         uint8_t code_mix_rot = 11;
+        uint32_t ret_blind_k0 = 0;
+        uint32_t ret_blind_k1 = 0;
+        uint8_t ret_blind_rot = 13;
+        uint32_t transfer_variant = 0;
         uint32_t frame_pad = 0;
         uint32_t prologue_variant = 0;
         array<uint8_t, 8> push_order64{};
@@ -206,6 +213,10 @@ namespace ent8::oep {
         vector<Insn> insns;
 
         int32_t total_frame() const { return frame::kSize + static_cast<int32_t>(frame_pad); }
+
+        uint32_t compute_ret_blind(uint32_t win_mix, uint32_t tail_fnv, uint32_t vm_fnv) const {
+            return _rotl((win_mix ^ tail_fnv ^ ret_blind_k0) * sp_mul, ret_blind_rot) ^ (vm_fnv + ret_blind_k1);
+        }
 
         uint32_t compute_code_mask(uint32_t win_mix, uint32_t tail_fnv, uint32_t key_sh0) const {
             uint32_t x = win_mix ^ code_mix_k0 ^ key_sh0;
@@ -426,6 +437,10 @@ namespace ent8::oep {
             code_mix_k1 = ent8_rand32() | 0x01010101u;
             code_mix_k2 = ent8_rand32() | 0x01010101u;
             code_mix_rot = static_cast<uint8_t>(1u + (ent8_rand32() % 29u));
+            ret_blind_k0 = ent8_rand32() | 0x01010101u;
+            ret_blind_k1 = ent8_rand32() | 0x01010101u;
+            ret_blind_rot = static_cast<uint8_t>(1u + (ent8_rand32() % 29u));
+            transfer_variant = ent8_rand32() % 3u;
             frame_pad = (ent8_rand32() & 0xFu) * 16u;
             prologue_variant = ent8_rand32() & 3u;
             for (size_t i = 0; i < 8; ++i)
@@ -963,7 +978,7 @@ namespace ent8::oep {
         //   stack before call: [rsp+0]=mode_flag, [rsp+8]=bad_delta, [rsp+16]=ndata_rva
         // Returns resolved target RVA in eax (wipes frame and faults with ud2 on tamper).
         EmittedEngine emit_x64(asmjit::JitRuntime& rt, const ScatteredSlots& slots, bool has_tls,
-                               bool is_native = false) const {
+                               bool is_native = false, bool allow_wipe = false) const {
             namespace x = asmjit::x86;
             asmjit::CodeHolder ch;
             ch.init(rt.environment());
@@ -993,10 +1008,13 @@ namespace ent8::oep {
             a.mov(x::qword_ptr(x::rsp, frame::kNdataBase), x::rax);
             a.mov(x::r11, x::rax); // r11 = ndata_base
 
-            // Save initial inputs in r12d=win_mix, r13d=tail_fnv, r14d=vm_fnv.
+            // Save initial inputs in r12d=win_mix, r13d=tail_fnv, r14d=vm_fnv and frame slots.
             a.mov(x::r12d, x::edx);
             a.mov(x::r13d, x::r8d);
             a.mov(x::r14d, x::r9d);
+            a.mov(x::dword_ptr(x::rsp, frame::kWinMix), x::edx);
+            a.mov(x::dword_ptr(x::rsp, frame::kTailFnv), x::r8d);
+            a.mov(x::dword_ptr(x::rsp, frame::kVmFnv), x::r9d);
 
             // Independent seal-header verification (blocks direct VM call bypassing init_go).
             a.mov(x::eax, x::dword_ptr(x::r11, static_cast<int32_t>(PE_NDATA_INIT_FLAG_OFF)));
@@ -1200,8 +1218,8 @@ namespace ent8::oep {
             asmjit::Label sh_ep = a.newLabel(), sh_done = a.newLabel();
             a.mov(x::dword_ptr(x::rsp, frame::kDomMask), 0);
             if (has_tls) {
-                a.cmp(x::dword_ptr(x::rsp, frame::kMode), 0);
-                a.je(sh_ep);
+                a.cmp(x::dword_ptr(x::rsp, frame::kMode), 1);
+                a.jne(sh_ep);
                 a.mov(x::dword_ptr(x::rsp, frame::kDomMask), static_cast<int32_t>(tls_dom));
                 emit_combine_4(slots.tls_acc_offs);
                 a.xor_(x::eax, x::dword_ptr(x::rsp, frame::kSponge + 0));
@@ -1720,6 +1738,44 @@ namespace ent8::oep {
             a.cmp(x::eax, x::r13d);
             a.jne(trap_lbl);
 
+            // Compute ephemeral return blinding mask before wiping the stack frame.
+            a.mov(x::r14d, x::dword_ptr(x::rsp, frame::kWinMix));
+            a.xor_(x::r14d, x::dword_ptr(x::rsp, frame::kTailFnv));
+            a.xor_(x::r14d, static_cast<int32_t>(ret_blind_k0));
+            a.imul(x::r14d, x::r14d, static_cast<int32_t>(sp_mul));
+            a.rol(x::r14d, ret_blind_rot);
+            a.mov(x::eax, x::dword_ptr(x::rsp, frame::kVmFnv));
+            a.add(x::eax, static_cast<int32_t>(ret_blind_k1));
+            a.xor_(x::r14d, x::eax);
+            a.xor_(x::r12d, x::r14d); // r12d = target_ep ^ ret_blind
+
+            if (allow_wipe) {
+                // Overwrite all 25 OEP secret slots in .ent80 on single-shot entry (mode == 2).
+                asmjit::Label skip_wipe = a.newLabel();
+                a.cmp(x::dword_ptr(x::rsp, frame::kMode), 2);
+                a.jne(skip_wipe);
+                a.mov(x::rsi, x::qword_ptr(x::rsp, frame::kNdataBase));
+                a.mov(x::ebx, x::dword_ptr(x::rsp, frame::kSponge + 0));
+                auto wipe_slot = [&](uint32_t off) {
+                    a.imul(x::ebx, x::ebx, static_cast<int32_t>(ks_mul));
+                    a.add(x::ebx, static_cast<int32_t>(ks_add));
+                    a.mov(x::dword_ptr(x::rsi, static_cast<int32_t>(off)), x::ebx);
+                };
+                for (size_t i = 0; i < 4; ++i) {
+                    wipe_slot(slots.key_offs[i]);
+                    wipe_slot(slots.ep_acc_offs[i]);
+                    wipe_slot(slots.ep_aux_offs[i]);
+                    wipe_slot(slots.tls_acc_offs[i]);
+                    wipe_slot(slots.tls_aux_offs[i]);
+                }
+                wipe_slot(slots.vm_code_off);
+                wipe_slot(slots.vm_htab_off);
+                wipe_slot(slots.vm_sbox_off);
+                wipe_slot(slots.vm_bc_off);
+                wipe_slot(slots.vm_bc_cnt_off);
+                a.bind(skip_wipe);
+            }
+
             // Wipe frame (zero sbox, inv_sbox, vregs, sponge, ks, vstack, pad) before returning.
             a.cld();
             a.mov(x::rdi, x::rsp);
@@ -1764,7 +1820,8 @@ namespace ent8::oep {
         // Calling convention from stub:
         //   cdecl pushed args: image_base, win_mix, tail_fnv, vm_fnv, mode_flag, bad_delta, ndata_rva
         // Returns resolved target RVA in eax (wipes frame and faults with ud2 on tamper).
-        EmittedEngine emit_x86(asmjit::JitRuntime&, const ScatteredSlots& slots, bool is_native = false) const {
+        EmittedEngine emit_x86(asmjit::JitRuntime&, const ScatteredSlots& slots, bool is_native = false,
+                               bool allow_wipe = false) const {
             namespace x = asmjit::x86;
             asmjit::CodeHolder ch;
             ch.init(asmjit::Environment(asmjit::Arch::kX86));
@@ -1798,7 +1855,10 @@ namespace ent8::oep {
             a.mov(x::ebx, x::dword_ptr(x::esp, kArg + 4));  // win_mix
             a.mov(x::esi, x::dword_ptr(x::esp, kArg + 8));  // tail_fnv
             a.mov(x::edi, x::dword_ptr(x::esp, kArg + 12)); // vm_fnv
-            a.mov(x::ebp, x::ecx);                          // ebp = ndata_base
+            a.mov(x::dword_ptr(x::esp, frame::kWinMix), x::ebx);
+            a.mov(x::dword_ptr(x::esp, frame::kTailFnv), x::esi);
+            a.mov(x::dword_ptr(x::esp, frame::kVmFnv), x::edi);
+            a.mov(x::ebp, x::ecx); // ebp = ndata_base
 
             // Independent seal-header verification (blocks direct VM call bypassing init_go).
             a.mov(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_INIT_FLAG_OFF)));
@@ -2494,6 +2554,43 @@ namespace ent8::oep {
             a.xor_(x::eax, x::dword_ptr(x::esp, frame::kBadDelta)); // 0 iff full 512B S-box & bc_count intact
             a.cmp(x::eax, x::edi);
             a.jne(trap_lbl);
+
+            // Compute ephemeral return blinding mask before wiping the stack frame.
+            a.mov(x::ebx, x::dword_ptr(x::esp, frame::kWinMix));
+            a.xor_(x::ebx, x::dword_ptr(x::esp, frame::kTailFnv));
+            a.xor_(x::ebx, static_cast<int32_t>(ret_blind_k0));
+            a.imul(x::ebx, x::ebx, static_cast<int32_t>(sp_mul));
+            a.rol(x::ebx, ret_blind_rot);
+            a.mov(x::eax, x::dword_ptr(x::esp, frame::kVmFnv));
+            a.add(x::eax, static_cast<int32_t>(ret_blind_k1));
+            a.xor_(x::ebx, x::eax);
+            a.xor_(x::esi, x::ebx); // esi = target_ep ^ ret_blind
+
+            if (allow_wipe) {
+                asmjit::Label skip_wipe32 = a.newLabel();
+                a.cmp(x::dword_ptr(x::esp, frame::kMode), 2);
+                a.jne(skip_wipe32);
+                a.mov(x::ebp, x::dword_ptr(x::esp, frame::kNdataBase));
+                a.mov(x::ebx, x::dword_ptr(x::esp, frame::kSponge + 0));
+                auto wipe32 = [&](uint32_t off) {
+                    a.imul(x::ebx, x::ebx, static_cast<int32_t>(ks_mul));
+                    a.add(x::ebx, static_cast<int32_t>(ks_add));
+                    a.mov(x::dword_ptr(x::ebp, static_cast<int32_t>(off)), x::ebx);
+                };
+                for (size_t i = 0; i < 4; ++i) {
+                    wipe32(slots.key_offs[i]);
+                    wipe32(slots.ep_acc_offs[i]);
+                    wipe32(slots.ep_aux_offs[i]);
+                    wipe32(slots.tls_acc_offs[i]);
+                    wipe32(slots.tls_aux_offs[i]);
+                }
+                wipe32(slots.vm_code_off);
+                wipe32(slots.vm_htab_off);
+                wipe32(slots.vm_sbox_off);
+                wipe32(slots.vm_bc_off);
+                wipe32(slots.vm_bc_cnt_off);
+                a.bind(skip_wipe32);
+            }
 
             a.cld();
             a.mov(x::edi, x::esp);

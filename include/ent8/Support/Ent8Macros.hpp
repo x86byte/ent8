@@ -141,6 +141,8 @@ struct Ent8FastRng {
 #define ENT8_EXT_SEAL_MAX_WINS 12u        // extra windows (.rdata, .textx tail, .text spans)
 #define PE_NDATA_TABLES_OFFSET 576u       // hidden IAT + encrypted string tables
 #define ENT8_TAMPER_COOKIE_OK 0x45384F4Bu // clean seal cookie ('E8OK')
+#define ENT8_SEAL_DOM_STUB_RVA 0x55E1u    // domain mask for Ent8SealHeader::stub_rva
+#define ENT8_SEAL_DOM_STUB_LEN 0x66F3u    // domain mask for Ent8SealHeader::stub_len
 #define PE_RSDATA_INIT 65536u             // .rsdata initial size (64 KB)
 #define PE_RSDATA_ENTRY_SIZE 12u          // bytes per .pdata entry
 #define PE_RSDATA_OVERHEAD (64u + 8192u)  // entry stub + resolver + UNWIND_INFO margin

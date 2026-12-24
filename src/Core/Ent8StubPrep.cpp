@@ -269,8 +269,8 @@ namespace ent8_stub {
                     }
                     return false;
                 };
-                uint64_t dummy_ilt = 0;
-                uint64_t fallback_dummy_ilt = 0;
+                vector<uint64_t> dummy_pool;
+                unordered_set<uint64_t> dummy_set;
                 for (size_t i = 0; i < max_thunks && ilt[i] != 0; ++i) {
                     if (ilt[i] & IMAGE_ORDINAL_FLAG64)
                         continue;
@@ -281,22 +281,36 @@ namespace ent8_stub {
                     const size_t fn_max = (size_t)(buf_sz64 - (ibn_rva + 2));
                     if (strnlen(fn, fn_max) == fn_max)
                         continue;
-                    if (!is_sensitive(fn) && fallback_dummy_ilt == 0)
-                        fallback_dummy_ilt = ilt[i];
-                    if (strcmp(fn, "GetCurrentProcessId") == 0 || strcmp(fn, "GetLastError") == 0 ||
-                        strcmp(fn, "QueryPerformanceCounter") == 0 || strcmp(fn, "GetTickCount64") == 0) {
-                        dummy_ilt = ilt[i];
-                        break;
+                    if (!is_sensitive(fn) && dummy_set.insert(ilt[i]).second)
+                        dummy_pool.push_back(ilt[i]);
+                }
+                if (dummy_pool.size() < 4u) {
+                    static const char* const kSafeDummies[] = {"GetCurrentProcessId", "GetLastError",
+                                                               "QueryPerformanceCounter", "GetTickCount64"};
+                    for (size_t i = 0; i < max_thunks && ilt[i] != 0 && dummy_pool.size() < 4u; ++i) {
+                        if (ilt[i] & IMAGE_ORDINAL_FLAG64)
+                            continue;
+                        uint64_t ibn_rva = ilt[i] & 0x7FFFFFFFULL;
+                        if (ibn_rva + 3ULL > buf_sz64)
+                            continue;
+                        const char* fn = reinterpret_cast<const char*>(buf + ibn_rva + 2);
+                        const size_t fn_max = (size_t)(buf_sz64 - (ibn_rva + 2));
+                        if (strnlen(fn, fn_max) == fn_max)
+                            continue;
+                        for (const char* sn : kSafeDummies) {
+                            if (strcmp(fn, sn) == 0 && dummy_set.insert(ilt[i]).second) {
+                                dummy_pool.push_back(ilt[i]);
+                                break;
+                            }
+                        }
                     }
                 }
-                if (dummy_ilt == 0)
-                    dummy_ilt = fallback_dummy_ilt;
-                if (dummy_ilt == 0)
+                if (dummy_pool.empty())
                     continue;
                 for (size_t i = 0; i < max_thunks && ilt[i] != 0 && hidden_iats.size() < 256; ++i) {
                     if (ilt[i] & IMAGE_ORDINAL_FLAG64)
                         continue;
-                    if (ilt[i] == dummy_ilt)
+                    if (dummy_set.count(ilt[i]) != 0u)
                         continue;
                     uint64_t ibn_rva = ilt[i] & 0x7FFFFFFFULL;
                     if (ibn_rva + 3ULL > buf_sz64)
@@ -314,7 +328,7 @@ namespace ent8_stub {
                     uint32_t slot_rva = iat_rva + (uint32_t)(i * sizeof(uint64_t));
                     hidden_iats.push_back({slot_rva, h});
                     memset(buf + ibn_rva, 0, 2 + fn_len);
-                    ilt[i] = dummy_ilt;
+                    ilt[i] = dummy_pool[ent8_rand32() % dummy_pool.size()];
                     if (auto* sec_hdr = pe->section_at_rva(slot_rva)) {
                         mark_section_rw_for_init(sec_hdr, ro_restore_ranges);
                     }

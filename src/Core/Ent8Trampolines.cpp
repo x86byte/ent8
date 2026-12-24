@@ -237,6 +237,54 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                 opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].VirtualAddress = 0;
                 opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG].Size = 0;
             }
+            // Scrub any orphaned CodeView RSDS record left in read-only data sections after DEBUG dir removal.
+            uint64_t rsds_wiped = 0;
+            auto* sh_all = pe->first_section();
+            const int nsec_all = pe->section_count();
+            for (int si = 0; si < nsec_all; ++si) {
+                const uint32_t ch = sh_all[si].Characteristics;
+                if ((ch & IMAGE_SCN_MEM_EXECUTE) != 0u || (ch & IMAGE_SCN_MEM_DISCARDABLE) != 0u)
+                    continue;
+                if (sh_all[si].VirtualAddress < hdr_floor || sh_all[si].SizeOfRawData < 32u)
+                    continue;
+                const uint64_t s_begin = sh_all[si].VirtualAddress;
+                const uint64_t s_end = min<uint64_t>(bsz, s_begin + sh_all[si].SizeOfRawData);
+                for (uint64_t p = s_begin; p + 30u <= s_end; ++p) {
+                    if (buf[p] != 'R' || buf[p + 1] != 'S' || buf[p + 2] != 'D' || buf[p + 3] != 'S')
+                        continue;
+                    uint32_t age = 0;
+                    memcpy(&age, buf + p + 20u, sizeof(age));
+                    if (age == 0u || age >= 0x01000000u)
+                        continue;
+                    const uint64_t str_off = p + 24u;
+                    const size_t max_len = static_cast<size_t>(min<uint64_t>(260u, s_end - str_off));
+                    size_t slen = 0u;
+                    bool ok_str = true;
+                    while (slen < max_len && buf[str_off + slen] != 0u) {
+                        const uint8_t c = buf[str_off + slen];
+                        if (c < 0x20u || c > 0x7Eu) {
+                            ok_str = false;
+                            break;
+                        }
+                        ++slen;
+                    }
+                    if (!ok_str || slen < 5u || slen >= max_len)
+                        continue;
+                    const char* ext = reinterpret_cast<const char*>(buf + str_off + slen - 4u);
+                    const bool is_pdb = ((ext[0] == '.') && (ext[1] == 'p' || ext[1] == 'P') &&
+                                         (ext[2] == 'd' || ext[2] == 'D') && (ext[3] == 'b' || ext[3] == 'B'));
+                    if (!is_pdb)
+                        continue;
+                    const uint64_t rec_len = 24u + slen + 1u;
+                    if (!overlaps_other_dir(p, p + rec_len)) {
+                        memset(buf + p, 0, static_cast<size_t>(rec_len));
+                        rsds_wiped += rec_len;
+                        p += rec_len - 1u;
+                    }
+                }
+            }
+            if (rsds_wiped > 0)
+                dbg_log("[dbg] Scrubbed orphaned CodeView RSDS bytes: %llu\n", (unsigned long long)rsds_wiped);
             summary_.cet_preserved = preserved_cet;
         }
         summary_.cfg_preserved = preserve_cfg;

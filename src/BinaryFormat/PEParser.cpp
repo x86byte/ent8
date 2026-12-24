@@ -355,12 +355,20 @@ bool PeFile::is_already_protected() const {
     const uint64_t seal_off = static_cast<uint64_t>(keys_sec.VirtualAddress) + PE_NDATA_SEAL_OFFSET;
     if (seal_off + 32u > buf_.size())
         return false;
-    uint32_t salt = 0, stub_rva = 0, stub_len = 0, cookie = 0, win_cnt = 0;
+    uint32_t salt = 0, raw_stub_rva = 0, raw_stub_len = 0, cookie = 0, win_cnt = 0;
     memcpy(&salt, buf_.data() + seal_off + 0u, 4);
-    memcpy(&stub_rva, buf_.data() + seal_off + 4u, 4);
-    memcpy(&stub_len, buf_.data() + seal_off + 8u, 4);
+    memcpy(&raw_stub_rva, buf_.data() + seal_off + 4u, 4);
+    memcpy(&raw_stub_len, buf_.data() + seal_off + 8u, 4);
     memcpy(&cookie, buf_.data() + seal_off + 16u, 4);
     memcpy(&win_cnt, buf_.data() + seal_off + 20u, 4);
+    uint32_t stub_rva = raw_stub_rva ^ (salt ^ ENT8_SEAL_DOM_STUB_RVA);
+    uint32_t stub_len = raw_stub_len ^ (salt ^ ENT8_SEAL_DOM_STUB_LEN);
+    // Support legacy binaries written before stub_rva/stub_len were masked by session_salt.
+    if (!(stub_rva >= stub_sec.VirtualAddress && stub_rva < stub_sec.VirtualAddress + 8192u && stub_len > 0u &&
+          stub_len <= 8192u)) {
+        stub_rva = raw_stub_rva;
+        stub_len = raw_stub_len;
+    }
     uint32_t ext_win_cnt = 0;
     memcpy(&ext_win_cnt, buf_.data() + static_cast<uint64_t>(keys_sec.VirtualAddress) + PE_NDATA_EXT_SEAL_OFF, 4);
     const uint32_t unmasked = cookie ^ salt;

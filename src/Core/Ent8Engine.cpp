@@ -762,6 +762,35 @@ bool obfuscator::index_reloc_refs() {
     const uint64_t text_end =
         txt ? (fb + min<uint64_t>(buf_sz64, (uint64_t)txt->VirtualAddress + txt->Misc.VirtualSize)) : 0ULL;
 
+    // Build sorted [offset, offset + size) spans so Pass A can recognize standalone MSVC
+    // incremental-link thunks (0xE9 rel32) outside every PDB/fallback function body.
+    vector<pair<uint32_t, uint32_t>> fn_spans;
+    fn_spans.reserve(functions.size());
+    for (const auto& f : functions) {
+        if (f.size > 0u)
+            fn_spans.emplace_back(f.offset, f.offset + f.size);
+    }
+    sort(fn_spans.begin(), fn_spans.end());
+    auto is_standalone_ilt_thunk = [&](const function_t& caller, const pre_insn_t& pi, uint32_t tgt_rva) -> bool {
+        if (!txt || pi.rel_size != 32 || (uint64_t)tgt_rva + 5u > buf_sz64)
+            return false;
+        const uint8_t* raw = pe->buffer()->data();
+        const uint64_t call_rva = (uint64_t)txt->VirtualAddress + caller.offset + pi.off_in_fn;
+        if (call_rva + 5u > buf_sz64)
+            return false;
+        const uint8_t op = raw[call_rva];
+        if (op != 0xE8u && op != 0xE9u)
+            return false;
+        if (raw[tgt_rva] != 0xE9u)
+            return false;
+        const uint32_t tgt_off = tgt_rva - txt->VirtualAddress;
+        auto it = upper_bound(fn_spans.begin(), fn_spans.end(), tgt_off,
+                              [](uint32_t v, const pair<uint32_t, uint32_t>& sp) { return v < sp.first; });
+        if (it != fn_spans.begin() && (it - 1)->second > tgt_off)
+            return false;
+        return true;
+    };
+
     // Pass A: detect functions with unresolved in-section branches (e.g. jump
     // tables, mid-instruction offsets, or unmapped helpers in .text) so their
     // original .text body stays intact and reachable.
@@ -774,14 +803,16 @@ bool obfuscator::index_reloc_refs() {
             if ((pi.flags & 8u) != 0 || pi.location_of_data == 0)
                 continue;
             bool in_va_table = false;
+            uint32_t tgt_rva = 0u;
             if (pi.location_of_data >= fb && (pi.location_of_data - fb) < buf_sz64) {
-                const uint32_t tgt_rva = (uint32_t)(pi.location_of_data - fb);
+                tgt_rva = (uint32_t)(pi.location_of_data - fb);
                 auto it = lower_bound(va_table.begin(), va_table.end(), tgt_rva,
                                       [](const va_entry_t& e, uint32_t r) { return e.rva < r; });
                 in_va_table = (it != va_table.end() && it->rva == tgt_rva);
             }
             if (!in_va_table) {
-                if (txt && pi.location_of_data >= text_begin && pi.location_of_data < text_end) {
+                if (txt && pi.location_of_data >= text_begin && pi.location_of_data < text_end &&
+                    !is_standalone_ilt_thunk(fn, pi, tgt_rva)) {
                     fn.has_jumptables = true;
                     vector<pre_insn_t>().swap(fn.pre_insns);
                     break;
@@ -2488,7 +2519,9 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     summary_.fns_total = static_cast<uint32_t>(functions.size());
     summary_.fns_protected = static_cast<uint32_t>(cnt_fns_done);
     summary_.fns_flattened = static_cast<uint32_t>(total_stats.cff);
-    summary_.fns_skipped = static_cast<uint32_t>(failed_or_skipped.size());
+    summary_.fns_skipped = (functions.size() > static_cast<size_t>(cnt_fns_done))
+                               ? static_cast<uint32_t>(functions.size() - static_cast<size_t>(cnt_fns_done))
+                               : 0u;
     summary_.loops_obfuscated = static_cast<uint32_t>(total_stats.loop_obf + total_stats.fake_ind);
     summary_.loop_hoisted = static_cast<uint32_t>(total_stats.loop_hoist);
     summary_.enc_strings = last_enc_strings;

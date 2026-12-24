@@ -182,6 +182,8 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
 
     // Require valid seal stub_len in [1..8192] and valid tamper_cookie
     a.mov(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_len)));
+    a.xor_(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.xor_(x86::ecx, (int32_t)kSealDomStubLen);
     a.test(x86::ecx, x86::ecx);
     a.jz(fail_lbl);
     a.cmp(x86::ecx, 8192);
@@ -192,10 +194,21 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
     const uint32_t ci_pick = ent8_rand32() % 3u;
     if (ci_pick == 0u) {
         // Variant A: Full .rsdata entry stub keyed hash verification + PE MZ check
+        // (sample after the first 16 calls so hot CRT helpers like memcmp stay fast).
         asmjit::Label s_loop = a.newLabel();
         a.cmp(x86::word_ptr(x86::r8), 0x5A4D);
         a.jne(fail_lbl);
+        a.mov(x86::eax, 1);
+        a.lock().xadd(x86::dword_ptr(x86::r10, (int32_t)(PE_NDATA_CHK_CTR_OFF - PE_NDATA_SEAL_OFFSET)), x86::eax);
+        asmjit::Label a_run = a.newLabel();
+        a.cmp(x86::eax, 16);
+        a.jb(a_run);
+        a.test(x86::eax, 0x3FF);
+        a.jnz(ok_lbl);
+        a.bind(a_run);
         a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
+        a.xor_(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.xor_(x86::r9d, (int32_t)kSealDomStubRva);
         a.add(x86::r9, x86::r8);
         a.mov(x86::eax, (int32_t)seal_hash_basis_);
         a.xor_(x86::edx, x86::edx);
@@ -216,12 +229,23 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
         a.jne(fail_lbl);
     } else if (ci_pick == 1u) {
         // Variant B: .rsdata 128B prologue keyed hash + multi-window (.text trampolines & periodic .textx) check
+        // (sample after the first 16 calls to avoid multi-KB per-call loops in hot CRT functions).
+        asmjit::Label b_run = a.newLabel();
+        a.mov(x86::eax, 1);
+        a.lock().xadd(x86::dword_ptr(x86::r10, (int32_t)(PE_NDATA_CHK_CTR_OFF - PE_NDATA_SEAL_OFFSET)), x86::eax);
+        a.cmp(x86::eax, 16);
+        a.jb(b_run);
+        a.test(x86::eax, 0x3FF);
+        a.jnz(ok_lbl);
+        a.bind(b_run);
         asmjit::Label h_cap = a.newLabel(), h_loop = a.newLabel();
         a.cmp(x86::ecx, 128);
         a.jbe(h_cap);
         a.mov(x86::ecx, 128);
         a.bind(h_cap);
         a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
+        a.xor_(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.xor_(x86::r9d, (int32_t)kSealDomStubRva);
         a.add(x86::r9, x86::r8);
         a.mov(x86::eax, (int32_t)seal_hash_basis_);
         a.xor_(x86::edx, x86::edx);
@@ -318,14 +342,16 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
         // 16 calls and every 16th call thereafter, and rotate across remaining post-init windows.
         a.mov(x86::eax, 1);
         a.lock().xadd(x86::dword_ptr(x86::r10, (int32_t)(PE_NDATA_CHK_CTR_OFF - PE_NDATA_SEAL_OFFSET)), x86::eax);
+        asmjit::Label c_run = a.newLabel();
+        a.cmp(x86::eax, 16);
+        a.jb(c_run);
+        a.test(x86::eax, 0x3FF);
+        a.jnz(ok_lbl);
+        a.bind(c_run);
         a.push(x86::rax); // [rsp] = counter snapshot
         {
             asmjit::Label f6_go = a.newLabel(), f6_lp = a.newLabel(), f6_next = a.newLabel();
             asmjit::Label f6_done = a.newLabel(), f6_skip = a.newLabel(), f6_hash = a.newLabel();
-            a.cmp(x86::eax, 16);
-            a.jb(f6_go);
-            a.test(x86::eax, 0x0F);
-            a.jnz(f6_skip);
             a.bind(f6_go);
             a.push(x86::rcx); // [rsp] = ext_win_count, [rsp+8] = counter snapshot
             a.xor_(x86::edx, x86::edx);
@@ -503,6 +529,8 @@ bool obfuscator::insert_stack_canary(vector<obfuscator::function_t>::iterator& f
     emit_lea_rip_patch(a, ch, x86::r8, rip_patches, fb);
 
     a.mov(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_len)));
+    a.xor_(x86::ecx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.xor_(x86::ecx, (int32_t)kSealDomStubLen);
     a.test(x86::ecx, x86::ecx);
     a.jz(fail_lbl);
 
@@ -557,6 +585,8 @@ bool obfuscator::insert_control_flow_guard(vector<obfuscator::function_t>::itera
     emit_lea_rip_patch(a, ch, x86::r8, rip_patches, fb);
 
     a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_len)));
+    a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.xor_(x86::eax, (int32_t)kSealDomStubLen);
     a.cmp(x86::eax, 64);
     a.jb(fail_lbl);
     a.cmp(x86::eax, 8192);
@@ -572,6 +602,8 @@ bool obfuscator::insert_control_flow_guard(vector<obfuscator::function_t>::itera
 
     // Verify EP stub prologue matches the per-build emitted sequence
     a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
+    a.xor_(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.xor_(x86::r9d, (int32_t)kSealDomStubRva);
     a.add(x86::r9, x86::r8);
     if (stub_prologue_bytes_.size() >= 7u) {
         uint32_t sig0 = 0;
@@ -643,12 +675,16 @@ bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator
 
     // 3. Seal cookie & INT3/hook trap on .rsdata prologue + .text trampolines (flags & 2)
     a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_len)));
+    a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.xor_(x86::eax, (int32_t)kSealDomStubLen);
     a.test(x86::eax, x86::eax);
     a.jz(fail_lbl);
 
     emit_seal_cookie_check(a, x86::r10, fail_lbl, cookie_ok_);
 
     a.mov(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_rva)));
+    a.xor_(x86::r9d, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.xor_(x86::r9d, (int32_t)kSealDomStubRva);
     a.add(x86::r9, x86::r8);
     const uint8_t ep0 = stub_prologue_bytes_.empty() ? 0xE8u : stub_prologue_bytes_[0];
     a.cmp(x86::byte_ptr(x86::r9, 0), (int8_t)ep0);
@@ -719,6 +755,8 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     emit_lea_rip_patch(a, ch, x86::r8, rip_patches, fb);
 
     a.mov(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, stub_len)));
+    a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.xor_(x86::eax, (int32_t)kSealDomStubLen);
     a.test(x86::eax, x86::eax);
     a.jz(fail_lbl);
 

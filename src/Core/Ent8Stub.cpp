@@ -3042,7 +3042,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.mov(x86::ebx, (int32_t)seal_hash_basis_);
         a.lea(x86::rsi, x86::qword_ptr(x86::r11, (int32_t)stub_rva));
         a.xor_(x86::edx, x86::edx);
+        emit_loop_t0_begin();
         a.bind(th_loop);
+        emit_periodic_tf_trap(x86::edx, 0xFFu, x86::rax);
         a.movzx(x86::eax, x86::byte_ptr(x86::rsi, x86::rdx));
         a.xor_(x86::ebx, x86::eax);
         a.imul(x86::ebx, x86::ebx, (int32_t)seal_hash_prime_);
@@ -3050,6 +3052,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.inc(x86::edx);
         a.cmp(x86::edx, (int32_t)tail_hash_off);
         a.jb(th_loop);
+        emit_loop_t0_end();
     }
 
     // Per-build keystream constants for on-disk OepVm code encryption (non-driver images).
@@ -3158,6 +3161,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.mov(x86::rdi, x86::qword_ptr(x86::rsp, 0x30));
             a.mov(x86::rsi, x86::qword_ptr(x86::rsp, 0x78));
             a.mov(x86::r11, x86::qword_ptr(x86::rsp, 0x70));
+            a.lea(x86::r15, x86::qword_ptr(x86::r11, static_cast<int32_t>(ndata_seal_rva)));
             a.mov(x86::r8d, x86::dword_ptr(x86::rsp, 0x60));
             a.xor_(x86::r8d, x86::dword_ptr(x86::rsp, 0x64));
             a.imul(x86::r8d, x86::r8d, static_cast<int32_t>(vm_enc_mul));
@@ -3165,7 +3169,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                                                                            offsetof(Ent8SealHeader, session_salt))));
             a.xor_(x86::r8d, static_cast<int32_t>(vm_enc_add));
             a.xor_(x86::edx, x86::edx);
+            emit_loop_t0_begin();
             a.bind(vm_dec_lp);
+            emit_periodic_tf_trap(x86::edx, 0xFFu, x86::rax);
             a.imul(x86::r8d, x86::r8d, static_cast<int32_t>(vm_ks_mul));
             a.add(x86::r8d, static_cast<int32_t>(vm_ks_add));
             a.rol(x86::r8d, 7);
@@ -3175,11 +3181,14 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.inc(x86::edx);
             a.cmp(x86::edx, static_cast<int32_t>(vm_code_sz));
             a.jb(vm_dec_lp);
+            emit_loop_t0_end();
 
             // Hash decrypted VM engine code [0..vm_code_sz) into r14d (preserved across NtProtectVirtualMemory).
             a.mov(x86::r14d, static_cast<int32_t>(seal_hash_basis_));
             a.xor_(x86::edx, x86::edx);
+            emit_loop_t0_begin();
             a.bind(vmh_lp);
+            emit_periodic_tf_trap(x86::edx, 0xFFu, x86::rax);
             a.movzx(x86::eax, x86::byte_ptr(x86::rdi, x86::rdx));
             a.xor_(x86::r14d, x86::eax);
             a.imul(x86::r14d, x86::r14d, static_cast<int32_t>(seal_hash_prime_));
@@ -3187,6 +3196,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.inc(x86::edx);
             a.cmp(x86::edx, static_cast<int32_t>(vm_code_sz));
             a.jb(vmh_lp);
+            emit_loop_t0_end();
 
             // Flip PAGE_READWRITE -> PAGE_EXECUTE_READ (zero RWX).
             a.mov(x86::r15, x86::qword_ptr(x86::rsp, 0x30));

@@ -1950,14 +1950,15 @@ void Ent8Engine::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                     (fa && (int)fa->blocks.size() > 60) || (!targeted_fn && func->instructions.size() > 1500u);
 
                 const bool has_loop = fa && fa->profile.has_loops;
-                const size_t mb_limit = (config_.profile == ProtectionProfile::Max) ? 400u : 260u;
+                const size_t mb_limit = (config_.profile == ProtectionProfile::Max) ? 1200u : 400u;
 
                 // 1. Multi-block intra-VM CFG lifting on eligible functions before CFF rewrites branches.
                 phase = "vm_multiblock";
                 bool did_vm_mb = false;
                 const bool skip_mb_loop = has_loop && (config_.profile != ProtectionProfile::Max) && !targeted_fn;
                 if (func->has_pass(CodeUnit::kPassMutate) && !budget_light && !hot_fn && !complex_fn && !skip_mb_loop &&
-                    func->instructions.size() < mb_limit && (targeted_fn || OBF_GATE(3))) {
+                    func->instructions.size() < mb_limit &&
+                    (targeted_fn || config_.profile == ProtectionProfile::Max || OBF_GATE(2))) {
                     did_vm_mb = vm_virtualize_multiblock(func);
                     if (did_vm_mb)
                         ++cnt_vm_ops;
@@ -2027,7 +2028,7 @@ void Ent8Engine::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                 if (!complex_fn) {
                     int fn_vm_sites = 0;
                     int fn_loop_vm_sites = 0;
-                    const int fn_vm_cap = targeted_fn ? 64 : 6;
+                    const int fn_vm_cap = (targeted_fn || config_.profile == ProtectionProfile::Max) ? 64 : 16;
                     const int fn_loop_vm_cap =
                         (targeted_fn || config_.profile == ProtectionProfile::Max) ? fn_vm_cap : 2;
                     for (auto ins = func->instructions.begin(); ins != func->instructions.end(); ++ins) {
@@ -2252,7 +2253,8 @@ void Ent8Engine::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                         const bool allow_vm_site = !budget_light && !hot_fn && func->has_pass(CodeUnit::kPassMutate) &&
                                                    !func->is_virtualized && fn_vm_sites < fn_vm_cap &&
                                                    (!is_loop_ins || allow_vm_in_loop);
-                        if (allow_vm_site && OBF_GATE(12)) {
+                        const uint32_t vm_gate = (config_.profile == ProtectionProfile::Max) ? 1u : 6u;
+                        if (allow_vm_site && OBF_GATE(vm_gate)) {
                             if (vm_virtualize_sequence(func, ins)) {
                                 ++cnt_vm_ops;
                                 ++fn_vm_sites;
@@ -2261,9 +2263,9 @@ void Ent8Engine::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                 continue;
                             }
                         }
-                        const uint32_t m_gate = (is_loop_ins && config_.profile != ProtectionProfile::Max)
-                                                    ? ((ii->loop_depth >= 2) ? 8u : 5u)
-                                                    : 2u;
+                        const uint32_t m_gate = (config_.profile == ProtectionProfile::Max)
+                                                    ? 1u
+                                                    : ((is_loop_ins && ii) ? ((ii->loop_depth >= 2) ? 8u : 5u) : 2u);
                         if (func->has_pass(CodeUnit::kPassMutate) && mnem == ZYDIS_MNEMONIC_PUSH &&
                             OBF_GATE(m_gate + 1u)) {
                             if (mangle_push(func, ins)) {

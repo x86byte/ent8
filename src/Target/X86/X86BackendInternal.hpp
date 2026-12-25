@@ -67,6 +67,26 @@ namespace ent8_x86 {
         X86VM_ADD_RI,
         X86VM_SUB_RI,
         X86VM_XOR_RI,
+        X86VM_AND_RI,
+        X86VM_OR_RI,
+        X86VM_CMP_RI,
+        X86VM_TEST_RI,
+        X86VM_IMUL_RR,
+        X86VM_IMUL_RRI,
+        X86VM_SHL_RI8,
+        X86VM_SHR_RI8,
+        X86VM_SAR_RI8,
+        X86VM_ROL_RI8,
+        X86VM_ROR_RI8,
+        X86VM_MOV16_RR,
+        X86VM_ADD16_RR,
+        X86VM_XOR16_RR,
+        X86VM_SHL16_RI8,
+        X86VM_SHR16_RI8,
+        X86VM_MOVZX_R8_R,
+        X86VM_MOVZX_R16_R,
+        X86VM_MOVZX_R8_M,
+        X86VM_LEA_R32,
         X86VM_INC_R,
         X86VM_DEC_R,
         X86VM_NEG_R,
@@ -79,6 +99,15 @@ namespace ent8_x86 {
         X86VM_COUNT
     };
 
+    struct X86VmImmBlind {
+        uint32_t k = 0u;
+        uint32_t mul = 1u;
+        uint32_t mul_inv = 1u;
+        uint32_t add = 0u;
+
+        uint32_t encode(uint32_t v) const { return ((v ^ k) * mul) + add; }
+    };
+
     uint32_t x86_fnv1a_span(const uint8_t* p, size_t n, uint32_t basis, uint32_t prime, uint8_t rot);
     uint32_t x86_fnv1a_cstr(const char* s, uint32_t basis, uint32_t prime, uint8_t rot);
     bool x86_is_printable(uint8_t c);
@@ -86,9 +115,11 @@ namespace ent8_x86 {
     bool x86_is_hideable_dll(const string& dll_name);
     uint16_t x86_expand_jcc_opcode(ZydisMnemonic mn);
     int x86_reg_idx(ZydisRegister r);
+    int x86_reg16_idx(ZydisRegister r);
+    int x86_reg8l_idx(ZydisRegister r);
     asmjit::x86::Gp x86_gp32(int idx);
     bool x86_encode_vm_insn(const X86Insn& ins, const array<uint8_t, X86VM_COUNT>& op_map, const array<uint8_t, 8>& rp,
-                            uint32_t imm_k, vector<uint8_t>& bc, array<bool, X86VM_COUNT>& used);
+                            const X86VmImmBlind& blind, vector<uint8_t>& bc, array<bool, X86VM_COUNT>& used);
     bool emit_x86_vm_sequence(const vector<X86Insn>& insns, size_t lo, size_t hi, vector<uint8_t>& out_bytes,
                               Ent8FastRng& rng);
 

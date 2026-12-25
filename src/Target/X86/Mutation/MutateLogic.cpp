@@ -129,25 +129,20 @@ bool Ent8Engine::mangle_and(vector<CodeUnit>::iterator& func, vector<CodeInsn>::
     uint32_t imm = (uint32_t)op1.imm.value.u;
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t v = ent8_rand32() % 3u;
-    if (v == 1u) {
+    const uint32_t v = ent8_rand32() % 2u;
+    if (v == 0u) {
         a.not_(r0);
         a.or_(r0, (int32_t)~imm);
         a.not_(r0);
     } else {
-        uint32_t extra = ent8_rand32() & ~imm;
-        uint32_t mask1 = imm | extra;
-        if (mask1 == imm)
-            return false;
-        if (v == 0u) {
-            a.and_(r0, (int32_t)mask1);
-            a.and_(r0, (int32_t)imm);
-        } else {
-            uint32_t mask2 = imm | (ent8_rand32() & ~imm);
-            a.and_(r0, (int32_t)mask1);
-            a.and_(r0, (int32_t)mask2);
-            a.and_(r0, (int32_t)imm);
-        }
+        uint32_t inv_imm = ~imm;
+        uint32_t r1 = ent8_rand32();
+        uint32_t m1 = inv_imm & r1;
+        uint32_t m2 = inv_imm & ~r1;
+        a.not_(r0);
+        a.or_(r0, (int32_t)m1);
+        a.or_(r0, (int32_t)m2);
+        a.not_(r0);
     }
 
     return splice_logic_replacement(this, func, ins, ch);

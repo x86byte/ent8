@@ -174,6 +174,44 @@ namespace ent8_x86 {
         }
     }
 
+    int x86_reg16_idx(ZydisRegister r) {
+        switch (r) {
+        case ZYDIS_REGISTER_AX:
+            return 0;
+        case ZYDIS_REGISTER_CX:
+            return 1;
+        case ZYDIS_REGISTER_DX:
+            return 2;
+        case ZYDIS_REGISTER_BX:
+            return 3;
+        case ZYDIS_REGISTER_SP:
+            return 4;
+        case ZYDIS_REGISTER_BP:
+            return 5;
+        case ZYDIS_REGISTER_SI:
+            return 6;
+        case ZYDIS_REGISTER_DI:
+            return 7;
+        default:
+            return -1;
+        }
+    }
+
+    int x86_reg8l_idx(ZydisRegister r) {
+        switch (r) {
+        case ZYDIS_REGISTER_AL:
+            return 0;
+        case ZYDIS_REGISTER_CL:
+            return 1;
+        case ZYDIS_REGISTER_DL:
+            return 2;
+        case ZYDIS_REGISTER_BL:
+            return 3;
+        default:
+            return -1;
+        }
+    }
+
     asmjit::x86::Gp x86_gp32(int idx) {
         static constexpr asmjit::x86::Gp kRegs[8] = {asmjit::x86::eax, asmjit::x86::ecx, asmjit::x86::edx,
                                                      asmjit::x86::ebx, asmjit::x86::esp, asmjit::x86::ebp,
@@ -181,12 +219,56 @@ namespace ent8_x86 {
         return kRegs[idx & 7];
     }
 
+    static bool x86_encode_mem_spec(const ZydisDecodedOperand& mem_op, const array<uint8_t, 8>& rp, uint8_t& base_vr,
+                                    uint8_t& idx_vr, uint8_t& scale_shift, uint32_t& disp32) {
+        if (mem_op.type != ZYDIS_OPERAND_TYPE_MEMORY)
+            return false;
+        const auto& m = mem_op.mem;
+        if (m.base != ZYDIS_REGISTER_NONE) {
+            const int b = x86_reg_idx(m.base);
+            if (b < 0 || b == 4)
+                return false;
+            base_vr = rp[(size_t)b];
+        } else {
+            base_vr = 0xFFu;
+        }
+        if (m.index != ZYDIS_REGISTER_NONE) {
+            const int ix = x86_reg_idx(m.index);
+            if (ix < 0 || ix == 4)
+                return false;
+            idx_vr = rp[(size_t)ix];
+        } else {
+            idx_vr = 0xFFu;
+        }
+        if (base_vr == 0xFFu && idx_vr == 0xFFu)
+            return false;
+        switch (m.scale) {
+        case 0:
+        case 1:
+            scale_shift = 0u;
+            break;
+        case 2:
+            scale_shift = 1u;
+            break;
+        case 4:
+            scale_shift = 2u;
+            break;
+        case 8:
+            scale_shift = 3u;
+            break;
+        default:
+            return false;
+        }
+        disp32 = m.disp.has_displacement ? (uint32_t)(int32_t)m.disp.value : 0u;
+        return true;
+    }
+
     bool x86_encode_vm_insn(const X86Insn& ins, const array<uint8_t, X86VM_COUNT>& op_map, const array<uint8_t, 8>& rp,
-                            uint32_t imm_k, vector<uint8_t>& bc, array<bool, X86VM_COUNT>& used) {
+                            const X86VmImmBlind& blind, vector<uint8_t>& bc, array<bool, X86VM_COUNT>& used) {
         if (ins.is_branch || ins.has_hl_reloc)
             return false;
         auto push32 = [&](uint32_t v) {
-            uint32_t e = v ^ imm_k;
+            uint32_t e = blind.encode(v);
             bc.push_back((uint8_t)e);
             bc.push_back((uint8_t)(e >> 8));
             bc.push_back((uint8_t)(e >> 16));
@@ -199,7 +281,10 @@ namespace ent8_x86 {
         const auto mn = ins.info.mnemonic;
         const auto& op0 = ins.ops[0];
         const auto& op1 = ins.ops[1];
-        if (ins.info.operand_count_visible == 1 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+        const auto& op2 = ins.ops[2];
+        const bool has_seg_ovr = (ins.info.attributes & ZYDIS_ATTRIB_HAS_SEGMENT) != 0;
+
+        if (ins.info.operand_count_visible == 1 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER && op0.size == 32) {
             int r0 = x86_reg_idx(op0.reg.value);
             if (r0 < 0 || r0 == 4)
                 return false;
@@ -216,11 +301,109 @@ namespace ent8_x86 {
             bc.push_back(rp[(size_t)r0]);
             return true;
         }
+        // 3-operand IMUL dst32, src32, imm32 (also covers 2-op imul dst, imm32 in Zydis).
+        if (mn == ZYDIS_MNEMONIC_IMUL && ins.info.operand_count_visible == 3 &&
+            op0.type == ZYDIS_OPERAND_TYPE_REGISTER && op1.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            op2.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op0.size == 32 && op1.size == 32) {
+            const int r0 = x86_reg_idx(op0.reg.value);
+            const int r1 = x86_reg_idx(op1.reg.value);
+            if (r0 < 0 || r0 == 4 || r1 < 0 || r1 == 4)
+                return false;
+            const uint32_t imm = op2.imm.is_signed ? (uint32_t)(int32_t)op2.imm.value.s : (uint32_t)op2.imm.value.u;
+            emit_op(X86VM_IMUL_RRI);
+            bc.push_back(rp[(size_t)r0]);
+            bc.push_back(rp[(size_t)r1]);
+            push32(imm);
+            return true;
+        }
         if (ins.info.operand_count_visible == 2 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+            // 16-bit ALU/shift/mov ops (low 16 bits of 32-bit vreg slot).
+            if (op0.size == 16) {
+                const int r0 = x86_reg16_idx(op0.reg.value);
+                if (r0 < 0 || r0 == 4)
+                    return false;
+                if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op1.size == 16) {
+                    const int r1 = x86_reg16_idx(op1.reg.value);
+                    if (r1 < 0 || r1 == 4)
+                        return false;
+                    if (mn == ZYDIS_MNEMONIC_MOV)
+                        emit_op(X86VM_MOV16_RR);
+                    else if (mn == ZYDIS_MNEMONIC_ADD)
+                        emit_op(X86VM_ADD16_RR);
+                    else if (mn == ZYDIS_MNEMONIC_XOR)
+                        emit_op(X86VM_XOR16_RR);
+                    else
+                        return false;
+                    bc.push_back(rp[(size_t)r0]);
+                    bc.push_back(rp[(size_t)r1]);
+                    return true;
+                }
+                if (op1.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !op1.imm.is_relative) {
+                    if (mn == ZYDIS_MNEMONIC_SHL)
+                        emit_op(X86VM_SHL16_RI8);
+                    else if (mn == ZYDIS_MNEMONIC_SHR)
+                        emit_op(X86VM_SHR16_RI8);
+                    else
+                        return false;
+                    bc.push_back(rp[(size_t)r0]);
+                    bc.push_back((uint8_t)(op1.imm.value.u & 0x1Fu));
+                    return true;
+                }
+                return false;
+            }
+            if (op0.size != 32)
+                return false;
             int r0 = x86_reg_idx(op0.reg.value);
             if (r0 < 0 || r0 == 4)
                 return false;
-            if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+            if (mn == ZYDIS_MNEMONIC_MOVZX) {
+                if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op1.size == 16) {
+                    const int r1 = x86_reg16_idx(op1.reg.value);
+                    if (r1 < 0 || r1 == 4)
+                        return false;
+                    emit_op(X86VM_MOVZX_R16_R);
+                    bc.push_back(rp[(size_t)r0]);
+                    bc.push_back(rp[(size_t)r1]);
+                    return true;
+                }
+                if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op1.size == 8) {
+                    const int r1 = x86_reg8l_idx(op1.reg.value);
+                    if (r1 < 0)
+                        return false;
+                    emit_op(X86VM_MOVZX_R8_R);
+                    bc.push_back(rp[(size_t)r0]);
+                    bc.push_back(rp[(size_t)r1]);
+                    return true;
+                }
+                if (op1.type == ZYDIS_OPERAND_TYPE_MEMORY && op1.size == 8 && !has_seg_ovr) {
+                    uint8_t base_vr = 0xFFu, idx_vr = 0xFFu, sc = 0u;
+                    uint32_t disp = 0u;
+                    if (!x86_encode_mem_spec(op1, rp, base_vr, idx_vr, sc, disp))
+                        return false;
+                    emit_op(X86VM_MOVZX_R8_M);
+                    bc.push_back(rp[(size_t)r0]);
+                    bc.push_back(base_vr);
+                    bc.push_back(idx_vr);
+                    bc.push_back(sc);
+                    push32(disp);
+                    return true;
+                }
+                return false;
+            }
+            if (mn == ZYDIS_MNEMONIC_LEA && op1.type == ZYDIS_OPERAND_TYPE_MEMORY && !has_seg_ovr) {
+                uint8_t base_vr = 0xFFu, idx_vr = 0xFFu, sc = 0u;
+                uint32_t disp = 0u;
+                if (!x86_encode_mem_spec(op1, rp, base_vr, idx_vr, sc, disp))
+                    return false;
+                emit_op(X86VM_LEA_R32);
+                bc.push_back(rp[(size_t)r0]);
+                bc.push_back(base_vr);
+                bc.push_back(idx_vr);
+                bc.push_back(sc);
+                push32(disp);
+                return true;
+            }
+            if (op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op1.size == 32) {
                 int r1 = x86_reg_idx(op1.reg.value);
                 if (r1 < 0 || r1 == 4)
                     return false;
@@ -236,6 +419,8 @@ namespace ent8_x86 {
                     emit_op(X86VM_AND_RR);
                 else if (mn == ZYDIS_MNEMONIC_OR)
                     emit_op(X86VM_OR_RR);
+                else if (mn == ZYDIS_MNEMONIC_IMUL)
+                    emit_op(X86VM_IMUL_RR);
                 else if (mn == ZYDIS_MNEMONIC_CMP)
                     emit_op(X86VM_CMP_RR);
                 else if (mn == ZYDIS_MNEMONIC_TEST)
@@ -248,6 +433,22 @@ namespace ent8_x86 {
             }
             if (op1.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !op1.imm.is_relative) {
                 uint32_t imm = op1.imm.is_signed ? (uint32_t)(int32_t)op1.imm.value.s : (uint32_t)op1.imm.value.u;
+                if (mn == ZYDIS_MNEMONIC_SHL || mn == ZYDIS_MNEMONIC_SHR || mn == ZYDIS_MNEMONIC_SAR ||
+                    mn == ZYDIS_MNEMONIC_ROL || mn == ZYDIS_MNEMONIC_ROR) {
+                    if (mn == ZYDIS_MNEMONIC_SHL)
+                        emit_op(X86VM_SHL_RI8);
+                    else if (mn == ZYDIS_MNEMONIC_SHR)
+                        emit_op(X86VM_SHR_RI8);
+                    else if (mn == ZYDIS_MNEMONIC_SAR)
+                        emit_op(X86VM_SAR_RI8);
+                    else if (mn == ZYDIS_MNEMONIC_ROL)
+                        emit_op(X86VM_ROL_RI8);
+                    else
+                        emit_op(X86VM_ROR_RI8);
+                    bc.push_back(rp[(size_t)r0]);
+                    bc.push_back((uint8_t)(imm & 0x1Fu));
+                    return true;
+                }
                 if (mn == ZYDIS_MNEMONIC_MOV)
                     emit_op(X86VM_MOV_RI);
                 else if (mn == ZYDIS_MNEMONIC_ADD)
@@ -256,7 +457,21 @@ namespace ent8_x86 {
                     emit_op(X86VM_SUB_RI);
                 else if (mn == ZYDIS_MNEMONIC_XOR)
                     emit_op(X86VM_XOR_RI);
-                else
+                else if (mn == ZYDIS_MNEMONIC_AND)
+                    emit_op(X86VM_AND_RI);
+                else if (mn == ZYDIS_MNEMONIC_OR)
+                    emit_op(X86VM_OR_RI);
+                else if (mn == ZYDIS_MNEMONIC_CMP)
+                    emit_op(X86VM_CMP_RI);
+                else if (mn == ZYDIS_MNEMONIC_TEST)
+                    emit_op(X86VM_TEST_RI);
+                else if (mn == ZYDIS_MNEMONIC_IMUL) {
+                    emit_op(X86VM_IMUL_RRI);
+                    bc.push_back(rp[(size_t)r0]);
+                    bc.push_back(rp[(size_t)r0]);
+                    push32(imm);
+                    return true;
+                } else
                     return false;
                 bc.push_back(rp[(size_t)r0]);
                 push32(imm);
@@ -280,7 +495,16 @@ namespace ent8_x86 {
         iota(rp.begin(), rp.end(), 0);
         shuffle(rp.begin(), rp.end(), rng);
 
-        const uint32_t imm_k = rng() | 0x01010101u;
+        X86VmImmBlind blind{};
+        blind.k = rng() | 0x01010101u;
+        blind.mul = rng() | 1u;
+        if (blind.mul == 1u)
+            blind.mul = 0x9E3779B1u;
+        blind.mul_inv = 1u;
+        for (int i = 0; i < 5; ++i)
+            blind.mul_inv *= 2u - blind.mul * blind.mul_inv;
+        blind.add = rng() | 0x01010101u;
+
         const uint8_t key0 = (uint8_t)((rng() & 0xFFu) | 1u);
         const uint8_t salt = (uint8_t)((rng() & 0xFFu) | 0x13u);
         uint8_t mul = (uint8_t)((rng() & 0xFEu) | 1u);
@@ -297,7 +521,7 @@ namespace ent8_x86 {
         vector<uint8_t> plain_bc;
         vector<pair<size_t, uint8_t>> ratchets;
         for (size_t i = lo; i < hi; ++i) {
-            if (!x86_encode_vm_insn(insns[i], op_map, rp, imm_k, plain_bc, used))
+            if (!x86_encode_vm_insn(insns[i], op_map, rp, blind, plain_bc, used))
                 return false;
             if ((rng() % 4u) == 0u) {
                 uint8_t d = (uint8_t)((rng() & 0xFEu) | 1u);
@@ -312,7 +536,7 @@ namespace ent8_x86 {
             }
         }
         plain_bc.push_back(op_map[X86VM_HALT]);
-        if (plain_bc.size() > 240u)
+        if (plain_bc.size() > 480u)
             return false;
 
         vector<uint8_t> enc_bc(plain_bc.size());
@@ -374,7 +598,9 @@ namespace ent8_x86 {
                 a.mov(x::byte_ptr(x::esp, b), x::al);
             }
             a.pop(x::eax);
-            a.xor_(x::eax, (int32_t)imm_k);
+            a.sub(x::eax, (int32_t)blind.add);
+            a.imul(x::eax, x::eax, (int32_t)blind.mul_inv);
+            a.xor_(x::eax, (int32_t)blind.k);
         };
         auto save_vflags = [&]() {
             a.pushfd();
@@ -434,12 +660,30 @@ namespace ent8_x86 {
             } else if (op == X86VM_OR_RR) {
                 a.or_(x::dword_ptr(x::esi, x::ecx, 2), x::eax);
                 save_vflags();
+            } else if (op == X86VM_IMUL_RR) {
+                a.imul(x::eax, x::dword_ptr(x::esi, x::ecx, 2));
+                a.mov(x::dword_ptr(x::esi, x::ecx, 2), x::eax);
+                save_vflags();
             } else if (op == X86VM_CMP_RR) {
                 a.cmp(x::dword_ptr(x::esi, x::ecx, 2), x::eax);
                 save_vflags();
             } else if (op == X86VM_TEST_RR) {
                 a.test(x::dword_ptr(x::esi, x::ecx, 2), x::eax);
                 save_vflags();
+            } else if (op == X86VM_MOV16_RR) {
+                a.mov(x::word_ptr(x::esi, x::ecx, 2), x::ax);
+            } else if (op == X86VM_ADD16_RR) {
+                a.add(x::word_ptr(x::esi, x::ecx, 2), x::ax);
+                save_vflags();
+            } else if (op == X86VM_XOR16_RR) {
+                a.xor_(x::word_ptr(x::esi, x::ecx, 2), x::ax);
+                save_vflags();
+            } else if (op == X86VM_MOVZX_R16_R) {
+                a.movzx(x::eax, x::ax);
+                a.mov(x::dword_ptr(x::esi, x::ecx, 2), x::eax);
+            } else if (op == X86VM_MOVZX_R8_R) {
+                a.movzx(x::eax, x::al);
+                a.mov(x::dword_ptr(x::esi, x::ecx, 2), x::eax);
             }
             a.jmp(loop_lbl);
         };
@@ -449,8 +693,14 @@ namespace ent8_x86 {
         emit_alu_rr(X86VM_XOR_RR);
         emit_alu_rr(X86VM_AND_RR);
         emit_alu_rr(X86VM_OR_RR);
+        emit_alu_rr(X86VM_IMUL_RR);
         emit_alu_rr(X86VM_CMP_RR);
         emit_alu_rr(X86VM_TEST_RR);
+        emit_alu_rr(X86VM_MOV16_RR);
+        emit_alu_rr(X86VM_ADD16_RR);
+        emit_alu_rr(X86VM_XOR16_RR);
+        emit_alu_rr(X86VM_MOVZX_R16_R);
+        emit_alu_rr(X86VM_MOVZX_R8_R);
 
         auto emit_alu_ri = [&](X86VmOp op) {
             if (!used[op])
@@ -472,6 +722,18 @@ namespace ent8_x86 {
             } else if (op == X86VM_XOR_RI) {
                 a.xor_(x::dword_ptr(x::esi, x::ecx, 2), x::eax);
                 save_vflags();
+            } else if (op == X86VM_AND_RI) {
+                a.and_(x::dword_ptr(x::esi, x::ecx, 2), x::eax);
+                save_vflags();
+            } else if (op == X86VM_OR_RI) {
+                a.or_(x::dword_ptr(x::esi, x::ecx, 2), x::eax);
+                save_vflags();
+            } else if (op == X86VM_CMP_RI) {
+                a.cmp(x::dword_ptr(x::esi, x::ecx, 2), x::eax);
+                save_vflags();
+            } else if (op == X86VM_TEST_RI) {
+                a.test(x::dword_ptr(x::esi, x::ecx, 2), x::eax);
+                save_vflags();
             }
             a.jmp(loop_lbl);
         };
@@ -479,6 +741,101 @@ namespace ent8_x86 {
         emit_alu_ri(X86VM_ADD_RI);
         emit_alu_ri(X86VM_SUB_RI);
         emit_alu_ri(X86VM_XOR_RI);
+        emit_alu_ri(X86VM_AND_RI);
+        emit_alu_ri(X86VM_OR_RI);
+        emit_alu_ri(X86VM_CMP_RI);
+        emit_alu_ri(X86VM_TEST_RI);
+
+        if (used[X86VM_IMUL_RRI]) {
+            a.bind(h_lbl[X86VM_IMUL_RRI]);
+            next_byte();
+            a.movzx(x::ebx, x::al);
+            next_byte();
+            a.movzx(x::ecx, x::al);
+            a.push(x::ebx);
+            a.push(x::ecx);
+            read_imm32();
+            a.pop(x::ecx);
+            a.pop(x::ebx);
+            a.imul(x::eax, x::dword_ptr(x::esi, x::ecx, 2));
+            a.mov(x::dword_ptr(x::esi, x::ebx, 2), x::eax);
+            save_vflags();
+            a.jmp(loop_lbl);
+        }
+
+        auto emit_shift_ri8 = [&](X86VmOp op) {
+            if (!used[op])
+                return;
+            a.bind(h_lbl[op]);
+            next_byte();
+            a.movzx(x::ebx, x::al);
+            next_byte();
+            a.movzx(x::ecx, x::al);
+            a.push(x::dword_ptr(x::esi, 32));
+            a.popfd();
+            if (op == X86VM_SHL_RI8)
+                a.shl(x::dword_ptr(x::esi, x::ebx, 2), x::cl);
+            else if (op == X86VM_SHR_RI8)
+                a.shr(x::dword_ptr(x::esi, x::ebx, 2), x::cl);
+            else if (op == X86VM_SAR_RI8)
+                a.sar(x::dword_ptr(x::esi, x::ebx, 2), x::cl);
+            else if (op == X86VM_ROL_RI8)
+                a.rol(x::dword_ptr(x::esi, x::ebx, 2), x::cl);
+            else if (op == X86VM_ROR_RI8)
+                a.ror(x::dword_ptr(x::esi, x::ebx, 2), x::cl);
+            else if (op == X86VM_SHL16_RI8)
+                a.shl(x::word_ptr(x::esi, x::ebx, 2), x::cl);
+            else if (op == X86VM_SHR16_RI8)
+                a.shr(x::word_ptr(x::esi, x::ebx, 2), x::cl);
+            save_vflags();
+            a.jmp(loop_lbl);
+        };
+        emit_shift_ri8(X86VM_SHL_RI8);
+        emit_shift_ri8(X86VM_SHR_RI8);
+        emit_shift_ri8(X86VM_SAR_RI8);
+        emit_shift_ri8(X86VM_ROL_RI8);
+        emit_shift_ri8(X86VM_ROR_RI8);
+        emit_shift_ri8(X86VM_SHL16_RI8);
+        emit_shift_ri8(X86VM_SHR16_RI8);
+
+        auto emit_ea_op = [&](X86VmOp op) {
+            if (!used[op])
+                return;
+            asmjit::Label no_base = a.newLabel(), no_idx = a.newLabel();
+            a.bind(h_lbl[op]);
+            next_byte(); // dst_vr
+            a.push(x::eax);
+            next_byte(); // base_vr
+            a.push(x::eax);
+            next_byte(); // idx_vr
+            a.push(x::eax);
+            next_byte(); // scale_shift
+            a.push(x::eax);
+            read_imm32();  // disp32 -> eax
+            a.pop(x::ecx); // scale_shift
+            a.pop(x::edx); // idx_vr
+            a.pop(x::ebx); // base_vr
+            a.cmp(x::bl, static_cast<uint8_t>(0xFFu));
+            a.je(no_base);
+            a.movzx(x::ebx, x::bl);
+            a.add(x::eax, x::dword_ptr(x::esi, x::ebx, 2));
+            a.bind(no_base);
+            a.cmp(x::dl, static_cast<uint8_t>(0xFFu));
+            a.je(no_idx);
+            a.movzx(x::edx, x::dl);
+            a.mov(x::edx, x::dword_ptr(x::esi, x::edx, 2));
+            a.shl(x::edx, x::cl);
+            a.add(x::eax, x::edx);
+            a.bind(no_idx);
+            a.pop(x::ecx); // dst_vr
+            a.movzx(x::ecx, x::cl);
+            if (op == X86VM_MOVZX_R8_M)
+                a.movzx(x::eax, x::byte_ptr(x::eax));
+            a.mov(x::dword_ptr(x::esi, x::ecx, 2), x::eax);
+            a.jmp(loop_lbl);
+        };
+        emit_ea_op(X86VM_MOVZX_R8_M);
+        emit_ea_op(X86VM_LEA_R32);
 
         auto emit_un = [&](X86VmOp op) {
             if (!used[op])

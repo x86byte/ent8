@@ -6,7 +6,7 @@
 #define MyAppExeName "ent8_gui.exe"
 
 #ifndef StageDir
-  #define StageDir "C:\Users\panji\AppData\Local\Temp\opencode\ent8_dist\app"
+  #define StageDir "dist\app"
 #endif
 
 [Setup]

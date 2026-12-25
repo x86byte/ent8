@@ -1,8 +1,8 @@
 # Protection Features
 
-ent8 applies layered binary-to-binary transforms across control flow, algebraic data representation, opaque predicates, anti-disassembly, and PE layout. Transforms are gated per instruction by `OBF_GATE(n)` and per-function semantic profiles.
+ent8 applies layered binary-to-binary transforms across control flow, loops, entry-point virtualization, bytecode virtualization, string/import hiding, anti-tamper integrity sealing, algebraic data representation, opaque predicates, anti-disassembly, and PE layout. Transforms are gated by `OBF_GATE(n)`, per-function semantic profiles, and the CLI/GUI protection profile (`--profile light|balanced|max`).
 
-## Control Flow
+## Control Flow and Loops
 
 ### Control Flow Flattening (`src/Target/Common/ControlFlow/CtrlFlatten.cpp`)
 
@@ -10,11 +10,19 @@ Splits each function into CFG-aware basic blocks, shuffles their order, and rout
 
 ### Basic Block Shuffling (`src/Target/Common/ControlFlow/BlockShuffle.cpp`)
 
-Reorders independent basic-block chains in physical memory on every run after branch widening, and inserts unreachable valid x64 instruction barriers after unconditional `JMP`/`RET`/`UD2` chain terminators to break linear-sweep and function-boundary heuristics.
+Reorders independent basic-block chains in physical memory on every run after branch widening, and inserts unreachable valid x86/x64 instruction barriers after unconditional `JMP`/`RET`/`UD2` chain terminators to break linear-sweep and function-boundary heuristics.
+
+### Loop Obfuscation (`src/Target/X86/ControlFlow/InjectLoop.cpp`)
+
+Runs a dedicated tiered loop pass when `budget_light` is inactive:
+
+- Preheader hoisting (`obfuscate_loop_preheaders`): places opaque predicates and anti-tamper/integrity guards outside the loop at O(1) cost per loop invocation.
+- Fake induction variables (`insert_fake_induction`): introduces harmless loop-carried dummy state on non-nested loops.
+- Flag-safe loop-body noise (`obfuscate_loop_instr`): emits `MOV`/`LEA`/`BSWAP` transforms on dead registers without touching `RFLAGS` (avoiding `pushfq`/`popfq` stalls in hot loops), with heavier mixing enabled under `--profile max`.
 
 ### Branch Widening (`src/Core/Ent8Engine.cpp`)
 
-Expands short `rel8` jumps to near `rel32` encodings so shuffled blocks can be placed arbitrarily far apart within `.textx`.
+Expands short `rel8` jumps to near `rel32` encodings so shuffled blocks can be placed arbitrarily far apart within the relocated code section (`.ent8<0..9>`).
 
 ## Opaque Predicates
 
@@ -29,15 +37,13 @@ Seeded from live runtime `RSP` rather than foldable constants so static constant
 - Sum of two squares modulo 4: `((x^2 + y^2) & 3) != 3`.
 - 64-bit bitwise-arithmetic identity: `((x | y) - (x ^ y) - (x & y)) == 0`.
 
-### Division, XOR-Chain, Rotate, and Modular-Inverse Predicates (`src/Target/X86/ControlFlow/InjectOpaque.cpp`)
-
-Additional flag-preserving and register-preserving predicate sequences seeded from runtime `RSP`, including guarded `idiv`, canceling XOR/ADD chains, mirrored `ror`/`rol` bijections, and 32-bit odd modular-inverse round-trip checks (`x * m * m_inv == x mod 2^32`), each branching over a `ud2` trap.
+Additional flag-preserving and register-preserving variants include guarded `idiv`, canceling XOR/ADD chains, mirrored `ror`/`rol` bijections, and 32-bit odd modular-inverse round-trip checks (`x * m * m_inv == x mod 2^32`).
 
 ## Algebraic and Data Obfuscation
 
 ### Mixed Boolean-Arithmetic Rewrites (`src/Target/X86/Mutation/MBAObfuscate.cpp`)
 
-Replaces 32-bit and 64-bit register ALU instructions with randomized, algebraically exact MBA identities using stack-saved 64-bit scratch registers and a conservative `RFLAGS` liveness check (mutating only when a subsequent straight-line instruction overwrites flags before any branch or flag read):
+Replaces 32-bit and 64-bit register ALU instructions with randomized, algebraically exact MBA identities using stack-saved scratch registers and conservative `RFLAGS` liveness checks:
 
 - `ADD`: `(x ^ y) + 2*(x & y)`, `(x | y) + (x & y)`, or affine-masked `((x ^ y) + 2*(x & y) + K) - K`.
 - `SUB`: `(x ^ y) - 2*(~x & y)` or `(x & ~y) - (~x & y)`.
@@ -59,49 +65,58 @@ Encodes immediate operands of `mov reg, imm` using randomized invertible bijecti
 - `src/Target/X86/Mutation/MutateLogic.cpp`: splits `xor`/`and`/`or` immediate operands into chained operations under conservative flag liveness checks.
 - `src/Target/X86/Mutation/MutateSub.cpp` and `src/Target/X86/Mutation/MutateAdd.cpp`: rewrites `sub`, `add`, `neg`, `not`, `inc`, and `dec` while preserving `RFLAGS` semantics.
 - `src/Target/X86/Mutation/MutateStack.cpp`: expands `push reg` and `pop reg` using Windows-ABI-safe multi-variant `lea`/`mov` sequences without clobbering `RFLAGS`.
+- `src/Target/X86/Mutation/RegRandomize.cpp`: randomizes temporary register choices across mutation gadgets.
 
-## Static Surface Hiding and Virtualization
+## Static Surface Hiding
 
-### String Encryption at Rest (`src/Core/Ent8Engine.cpp`)
+### String Encryption at Rest (`src/Core/Ent8StubPrep.cpp`, `src/Core/Ent8LazyStr.cpp`, `src/Target/X86/X86Backend.cpp`)
 
-Scans `.rdata` for `LEA [rip + disp32]`-referenced ASCII strings, encrypts them in-place on disk with per-string keys using one of four cipher modes (dual-key ARX stream, 3-round XTEA Feistel keystream, non-XOR affine modular-inverse, or stateful ciphertext-feedback ARX ratchet), and stores the string metadata table in `.ndata` encrypted with a per-build rolling key. The layered entry stub decodes the metadata and decrypts `.rdata` strings in-place at load time before transferring control to the original entry point (or pre-OEP TLS callback).
+On x64 user-mode images, ent8 discovers strings in `.rdata` from `LEA [rip + disp32]` references and sorted `DIR64` relocation pointer targets across `.rdata` and `.data` (both NUL-terminated ASCII and UTF-16LE wide strings, skipping loader/import/LoadConfig directories). On x86 user-mode images, ent8 discovers ASCII and UTF-16LE strings from `HIGHLOW` relocation pointer targets sorted longest-first so interior pointers (such as inlined `memcpy` tails) never shadow the start of a longer string.
 
-Verified static ASCII scan results on protected outputs:
-- `hello.ent8.exe`: `"obfuscated ?"` = `0` hits.
-- `taskmgr_cpp.ent8.exe`: `"cpp_taskmgr ok"` = `0`, `"digest="` = `0`.
-- `taskmgr_rs.ent8.exe`: `"rust_taskmgr ok"` = `0`, `"digest="` = `0`; `"verified unwind test"` = `1` (known gap: un-NUL-terminated merged literal emitted by Rust).
-- `realworld_cpp.ent8.exe`: `"realworld_cpp ok=1"` = `0`, `"combined="` = `0`.
-- `realworld_rs.ent8.exe`: `"realworld_rs ok=1"` = `0`, `"combined="` = `0`.
-- `bench_dll_cpp.ent8.dll` / `bench_dll_rs.ent8.dll`: export directory symbol names (`dll_compute_digest`, `dll_transform_buffer`) remain plaintext as required for `GetProcAddress`.
+Every encrypted string gets independent non-zero per-string keys `(skey0, skey1)` and cycles across **5 cipher modes** (`idx % 5`), parameterized by per-build random `str_rot`, `str_mul`, and odd `aff_mul` (with modular inverse `aff_inv` mod 256):
 
-### Import Obfuscation and PEB API Resolution (`src/Core/Ent8Engine.cpp`)
+- **Mode 0 — Dual-key ARX + odd-multiply stream cipher**: `st = rotl32((k0 + j * 0x9E3779B1) ^ k1, str_rot) * str_mul; st ^= st >> 16; st ^= st >> 8; c[j] = p[j] ^ uint8(st)`.
+- **Mode 1 — 3-round XTEA Feistel block-keystream cipher**: initializes `(v0, v1) = (k0 ^ j * 0x85EBCA6B, k1 + j * 0xC2B2AE35)` with `sum = 0x9E3779B9`, runs 3 XTEA Feistel rounds, folds `v0 ^ v1 ^ (v0 >> 16)`, and XORs the low byte.
+- **Mode 2 — Non-XOR modular-inverse multiplicative affine byte cipher**: computes `k_add` and `k_xor` from mixed `(k0, k1, j)` and encrypts `c[j] = ((p[j] ^ k_xor) + k_add) * aff_mul (mod 256)`; decrypted via `aff_inv`, subtract `k_add`, XOR `k_xor`.
+- **Mode 3 — Stateful ciphertext-feedback ARX ratchet cipher**: evolves `state` using the previous ciphertext byte `c[j]` (`mix = rotl32(state + 0x85EBCA6B + j, 7) * 0xC2B2AE35`, `c[j] = ((p[j] + ks) ^ (state >> 8))`, `state = rotl32(state ^ c[j], 5) + k1`).
+- **Mode 4 — 4-round ARX Feistel sponge with ciphertext feedback and affine layer**: derives per-byte keystream byte `ks` through a 4-round Feistel network on `(s0, s1)`, computes `c[j] = (p[j] ^ ks) * aff_mul (mod 256)`, and ratchets `(s0, s1)` with `c[j]`.
 
-Hides sensitive `KERNEL32.dll` imports in `.idata` by zeroing their `IMAGE_IMPORT_BY_NAME` strings on disk, redirecting their `OriginalFirstThunk` entries to a harmless `KERNEL32.dll` import, and storing the `(iat_rva, api_hash)` table in `.ndata` encrypted with the per-build ARX and odd-multiply rolling key. At load time, the entry stub invokes a position-independent `PEB -> Ldr -> InMemoryOrderModuleList -> kernel32.dll -> IMAGE_EXPORT_DIRECTORY` keyed hash walker to populate the hidden IAT slots dynamically.
+The string descriptor table stored in the key-store section is encrypted with a per-build rolling key (`tbl_mode` selected across 3 variants, key XORed with `real_win_mix`). At runtime, eager strings are decrypted in-place before restoring `.rdata` to `PAGE_READONLY`, and both the string descriptor table and hidden-IAT hash table are zeroed post-init so runtime dumps cannot recover per-string keys, RVAs, or API hashes.
 
-### Code Virtualization (`src/Target/X86/VMEngine/VMVirtualize.cpp`, `src/Core/Ent8Engine.cpp`)
+On x64, `Ent8LazyStr.cpp` additionally supports on-demand lazy `.rdata` decryption into a writable runtime pool and narrow ephemeral call-scoped wiping for references passed directly to a small allowlist of safe APIs (`is_ephemeral_safe_api`). In typical binaries most lazy strings stay pooled rather than ephemeral unless they match that allowlist.
 
-Translates native x64 instruction sequences across **136 virtual opcodes** (including 8/16/32/64-bit loads/stores, sign-extended loads, SIB-indexed loads, immediate memory stores, variable-CL shifts and rotates, `CMOVcc`, `SETcc`, `BT`/`BTS`/`BTR`/`BTC`, `BSF`/`BSR`, 15 fused multi-instruction super-operators such as `CMP+SETcc`, `MOV+ADD/SUB/XOR/SHL`, `ADD/XOR+SHL/ROL`, `INC+CMP`, `LOAD64+ADD`, and `LOAD32+CMP`, runtime-seeded `VM_OPAQUE_GUARD`, and `VM_NESTED_EXEC` for 2-level sandwich nested VM execution `outer -> inner -> outer` with independent inner opcode maps, register permutations, ciphers, dispatch trees, and blinding keys) into randomized per-site 256-slot bytecode with per-site virtual register slot permutation (`reg_perm[16]`), independent per-site 32-bit affine-rotate immediate and displacement blinding layered on top of the stream cipher, 4 dispatch modes (shuffled linear, XOR-masked linear, XOR-masked balanced BST, and affine-hashed balanced BST), 4 bijective stream ciphers (including ciphertext- and plaintext-feedback modes) with mid-stream `VM_KEY_RATCHET` mutation, inline overlapping dispatcher-header and post-trap SP-desync anti-disassembly spans, polymorphic MBA handlers, and accurate `vflags` preservation. On user-mode PE images, `key0` is cryptographically and branchlessly bound to both the live `Ent8SealHeader` state (`tamper_cookie ^ session_salt`, `init_flag`, and `strike`) and `PEB.BeingDebugged` (`gs:[0x60]+2`) so tampering, bypassing initialization, or attaching a debugger yields corrupted bytecode decryption. Targeted critical functions (`main`, `wmain`, `WinMain`, `wWinMain`, `DllMain`, and `ent8_vm_*`-prefixed functions) are virtualized across all eligible sequences without random gating.
+### Import Obfuscation and PEB API Resolution (`src/Core/Ent8StubPrep.cpp`, `src/Core/Ent8Stub.cpp`, `src/Target/X86/X86Backend.cpp`)
 
-## Anti-Tamper and Runtime Integrity
+Hides sensitive `KERNEL32.dll` imports in `.idata` by zeroing their `IMAGE_IMPORT_BY_NAME` strings on disk, redirecting `OriginalFirstThunk` entries to a benign import, and storing `(iat_rva, api_hash)` pairs encrypted under the per-build rolling key. At load time, the stub calls a position-independent `PEB -> Ldr -> InMemoryOrderModuleList -> export directory` keyed hash resolver placed at randomized offset `kResolverOff` (`[7552..7936]` on x64). On Linux host builds, x64 IAT hiding is conservatively skipped because live `GetModuleHandleA` export verification is Windows-only; x86 import hiding remains active.
 
-- **Key-chained `.ndata` seal header (`Ent8SealHeader`)**: Stores `session_salt`, `.rsdata` stub bounds/keyed hashes, `sealed_hdr_hash` (PE header and section layout), and up to 4 sealed reloc-free code windows (`.textx` + `.text` trampolines) whose combined digest (`win_mix`) and metadata digest (`win_meta_digest`) are XORed into the entry-point ciphertext and descriptor table key.
-- **Unarmed on-disk cookie & atomic init guard**: `tamper_cookie` starts poisoned on disk (`ENT8_TAMPER_COOKIE_OK ^ 0x5A3C96C3u ^ session_salt`, i.e., `0x1F04D988` unmasked) with `PE_NDATA_INIT_FLAG_OFF == 0` and `PE_NDATA_STRIKE_OFF == 0`. Only after `.rsdata` verifies anti-debug checks, `hdr_hash`, window metadata (`win_meta_digest`), and window hashes does the atomic `0 -> 2 -> 1` guard decrypt tables, arm `tamper_cookie`, and set `init_flag = 1`.
-- **Pre-OEP TLS callback gate (`src/Core/Ent8Engine.cpp`)**: For user-mode PE images with active `IMAGE_DIRECTORY_ENTRY_TLS` callbacks (e.g., Rust EXEs/DLLs), `AddressOfCallBacks[0]` is routed through a position-independent `.rsdata` thunk sharing the same verification and arming path before invoking the original callback.
-- **Inline runtime guards (`src/Target/X86/AntiAnalysis/JunkFragments.cpp`)**: `emit_seal_cookie_check` requires `init_flag == 1 && strike == 0 && (tamper_cookie ^ session_salt) == ENT8_TAMPER_COOKIE_OK` across `inject_code_integrity_check`, `insert_stack_canary`, `insert_control_flow_guard`, `insert_anti_patch_trap`, and `insert_data_corruption_trap`. Protected user-mode functions are guaranteed at least one non-loop inline guard (`need_fn_guard`). Violations zero `tamper_cookie`, increment `strike`, and terminate via `__fastfail` (`int 0x29`), `ud2`, or null dereference.
-- **Verified resistance**: 66/66 live tamper tests blocked across C++, Rust, `cmd.exe`, and DLL targets (stub/window byte flips, PE section/import-dir header edits, window-count downgrade, shrink-and-resign metadata spoofing, salt flips, OEP/TLS bypass, `init_flag` spoofing, and hidden OEP slot corruption), plus live `DEBUG_ONLY_THIS_PROCESS` and `Dr0` hardware-breakpoint traps.
+## Virtualization
 
-## Anti-Disassembly and Anti-Analysis
+### Entry-Point OEP VM (`include/ent8/Core/OEPVM.hpp`, `OEPVMEmitX64.hpp`, `OEPVMEmitX86.hpp`)
 
-- `src/Target/X86/AntiAnalysis/AntiDisasm.cpp`: emits atomic, flag-neutral and stack-neutral recursive-descent anti-disassembly gadgets, including complementary conditional-branch overlapping-instruction desyncs (`jcc`/`jncc` over rogue `0xE8`, `0xE9`, `0x68`, `0x48 0xB8`, `0x0F 0x84`, `0xFF 0x25`, `0x81 0xEC`, and `0xC2 0x10` prefixes), dual-stage nested desync pyramids, mid-instruction overlapping jumps, fake stack-frame corruption traps to break decompiler stack-pointer analysis, fake call/IAT desyncs, and multi-byte segment-prefixed NOPs.
-- `src/Target/X86/AntiAnalysis/AntiAnalysis.cpp`: injects diversified register-confusion chains, polymorphic filler, and fake call-graph stubs using dead registers.
-- `src/Target/X86/Mutation/InstrInterleave.cpp`: interleaves 5 randomized flag- and value-preserving bijective round-trips before `mov` instructions using `PolyFrameState` (excluding `RSP`).
-- `src/Target/X86/AntiAnalysis/JunkFragments.cpp` and `src/Target/X86/Mutation/InjectDead.cpp`: injects multi-variant dead-register computations, integrity-check decoys, and serializing fences (`SFENCE`, `LFENCE`, `MFENCE`).
-- `src/Core/Ent8Engine.cpp` (`inject_entry_trampoline` and `emit_textx_pdata`): encodes the original entry point with a multi-round key schedule derived from PE header fields into a scrambled offset in `.ndata`, installs a runtime decryptor stub at `.rsdata+0`, and emits 24 standalone cross-calling decoy x64 functions at the tail of `.textx` with valid `.pdata` `RUNTIME_FUNCTION` entries.
+Protects the Original Entry Point (OEP) using a dedicated **29-opcode** virtual machine on both x64 and x86. The OEP value is never stored in plaintext or as a simple XOR pair: key shares are scattered across randomized slots in the key-store section, bytecode/S-boxes/inverse-S-boxes/256-entry handler table offsets are encrypted and split, and the interpreter tracks an `rdtsc` baseline and checks `win_mix`, `tail_fnv`, and `vm_fnv`. Note that the native interpreter dispatch skeleton itself remains unencrypted in the stub section.
+
+### Function Bytecode VM (`src/Target/X86/VMEngine/`, `src/Target/X86/X86VM.cpp`)
+
+Translates native x64/x86 instruction sequences across **143 `VmOp` opcodes** (excluding `VM_OP_COUNT`), including 8/16/32/64-bit loads/stores, sign-extended and SIB-indexed loads, immediate memory stores, variable-CL shifts/rotates, `CMOVcc`, `SETcc`, `BT`/`BTS`/`BTR`/`BTC`, `BSF`/`BSR`, fused multi-instruction super-operators, runtime-seeded `VM_OPAQUE_GUARD`, and 2-level nested execution (`VM_NESTED_EXEC`) with independent inner opcode maps, register permutations, ciphers, dispatch trees, and blinding keys. Features include per-site 256-slot opcode randomization, `reg_perm[16]` permutation, affine-rotate immediate/displacement blinding, 4 dispatch modes (shuffled linear, XOR-masked linear, XOR-masked balanced BST, affine-hashed balanced BST), 4 bijective stream ciphers with mid-stream `VM_KEY_RATCHET` mutation, inline anti-disassembly spans, polymorphic MBA handlers, and `vflags` preservation. On user-mode images, `key0` is bound to `Ent8SealHeader` state and `PEB.BeingDebugged`. Targeted functions (`main`, `wmain`, `WinMain`, `wWinMain`, `DllMain`, `ent8_vm_*`) are virtualized without random gating.
+
+## Anti-Tamper, Integrity Sealing, and Anti-Debug
+
+- **Encrypted seal header and extended seal table (`Ent8SealHeader`, `ExtSealTable`)**: Stores `session_salt`, stub bounds/keyed hashes, `sealed_hdr_hash`, up to 4 base windows, and up to `12` extended windows (`ENT8_EXT_SEAL_MAX_WINS`). Window metadata fields (`rva`, `len`, `flags`) in both tables are XOR-masked under `kSealDomWinMeta` and authenticated by `win_meta_digest`/`ext_meta_digest`.
+- **Post-decrypt live `.rdata` self-sealing (`flags = 7`)**: Unused `ExtSealTable` slots are filled with the largest reloc-free `.rdata` spans (`>= 64 B`, capped at `4096 B` each). `init_go` computes and writes live post-decrypt `masked_fnv` values before restoring `.rdata` to `PAGE_READONLY` and arming `init_flag = 1`. Variant C deterministically checks both `flags == 6` (`.pdata`/`.xdata`/stub) and `flags == 7` (live `.rdata`).
+- **Full manifests and relocation sealing**: Builds reloc-free manifests covering `.text` trampolines and relocated code (`full_spans`) and immutable `.rdata` (`rd_spans`), plus ASLR-normalized `DIR64` relocation slot verification in `init_go` (skipping loader/ent8-mutated slots such as IAT, Delay-Import, TLS, Bound-Import, and LoadConfig pointers).
+- **Decoy slack filling**: Fills unused key-store slack, `ent80_tail`, resolver tail, stub dead gap, and unused `.pdata` tail in the stub section with PRNG decoy bytes prior to hashing so table boundaries and zero-padded gaps are hidden.
+- **Unarmed cookie, atomic init guard, and TLS gate**: `tamper_cookie` starts poisoned on disk with `init_flag = 0` and `strike = 0`. Only after anti-debug, header, window-metadata, and window-hash checks succeed does the atomic `0 -> 2 -> 1` guard decrypt tables, arm `tamper_cookie`, and set `init_flag = 1`. For active TLS binaries (such as Rust EXEs/DLLs), `AddressOfCallBacks[0]` is routed through a stub thunk sharing the same verification path.
+- **Entry layout randomization and anti-debug**: `stub_entry_off_` is randomized into `[64..688]`, `kResolverOff` into `[7552..7936]`, entry caller register saves are Fisher-Yates shuffled (mirrored at `tls_slow`, reversed on exit), and `PEB.BeingDebugged`/`NtGlobalFlag` check order and scratch register are randomized. Entry anti-debug calls resolve `NtQueryInformationProcess` (classes `7`, `0x1E`, `0x1F`) and `NtGetContextThread(-2)` (`Dr0..Dr3`) by keyed hash alongside `pushfq` TF and `rdtsc` checks. Note that entry anti-debug checks remain concentrated near entry, and a hypervisor/debugger that actively spoofs `pushfq` can mask TF bits.
+- **Inline guards (`src/Target/X86/AntiAnalysis/JunkFragments.cpp`)**: `emit_seal_cookie_check` runs across `inject_code_integrity_check` (50% Variant C, 25% Variant A, 25% Variant B), `insert_stack_canary`, `insert_control_flow_guard`, `insert_anti_patch_trap`, and `insert_data_corruption_trap`. Protected user-mode functions receive at least one non-loop inline guard (`need_fn_guard`) unless `--profile light` is selected. Violations zero `tamper_cookie`, increment `strike`, and terminate cleanly via `__fastfail` (`int 0x29`), `ud2`, or null dereference.
+
+## Anti-Disassembly and Metadata Hardening
+
+- `src/Target/X86/AntiAnalysis/AntiDisasm.cpp`: emits flag- and stack-neutral recursive-descent desyncs (`jcc`/`jncc` over rogue prefixes), nested desync pyramids, mid-instruction overlapping jumps, fake stack-frame traps, fake call/IAT desyncs, and segment-prefixed NOPs.
+- `src/Target/X86/AntiAnalysis/AntiAnalysis.cpp`: injects register-confusion chains, polymorphic filler, and fake call-graph stubs.
+- `src/Target/X86/Mutation/InstrInterleave.cpp` and `InjectDead.cpp`: interleaves bijective round-trips before `mov` instructions and injects dead-register code and `SFENCE`/`LFENCE`/`MFENCE` fences.
+- **Indirect trampolines (`src/Core/Ent8Trampolines.cpp`)**: uses encrypted slot tables (`FF 25` indirect jumps alongside short `E9` stubs for tiny functions) to obscure direct `.text ->` relocated-body mappings and fixes `GuardCFFunctionTable` entries using host-buffer-relative addresses so `/guard:cf` (`CFG`) and `/CETCOMPAT` (`CET`) remain intact when compatible.
+- **PE metadata hygiene (`src/Core/Ent8Stub.cpp`)**: randomizes `TimeDateStamp`, renames `.00cfg` to an `.ent8<0..9>` watermark name, zeroes the Rich header and debug directory (preserving only type-20 CET metadata), strips input Authenticode signatures (warning emitted), and emits 24 cross-calling decoy `.textx` functions with valid `.pdata` entries on x64.
 
 ## System and Kernel Binary Protection
 
-ent8 scales to large PDB-less Windows system binaries (`cmd.exe`) and `IMAGE_SUBSYSTEM_NATIVE` kernel images (`ntoskrnl.exe`, `.sys` drivers) using `.pdata` exception directory fallback discovery and zero-backlog multi-core streaming compaction directly into a dynamically sized `.textx` section.
-
-- Native subsystem safety (`src/Core/Ent8Engine.cpp`): automatically bypasses usermode PEB anti-debug probes, PEB export-table resolvers, and usermode `.idata`/`.rdata` rewriting on `IMAGE_SUBSYSTEM_NATIVE` images while preserving native `.pdata` unwind directories and `SecurityCookie` slots.
-- CFG and relocation hygiene (`src/Core/Ent8Engine.cpp`): neutralizes `.reloc` fixups targeting rewritten `.text` bodies or zeroed LoadConfig CFG/XFG/DVRT slots so relocated images preserve ASLR (`DYNAMIC_BASE` and `HIGH_ENTROPY_VA`) without loader corruption.
-- Compact streaming pipeline (`src/Core/Ent8Engine.cpp`, `src/BinaryFormat/PEParser.cpp`): uses slab-allocated out-of-line decoded instruction storage, zero-alloc polymorphic frame tracking, longest-first parallel scheduling, immediate `.textx` streaming without commit-queue backlogs, and post-patch relocation cleanup to process 13,562+ functions of Windows `ntoskrnl.exe` in ~4.5–5.0 seconds under ~164–178 MB peak working set.
+ent8 scales to large PDB-less Windows system binaries (`cmd.exe`) and `IMAGE_SUBSYSTEM_NATIVE` kernel images (`ntoskrnl.exe`, `.sys` drivers) using `.pdata` exception directory fallback discovery and zero-backlog multi-core streaming compaction. Native subsystem builds automatically bypass user-mode PEB anti-debug probes, PEB export-table resolvers, and user-mode `.idata`/`.rdata` rewriting while preserving `.pdata` unwind directories and `SecurityCookie` slots.

@@ -476,7 +476,6 @@ class obfuscator {
 
     struct ProtectionConfig {
         ProtectionProfile profile = ProtectionProfile::Balanced;
-        bool skip_hot_loops = false;
         vector<string> include_functions;
         vector<string> exclude_functions;
     };
@@ -583,7 +582,7 @@ class obfuscator {
     uint8_t lazy_str_rot_ = 7;
     uint32_t lazy_str_mul_ = 0x01000001u;
     uint8_t lazy_aff_mul_ = 0xB5u;
-    uint8_t lazy_aff_inv_ = 1u;
+    uint8_t lazy_aff_inv_ = 0x9Du;
     vector<LazyStrMeta> lazy_strings_;
     unordered_map<uint32_t, size_t> lazy_site_by_lea_rva_;
     vector<LazyStrSite> lazy_sites_;

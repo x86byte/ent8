@@ -235,7 +235,7 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
     // Cookie/strike/init check runs on every call using only rax and r10.
     emit_seal_cookie_check(a, x86::r10, fail_lbl, cookie_ok_);
 
-    const uint32_t ci_pick = ent8_rand32() % 3u;
+    const uint32_t ci_pick = ent8_rand32() % 4u;
     if (ci_pick == 0u) {
         // Variant A: Full .rsdata entry stub keyed hash verification + PE MZ check
         // (sample after the first 16 calls so hot CRT helpers like memcmp stay fast).

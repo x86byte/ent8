@@ -1077,10 +1077,18 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             const uint32_t avail = sec_stub->SizeOfRawData - 8192u;
             pdata_seal_rva = sec_stub->VirtualAddress + 8192u;
             pdata_seal_len = avail;
-            if (static_cast<uint64_t>(pdata_seal_rva) + pdata_seal_len <= buf_sz64)
+            if (static_cast<uint64_t>(pdata_seal_rva) + pdata_seal_len <= buf_sz64) {
+                // Keep ExtSealTable's flags==6 window (first 4096 B from pdata_seal_rva) untouched.
+                const uint64_t ex_end =
+                    max<uint64_t>(static_cast<uint64_t>(ex_rva) + ex_sz,
+                                  static_cast<uint64_t>(pdata_seal_rva) + min<uint32_t>(pdata_seal_len, 4096u));
+                const uint64_t sec_end = static_cast<uint64_t>(pdata_seal_rva) + pdata_seal_len;
+                if (ex_end > pdata_seal_rva && ex_end < sec_end)
+                    fill_decoy_bytes(static_cast<uint32_t>(ex_end), static_cast<uint32_t>(sec_end - ex_end));
                 pdata_seal_fnv = fnv1a_span(buf + pdata_seal_rva, pdata_seal_len);
-            else
+            } else {
                 pdata_seal_len = 0u;
+            }
         }
     }
 

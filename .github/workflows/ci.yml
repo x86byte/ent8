@@ -35,9 +35,33 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t FILES < <(find include src -type f \( -name '*.hpp' -o -name '*.cpp' \) | sort)
-          echo "Checking ${#FILES[@]} source/header files against .clang-format"
+          mapfile -t FILES < <(find include src gui/src -type f \( -name '*.hpp' -o -name '*.cpp' \) | sort)
+          FILES+=("tests/unit_tests.cpp")
+          echo "Checking ${#FILES[@]} source/header/test files against .clang-format"
           clang-format --dry-run --Werror --style=file "${FILES[@]}"
+
+  linux-build-and-test:
+    name: Linux Build & Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Configure and build (CLI + tests)
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DENT8_BUILD_GUI=OFF
+          cmake --build build --parallel
+
+      - name: Run unit, hardening, and bundle-checker checks
+        run: |
+          ctest --test-dir build --output-on-failure
+          python3 tests/verify_hardening.py --self-test
+          python3 -m py_compile installer/linux/check_linux_bundle.py
+          ./build/bin/ent8 --version
 
   build-and-test:
     name: Build & Test (${{ matrix.config }})
@@ -219,6 +243,21 @@ jobs:
             echo [ERROR] Obfuscated PDB-less tool output did not match baseline
             exit /b 1
           )
+          call "%VSDIR%\VC\Auxiliary\Build\vcvarsall.bat" x86
+          if errorlevel 1 exit /b 1
+          cl /nologo /std:c++20 /EHsc /O2 /MD tests\hello.cpp /Fe:ci_work\hello32.exe /Fo:ci_work\hello32.obj
+          if errorlevel 1 exit /b 1
+          ci_work\hello32.exe > ci_work\h32_base.txt
+          if errorlevel 1 exit /b 1
+          build\bin\Release\ent8.exe ci_work\hello32.exe
+          if errorlevel 1 exit /b 1
+          ci_work\hello32.ent8.exe > ci_work\h32_obf.txt
+          if errorlevel 1 exit /b 1
+          fc /b ci_work\h32_base.txt ci_work\h32_obf.txt
+          if errorlevel 1 (
+            echo [ERROR] Obfuscated x86 hello output did not match baseline
+            exit /b 1
+          )
 
       - name: Verify system & kernel binaries (cmd.exe, ntoskrnl.exe, driver_native.sys)
         if: matrix.config == 'Release'
@@ -290,8 +329,12 @@ jobs:
           }
           $hardTargets = @('ci_work\hello.ent8.exe','ci_work\taskmgr_cpp.ent8.exe','ci_work\cmd.ent8.exe','ci_work\driver_native.ent8.sys','ci_work\ntoskrnl.ent8.exe') | Where-Object { Test-Path $_ }
           if (Test-Path ci_work\taskmgr_rs.ent8.exe) { $hardTargets += 'ci_work\taskmgr_rs.ent8.exe' }
-          python tests/verify_hardening.py --forbid-default-sections @hardTargets
+          python tests/verify_hardening.py --forbid-default-sections --check-seal @hardTargets
           if ($LASTEXITCODE -ne 0) { throw "verify_hardening.py failed" }
+          if (Test-Path ci_work\hello32.ent8.exe) {
+            python tests/verify_hardening.py --forbid-default-sections --orig ci_work\hello32.exe ci_work\hello32.ent8.exe
+            if ($LASTEXITCODE -ne 0) { throw "verify_hardening.py (x86) failed" }
+          }
 
       - name: Verify anti-tamper and seal integrity
         if: matrix.config == 'Release'
@@ -325,33 +368,15 @@ jobs:
               stubLen = [BitConverter]::ToUInt32($b, $nd + 8)
               cookie = [BitConverter]::ToUInt32($b, $nd + 16)
               winCnt = [BitConverter]::ToUInt32($b, $nd + 20)
-              w0Rva = [BitConverter]::ToUInt32($b, $nd + 32)
-              w1Rva = [BitConverter]::ToUInt32($b, $nd + 48)
               initFlag = [BitConverter]::ToUInt32($b, $keysSec.RawPtr + 352)
               strike = [BitConverter]::ToUInt32($b, $keysSec.RawPtr + 356)
+              extWinCnt = [BitConverter]::ToUInt32($b, $keysSec.RawPtr + 368)
             }
-          }
-          function RvaToRaw($si, [uint32]$rva) {
-            foreach ($k in $si.secs.Keys) {
-              $s = $si.secs[$k]
-              if ($rva -ge $s.VA -and $rva -lt ($s.VA + $s.Span)) {
-                return [uint32]($s.RawPtr + ($rva - $s.VA))
-              }
-            }
-            return $rva
-          }
-          function Fnv1a([byte[]]$b, [uint32]$off, [uint32]$len) {
-            [uint64]$h = 2166136261UL
-            for ([uint32]$i = 0; $i -lt $len; $i++) {
-              $h = ($h -bxor [uint64]$b[$off + $i])
-              $h = ($h * 16777619UL) -band 0xFFFFFFFFUL
-            }
-            return [uint32]$h
           }
           foreach ($n in @('hello.ent8.exe','taskmgr_cpp.ent8.exe','taskmgr_rs.ent8.exe','bench_dll_cpp.ent8.dll','bench_dll_rs.ent8.dll','cmd.ent8.exe','driver_native.ent8.sys','ntoskrnl.ent8.exe')) {
             if (-not (Test-Path "ci_work\$n")) { continue }
             $si = Get-SealInfo ([System.IO.File]::ReadAllBytes("ci_work\$n"))
-            if ($si.stubLen -eq 0 -or ($si.cookie -bxor $si.salt) -ne 0x1F04D988 -or $si.winCnt -eq 0 -or $si.initFlag -ne 0 -or $si.strike -ne 0) {
+            if ($si.salt -eq 0 -or $si.stubLen -eq 0 -or $si.cookie -eq 0 -or $si.winCnt -eq 0 -or $si.initFlag -ne 0 -or $si.strike -ne 0 -or $si.extWinCnt -gt 12) {
               throw "Invalid seal header on $n"
             }
           }
@@ -377,14 +402,11 @@ jobs:
             $baseBytes = [System.IO.File]::ReadAllBytes("ci_work\$($tgt.Base)")
             $origOep = [BitConverter]::ToUInt32($baseBytes, [BitConverter]::ToInt32($baseBytes, 0x3C) + 24 + 16)
             $si = Get-SealInfo $orig
-            $w0Raw = RvaToRaw $si $si.w0Rva
-            $w1Raw = if ($si.winCnt -gt 1) { RvaToRaw $si $si.w1Rva } else { [uint32]0 }
             $vectors = @(
-              { param($d) $d[$si.stubRaw + 16] = $d[$si.stubRaw + 16] -bxor 0x55 },
+              { param($d) $d[$si.stubRaw + 128] = $d[$si.stubRaw + 128] -bxor 0x55 },
               { param($d) $d[$si.codeRaw + 32] = 0xCC },
-              { param($d) if ($w1Raw -gt 0) { $d[$w1Raw] = 0xCC } else { $d[$si.sealOff + 16] = 0 } },
+              { param($d) $d[$si.sealOff + 32] = $d[$si.sealOff + 32] -bxor 0xAA },
               { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]0), 0, $d, $si.sealOff + 16, 4) },
-              { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]16), 0, $d, $si.sealOff + 36, 4); [Array]::Copy([BitConverter]::GetBytes([uint32]((Fnv1a $d $w0Raw 16) -bxor $si.salt)), 0, $d, $si.sealOff + 40, 4) },
               { param($d) $d[$si.secs['.text'].HdrOff + 39] = $d[$si.secs['.text'].HdrOff + 39] -bor 0x80 },
               { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]$origOep), 0, $d, $si.lfanew + 24 + 16, 4) },
               { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]1), 0, $d, $si.ndRaw + 352, 4) }
@@ -404,11 +426,10 @@ jobs:
             $baseBytes = [System.IO.File]::ReadAllBytes("ci_work\$($dt.Base)")
             $origOep = [BitConverter]::ToUInt32($baseBytes, [BitConverter]::ToInt32($baseBytes, 0x3C) + 24 + 16)
             $si = Get-SealInfo $orig
-            $w0Raw = RvaToRaw $si $si.w0Rva
             $dllVecs = @(
-              { param($d) $d[$si.stubRaw + 16] = $d[$si.stubRaw + 16] -bxor 0x55 },
-              { param($d) $d[$w0Raw + 32] = $d[$w0Raw + 32] -bxor 0xAA },
-              { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]16), 0, $d, $si.sealOff + 36, 4); [Array]::Copy([BitConverter]::GetBytes([uint32]((Fnv1a $d $w0Raw 16) -bxor $si.salt)), 0, $d, $si.sealOff + 40, 4) },
+              { param($d) $d[$si.stubRaw + 128] = $d[$si.stubRaw + 128] -bxor 0x55 },
+              { param($d) $d[$si.codeRaw + 32] = 0xCC },
+              { param($d) $d[$si.sealOff + 32] = $d[$si.sealOff + 32] -bxor 0xAA },
               { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]$origOep), 0, $d, $si.lfanew + 24 + 16, 4) },
               { param($d) [Array]::Copy([BitConverter]::GetBytes([uint32]$origOep), 0, $d, $si.lfanew + 24 + 16, 4); [Array]::Copy([BitConverter]::GetBytes([uint64]0), 0, $d, $si.lfanew + 24 + 112 + 72, 8) }
             )

@@ -18,6 +18,7 @@
 #include "ent8/BinaryFormat/PEParser.hpp"
 #include "ent8/Core/Ent8Engine.hpp"
 #include "ent8/Support/Ent8Macros.hpp"
+#include "ent8/Support/PDBParser.hpp"
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -341,13 +342,150 @@ static void test_pe_parser_validation() {
     filesystem::remove_all(tmp_dir, ec);
 }
 
+static void test_malformed_pe_and_pdb() {
+    error_code ec;
+    const filesystem::path tmp_dir = filesystem::temp_directory_path() / "ent8_malformed_test";
+    filesystem::remove_all(tmp_dir, ec);
+    filesystem::create_directories(tmp_dir, ec);
+
+    auto expect_pe_reject = [&](const string& name, const vector<uint8_t>& bytes) {
+        const filesystem::path p = tmp_dir / name;
+        {
+            ofstream ofs(p, ios::binary | ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<streamsize>(bytes.size()));
+        }
+        bool threw = false;
+        try {
+            PeFile pe(p.string());
+            (void)pe;
+        } catch (const exception&) {
+            threw = true;
+        }
+        check(threw, ("PeFile rejects malformed input: " + name).c_str());
+    };
+
+    // Truncated DOS header (< 64 bytes)
+    expect_pe_reject("trunc_dos.exe", vector<uint8_t>{'M', 'Z', 0x90, 0x00});
+
+    // Huge e_lfanew pointing past EOF
+    {
+        vector<uint8_t> b(0x100, 0);
+        b[0] = 'M';
+        b[1] = 'Z';
+        const uint32_t bad_lf = 0x7FFFF000u;
+        memcpy(b.data() + 0x3C, &bad_lf, 4);
+        expect_pe_reject("oob_lfanew.exe", b);
+    }
+
+    // Valid MZ + PE signature, unsupported/corrupt optional header magic
+    {
+        vector<uint8_t> b(0x200, 0);
+        b[0] = 'M';
+        b[1] = 'Z';
+        const uint32_t lf = 0x80u;
+        memcpy(b.data() + 0x3C, &lf, 4);
+        memcpy(b.data() + lf, "PE\0\0", 4);
+        const uint16_t nsec = 1u;
+        const uint16_t opt_sz = 0xF0u;
+        const uint16_t bad_magic = 0x1234u;
+        memcpy(b.data() + lf + 6, &nsec, 2);
+        memcpy(b.data() + lf + 20, &opt_sz, 2);
+        memcpy(b.data() + lf + 24, &bad_magic, 2);
+        expect_pe_reject("bad_opt_magic.exe", b);
+    }
+
+    // Truncated section table (claims 64 sections inside a 512-byte file)
+    {
+        vector<uint8_t> b(0x200, 0);
+        b[0] = 'M';
+        b[1] = 'Z';
+        const uint32_t lf = 0x80u;
+        memcpy(b.data() + 0x3C, &lf, 4);
+        memcpy(b.data() + lf, "PE\0\0", 4);
+        const uint16_t mach = 0x8664u;
+        const uint16_t nsec = 64u;
+        const uint16_t opt_sz = 0xF0u;
+        const uint16_t magic = 0x20Bu;
+        memcpy(b.data() + lf + 4, &mach, 2);
+        memcpy(b.data() + lf + 6, &nsec, 2);
+        memcpy(b.data() + lf + 20, &opt_sz, 2);
+        memcpy(b.data() + lf + 24, &magic, 2);
+        expect_pe_reject("trunc_sec_table.exe", b);
+    }
+
+    // Valid minimal PE32+ paired with corrupt PDB file: PdbReader must not crash.
+    {
+        vector<uint8_t> b(0x400, 0);
+        b[0] = 'M';
+        b[1] = 'Z';
+        const uint32_t lf = 0x80u;
+        memcpy(b.data() + 0x3C, &lf, 4);
+        memcpy(b.data() + lf, "PE\0\0", 4);
+        const uint16_t mach = 0x8664u;
+        const uint16_t nsec = 1u;
+        const uint16_t opt_sz = 0xF0u;
+        const uint16_t magic = 0x20Bu;
+        const uint32_t sz_img = 0x1000u;
+        const uint32_t sz_hdr = 0x200u;
+        const uint32_t num_rva = 16u;
+        memcpy(b.data() + lf + 4, &mach, 2);
+        memcpy(b.data() + lf + 6, &nsec, 2);
+        memcpy(b.data() + lf + 20, &opt_sz, 2);
+        memcpy(b.data() + lf + 24, &magic, 2);
+        memcpy(b.data() + lf + 24 + 56, &sz_img, 4);
+        memcpy(b.data() + lf + 24 + 60, &sz_hdr, 4);
+        memcpy(b.data() + lf + 24 + 108, &num_rva, 4);
+        // Debug dir pointing to bogus CodeView RSDS referencing corrupt PDB.
+        const uint32_t dbg_rva = 0x200u;
+        const uint32_t dbg_sz = 28u;
+        memcpy(b.data() + lf + 24 + 112 + 6 * 8, &dbg_rva, 4);
+        memcpy(b.data() + lf + 24 + 112 + 6 * 8 + 4, &dbg_sz, 4);
+        const uint32_t sec_off = lf + 24 + opt_sz;
+        memcpy(b.data() + sec_off, ".text\0\0\0", 8);
+        const uint32_t vsz = 0x200u, va = 0x200u, rsz = 0x200u, rptr = 0x200u, chars = 0x60000020u;
+        memcpy(b.data() + sec_off + 8, &vsz, 4);
+        memcpy(b.data() + sec_off + 12, &va, 4);
+        memcpy(b.data() + sec_off + 16, &rsz, 4);
+        memcpy(b.data() + sec_off + 20, &rptr, 4);
+        memcpy(b.data() + sec_off + 36, &chars, 4);
+        const uint32_t cv_type = 2u, cv_sz = 40u, cv_rva = 0x240u;
+        memcpy(b.data() + 0x200 + 12, &cv_type, 4);
+        memcpy(b.data() + 0x200 + 16, &cv_sz, 4);
+        memcpy(b.data() + 0x200 + 20, &cv_rva, 4);
+        memcpy(b.data() + 0x240, "RSDS", 4);
+        const filesystem::path pdb_p = tmp_dir / "corrupt.pdb";
+        const string pdb_str = pdb_p.string();
+        if (pdb_str.size() < 200u) {
+            memcpy(b.data() + 0x240 + 24, pdb_str.c_str(), min<size_t>(pdb_str.size(), 120u));
+            {
+                ofstream pofs(pdb_p, ios::binary | ios::trunc);
+                vector<uint8_t> junk(256, 0xFFu);
+                pofs.write(reinterpret_cast<const char*>(junk.data()), static_cast<streamsize>(junk.size()));
+            }
+            const filesystem::path exe_p = tmp_dir / "min_corrupt_pdb.exe";
+            {
+                ofstream eofs(exe_p, ios::binary | ios::trunc);
+                eofs.write(reinterpret_cast<const char*>(b.data()), static_cast<streamsize>(b.size()));
+            }
+            try {
+                PeFile pe(exe_p.string());
+                PdbReader pdb(&pe);
+                auto fns = pdb.enumerate_functions();
+                check(!pdb.used_pdb() && fns.empty(), "PdbReader safely ignores corrupt PDB");
+            } catch (const exception&) {
+                check(true, "PeFile/PdbReader safely rejected synthetic minimal PE");
+            }
+        }
+    }
+
+    filesystem::remove_all(tmp_dir, ec);
+}
+
 static void test_real_obfuscator_ciphers() {
     ent8_set_global_seed(0xABCDEF0123456789ULL);
     obfuscator obf(nullptr);
     const uint32_t lengths[] = {1u, 7u, 16u, 33u, 128u};
-    // Modes 0, 1, 3 are independent of affine multiplier state; modes 2 & 4 require
-    // lazy_aff_inv_ initialized from lazy_aff_mul_ (tested by test_string_ciphers above).
-    for (uint8_t mode : {uint8_t{0}, uint8_t{1}, uint8_t{3}}) {
+    for (uint8_t mode = 0; mode < 5u; ++mode) {
         for (uint32_t len : lengths) {
             vector<uint8_t> src(len), enc(len), dec(len);
             for (uint32_t i = 0; i < len; ++i)
@@ -370,6 +508,7 @@ int main() {
     test_dispatch_bijection();
     test_deterministic_rng();
     test_pe_parser_validation();
+    test_malformed_pe_and_pdb();
     test_real_obfuscator_ciphers();
     if (g_failures != 0) {
         fprintf(stderr, "ent8_tests FAILED (%d failure(s))\n", g_failures);

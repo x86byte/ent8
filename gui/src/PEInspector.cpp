@@ -163,12 +163,12 @@ namespace {
             containsAscii(buf, "core\\src\\panicking") || containsAscii(buf, "panic_unwind") ||
             hasSection(rep.sections, ".rustc")) {
             rep.detectedLanguage = "Rust";
-            rep.detectionDetail = "Matched Rust runtime/panic markers";
+            rep.detectionDetail = "Native PE (Rust)";
             return;
         }
         if (containsAscii(buf, "Go buildinf:") || hasSection(rep.sections, ".gopclntab")) {
             rep.detectedLanguage = "Go";
-            rep.detectionDetail = "Matched Go buildinfo/pclntab markers";
+            rep.detectionDetail = "Native PE (Go)";
             return;
         }
         bool hasMingwImport = false;
@@ -184,7 +184,7 @@ namespace {
         if (hasMingwImport || containsAscii(buf, "__mingw_") || containsAscii(buf, "GCC: (") ||
             hasSection(rep.sections, ".eh_frame")) {
             rep.detectedLanguage = "C/C++ (MinGW / GCC)";
-            rep.detectionDetail = "Matched MinGW/GCC runtime or unwind markers";
+            rep.detectionDetail = "Native PE (MinGW/GCC)";
             return;
         }
         if (rep.isNative) {
@@ -195,7 +195,7 @@ namespace {
         if (hasMsvcImport || containsAscii(buf, "__CxxFrameHandler") || containsAscii(buf, "__GSHandlerCheck") ||
             containsAscii(buf, "VCRUNTIME")) {
             rep.detectedLanguage = "C/C++ (MSVC)";
-            rep.detectionDetail = "Matched MSVC CRT or SEH/C++ runtime markers";
+            rep.detectionDetail = "Native PE (MSVC)";
             return;
         }
         rep.detectedLanguage = "Native PE (Unknown)";

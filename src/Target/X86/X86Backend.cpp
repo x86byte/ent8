@@ -319,7 +319,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     unordered_set<size_t> loop_preheaders;
     vector<X86Insn> out_insns;
     unordered_map<int32_t, uint32_t> id_to_off;
-    const bool do_loops = !config_.skip_hot_loops && config_.profile != ProtectionProfile::Light;
+    const bool do_loops = config_.profile != ProtectionProfile::Light;
     const bool max_loops = (config_.profile == ProtectionProfile::Max);
 
     for (size_t fi = 0; fi < xfuncs.size(); ++fi) {
@@ -1073,10 +1073,17 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 (x86_keys_limit > PE_NDATA_TABLES_OFFSET + (uint32_t)hidden_iats.size() * 8u)
                     ? ((x86_keys_limit - PE_NDATA_TABLES_OFFSET - (uint32_t)hidden_iats.size() * 8u) / 16u)
                     : 0u;
-            for (uint32_t rva : hl_ptr_targets) {
-                if (enc_strings.size() >= max_caps)
-                    break;
-                if (rva < rd_s || rva >= rd_e || seen.count(rva))
+
+            // Collect ASCII and UTF-16LE candidates sorted longest-first so interior HIGHLOW pointers
+            // (e.g., inlined memcpy tails) never shadow the start of a longer string.
+            struct StrCand {
+                uint32_t rva;
+                uint32_t blen;
+            };
+
+            vector<StrCand> ascii_cands;
+            for (uint32_t rva : sorted_hl_targets) {
+                if (rva < rd_s || rva >= rd_e)
                     continue;
                 uint32_t len = 0;
                 int alpha = 0;
@@ -1096,6 +1103,20 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                     continue;
                 const uint32_t blen = len + 1u;
                 if (bad_span(rva, rva + blen))
+                    continue;
+                ascii_cands.push_back({rva, blen});
+            }
+            sort(ascii_cands.begin(), ascii_cands.end(), [](const StrCand& a, const StrCand& b) {
+                if (a.blen != b.blen)
+                    return a.blen > b.blen;
+                return a.rva < b.rva;
+            });
+            for (const auto& sc : ascii_cands) {
+                if (enc_strings.size() >= max_caps)
+                    break;
+                const uint32_t rva = sc.rva;
+                const uint32_t blen = sc.blen;
+                if (seen.count(rva))
                     continue;
                 bool clash = false;
                 for (const auto& sp : chosen) {
@@ -1117,9 +1138,8 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 enc_strings.push_back({rva, (blen & 0x00FFFFFFu) | ((uint32_t)cmode << 24), k0, k1});
             }
             // Encrypt .rdata UTF-16LE wide strings referenced by HIGHLOW pointers (all 5 cipher modes).
-            for (uint32_t rva : hl_ptr_targets) {
-                if (enc_strings.size() >= max_caps)
-                    break;
+            vector<StrCand> wide_cands;
+            for (uint32_t rva : sorted_hl_targets) {
                 if (rva < rd_s || rva >= rd_e || (rva & 1u) != 0u || seen.count(rva))
                     continue;
                 uint32_t wlen = 0;
@@ -1143,6 +1163,20 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                     continue;
                 const uint32_t blen = (wlen + 1u) * 2u;
                 if (bad_span(rva, rva + blen))
+                    continue;
+                wide_cands.push_back({rva, blen});
+            }
+            sort(wide_cands.begin(), wide_cands.end(), [](const StrCand& a, const StrCand& b) {
+                if (a.blen != b.blen)
+                    return a.blen > b.blen;
+                return a.rva < b.rva;
+            });
+            for (const auto& sc : wide_cands) {
+                if (enc_strings.size() >= max_caps)
+                    break;
+                const uint32_t rva = sc.rva;
+                const uint32_t blen = sc.blen;
+                if (seen.count(rva))
                     continue;
                 bool clash = false;
                 for (const auto& sp : chosen) {

@@ -1835,7 +1835,6 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
             const bool budget_light =
                 (config_.profile == ProtectionProfile::Light) ||
                 (textx_cap > 0 && approx_consumed.load(memory_order_relaxed) >= (textx_cap * 88u) / 100u);
-            const bool loop_budget = (config_.profile != ProtectionProfile::Max) && config_.skip_hot_loops;
 
             const char* phase = "rehydrate";
             if (!rehydrate_function(*func)) {
@@ -1951,18 +1950,14 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                     (fa && (int)fa->blocks.size() > 60) || (!targeted_fn && func->instructions.size() > 1500u);
 
                 const bool has_loop = fa && fa->profile.has_loops;
-                const bool compact_loop_fn = has_loop && fa && fa->blocks.size() <= 24u &&
-                                             func->instructions.size() <= 200u &&
-                                             config_.profile != ProtectionProfile::Light;
-                const bool skip_heavy_loop_fn = loop_budget && has_loop && !(compact_loop_fn || targeted_fn);
                 const size_t mb_limit = (config_.profile == ProtectionProfile::Max) ? 400u : 260u;
 
                 // 1. Multi-block intra-VM CFG lifting on eligible functions before CFF rewrites branches.
                 phase = "vm_multiblock";
                 bool did_vm_mb = false;
                 const bool skip_mb_loop = has_loop && (config_.profile != ProtectionProfile::Max) && !targeted_fn;
-                if (func->mutateobf && !budget_light && !hot_fn && !complex_fn && !skip_heavy_loop_fn &&
-                    !skip_mb_loop && func->instructions.size() < mb_limit && (targeted_fn || OBF_GATE(3))) {
+                if (func->mutateobf && !budget_light && !hot_fn && !complex_fn && !skip_mb_loop &&
+                    func->instructions.size() < mb_limit && (targeted_fn || OBF_GATE(3))) {
                     did_vm_mb = vm_virtualize_multiblock(func);
                     if (did_vm_mb)
                         ++cnt_vm_ops;
@@ -1970,7 +1965,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
 
                 // 1b. Control-flow flattening runs while instruction slots match FuncAnalysis 1:1.
                 phase = "cff";
-                bool allow_cff = !did_vm_mb && !hot_fn && func->ctfflattening && !budget_light && !skip_heavy_loop_fn &&
+                bool allow_cff = !did_vm_mb && !hot_fn && func->ctfflattening && !budget_light &&
                                  func->instructions.size() < cff_instr_limit &&
                                  (!fa || fa->blocks.size() <= cff_block_limit);
                 if (allow_cff) {
@@ -2021,7 +2016,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
 
                 // 3b. Dedicated loop preheader-hoisting pass (O(1) per loop invocation).
                 phase = "loop_preheaders";
-                if (fa && has_loop && !budget_light && !complex_fn && !loop_budget) {
+                if (fa && has_loop && !budget_light && !complex_fn) {
                     cnt_loop_hoist +=
                         obfuscate_loop_preheaders(func, *fa, buf_base, fn_va_start, is_kernel, func->antidisassembly,
                                                   cnt_opaque, cnt_integrity, cnt_anti_patch);
@@ -2051,13 +2046,12 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                         const bool is_block_head = (ii && ii->block_id >= 0 && ii->block_id < (int)fa->blocks.size() &&
                                                     ii->rva == fa->blocks[ii->block_id].start_rva);
                         const bool is_loop_ins = ii && (ii->is_loop_body || ii->loop_depth >= 1);
-                        const bool in_hot_loop = loop_budget && is_loop_ins;
                         const bool heavy_loop_skip = is_loop_ins && (config_.profile != ProtectionProfile::Max);
                         bool inserted_before = false;
 
-                        // Tiered loop-body pass: always runs on loop bodies when not budget_light or loop_budget.
+                        // Tiered loop-body pass: always runs on loop bodies when not budget_light.
                         if (!budget_light && !cap_heavy && !is_block_head && !fragile_point && is_loop_ins &&
-                            !in_hot_loop && func->mutateobf && ii) {
+                            func->mutateobf && ii) {
                             const bool deep = (ii->loop_depth >= 2);
                             const uint32_t loop_gate =
                                 (config_.profile == ProtectionProfile::Max) ? (deep ? 6u : 3u) : (deep ? 10u : 6u);
@@ -2248,7 +2242,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             ii && ((config_.profile == ProtectionProfile::Max)
                                        ? (ii->loop_depth == 1 && fn_loop_vm_sites < fn_loop_vm_cap)
                                        : (targeted_fn && ii->loop_depth == 1 && fn_loop_vm_sites < fn_loop_vm_cap));
-                        const bool allow_vm_site = !budget_light && !hot_fn && !in_hot_loop && func->mutateobf &&
+                        const bool allow_vm_site = !budget_light && !hot_fn && func->mutateobf &&
                                                    !func->is_virtualized && fn_vm_sites < fn_vm_cap &&
                                                    (!is_loop_ins || allow_vm_in_loop);
                         if (allow_vm_site && OBF_GATE(12)) {

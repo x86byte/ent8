@@ -77,4 +77,4 @@ jobs:
             --suppress=unmatchedSuppression \
             --inline-suppr \
             --error-exitcode=0 \
-            src include
+            src include gui/src

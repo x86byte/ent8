@@ -88,6 +88,8 @@ Thanks also to the maintainers of the open-source libraries powering ent8:
 - [asmjit/asmjit](https://github.com/asmjit/asmjit) for x86/x64 machine code generation.
 - [MolecularMatters/raw_pdb](https://github.com/MolecularMatters/raw_pdb) for PDB symbol parsing.
 
+Special thanks to **Badreddine Zari** ([GitHub](https://github.com/ZariBadr) | [LinkedIn](https://www.linkedin.com/in/badreddine-zari/)) for designing and deploying the [ent8.site](https://ent8.site) website.
+
 ## License
 
 <img width="2048" height="2048" alt="e8_logo" src="https://github.com/user-attachments/assets/a1c68bf8-8ba7-4b87-a9f3-d207e5879e76" />

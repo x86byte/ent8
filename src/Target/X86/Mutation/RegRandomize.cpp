@@ -148,11 +148,11 @@ bool Ent8Engine::randomize_register_usage(vector<Ent8Engine::CodeUnit>::iterator
         if (jit.empty())
             continue;
 
-        int orig_id = ins.op_id;
-        int orig_bid = ins.block_id;
+        int saved_op = ins.op_id;
+        int saved_bid = ins.block_id;
         for (auto& ji : jit)
-            ji.block_id = orig_bid;
-        jit.front().op_id = orig_id;
+            ji.block_id = saved_bid;
+        jit.front().op_id = saved_op;
 
         func_iter->instructions.erase(func_iter->instructions.begin() + idx);
         func_iter->instructions.insert(func_iter->instructions.begin() + idx, make_move_iterator(jit.begin()),

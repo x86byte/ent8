@@ -52,11 +52,11 @@ bool Ent8Engine::mangle_push(vector<CodeUnit>::iterator& func, vector<CodeInsn>:
     if (jit.empty())
         return false;
 
-    int orig_id = ins->op_id;
-    int orig_bid = ins->block_id;
+    int saved_op = ins->op_id;
+    int saved_bid = ins->block_id;
     for (auto& ji : jit)
-        ji.block_id = orig_bid;
-    jit.front().op_id = orig_id;
+        ji.block_id = saved_bid;
+    jit.front().op_id = saved_op;
 
     size_t jsz = jit.size();
     size_t idx = (size_t)(ins - func->instructions.begin());
@@ -100,11 +100,11 @@ bool Ent8Engine::mangle_pop(vector<CodeUnit>::iterator& func, vector<CodeInsn>::
     if (jit.empty())
         return false;
 
-    int orig_id = ins->op_id;
-    int orig_bid = ins->block_id;
+    int saved_op = ins->op_id;
+    int saved_bid = ins->block_id;
     for (auto& ji : jit)
-        ji.block_id = orig_bid;
-    jit.front().op_id = orig_id;
+        ji.block_id = saved_bid;
+    jit.front().op_id = saved_op;
 
     size_t jsz = jit.size();
     size_t idx = (size_t)(ins - func->instructions.begin());

@@ -507,10 +507,10 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 }
             }
         }
-        if (sec_stub->SizeOfRawData > 12288u + 16u) {
-            const uint32_t rp_len = min<uint32_t>(sec_stub->SizeOfRawData - 12288u, 4096u);
-            if (static_cast<uint64_t>(sec_stub->VirtualAddress) + 12288u + rp_len <= buf_sz64)
-                add_ext_window(sec_stub->VirtualAddress + 12288u, rp_len, 6u);
+        if (sec_stub->SizeOfRawData > 16384u + 16u) {
+            const uint32_t rp_len = min<uint32_t>(sec_stub->SizeOfRawData - 16384u, 4096u);
+            if (static_cast<uint64_t>(sec_stub->VirtualAddress) + 16384u + rp_len <= buf_sz64)
+                add_ext_window(sec_stub->VirtualAddress + 16384u, rp_len, 6u);
         }
         // 4. Fill remaining ExtSealTable slots with the largest reloc-free .rdata spans (flags=7),
         // sealed live post-decrypt inside init_go and re-verified at runtime by Variant C.
@@ -943,6 +943,97 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     uint32_t str_tbl_rva = 0, str_cnt = (uint32_t)enc_strings.size();
     memset(buf + ndata_seal_rva, 0, PE_NDATA_TABLES_OFFSET - PE_NDATA_SEAL_OFFSET);
     memcpy(buf + ndata_rva + PE_NDATA_EXT_SEAL_OFF, &ext_seal, sizeof(ext_seal));
+    // Precompute post-antidump scrubbed header hash for runtime insert_data_corruption_trap checks.
+    if (!is_dll_img && opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
+        const uint32_t hdr_cp_len =
+            static_cast<uint32_t>(min<uint64_t>(buf_sz64, max<uint32_t>(opt->SizeOfHeaders, PE_HEADER_CAP)));
+        vector<uint8_t> hdr_cp(buf, buf + hdr_cp_len);
+        const uint32_t lf = static_cast<uint32_t>(pe->dos()->e_lfanew);
+        if (lf > 0x40u && lf <= hdr_cp_len)
+            memset(hdr_cp.data() + 0x40u, 0, lf - 0x40u);
+        if (lf + sizeof(IMAGE_NT_HEADERS64) <= hdr_cp_len) {
+            uint8_t* nt_cp = hdr_cp.data() + lf;
+            memset(nt_cp + 0x08u, 0, 4u); // TimeDateStamp
+            memset(nt_cp + 0x0Cu, 0, 4u); // PointerToSymbolTable
+            memset(nt_cp + 0x10u, 0, 4u); // NumberOfSymbols
+            memset(nt_cp + 0x1Cu, 0, 4u); // SizeOfCode
+            memset(nt_cp + 0x20u, 0, 4u); // SizeOfInitializedData
+            memset(nt_cp + 0x24u, 0, 4u); // SizeOfUninitializedData
+            memset(nt_cp + 0x28u, 0, 4u); // AddressOfEntryPoint
+            memset(nt_cp + 0x2Cu, 0, 4u); // BaseOfCode
+            memset(nt_cp + 0x58u, 0, 4u); // CheckSum
+            memset(nt_cp + 0x80u, 0, 4u); // LoaderFlags
+            auto* fh_cp = reinterpret_cast<PIMAGE_FILE_HEADER>(nt_cp + 4u);
+            auto* opt_cp = reinterpret_cast<PIMAGE_OPTIONAL_HEADER64>(nt_cp + 24u);
+            for (uint32_t di : {static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IMPORT),
+                                static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_BASERELOC),
+                                static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_DEBUG),
+                                static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IAT)}) {
+                if (opt_cp->NumberOfRvaAndSizes > di) {
+                    opt_cp->DataDirectory[di].VirtualAddress = 0u;
+                    opt_cp->DataDirectory[di].Size = 0u;
+                }
+            }
+            const size_t sec_base_off = static_cast<size_t>(lf) + 24u + fh_cp->SizeOfOptionalHeader;
+            const WORD nsec_cp = min<WORD>(fh_cp->NumberOfSections, 96);
+            for (WORD si = 0; si < nsec_cp; ++si) {
+                const size_t s_off = sec_base_off + static_cast<size_t>(si) * sizeof(IMAGE_SECTION_HEADER);
+                if (s_off + sizeof(IMAGE_SECTION_HEADER) <= hdr_cp_len)
+                    memset(hdr_cp.data() + s_off, 0, IMAGE_SIZEOF_SHORT_NAME);
+            }
+            uint32_t post_h = seal_hash_basis_;
+            if (lf >= 4u && lf < PE_HEADER_CAP && lf <= hdr_cp_len) {
+                for (uint32_t di = 0u; di + 4u <= lf; di += 4u) {
+                    uint32_t dw = 0u;
+                    memcpy(&dw, hdr_cp.data() + di, 4u);
+                    mix32_hdr(post_h, dw);
+                }
+            }
+            for (uint32_t no = 0x04u; no + 4u <= 0x88u; no += 4u) {
+                if (no == 0x30u || no == 0x34u || no == 0x50u || no == 0x58u)
+                    continue;
+                uint32_t dw = 0u;
+                memcpy(&dw, nt_cp + no, 4u);
+                mix32_hdr(post_h, dw);
+            }
+            for (uint32_t di = 0u; di < 16u; ++di) {
+                if (di == IMAGE_DIRECTORY_ENTRY_SECURITY)
+                    continue;
+                if (opt_cp->NumberOfRvaAndSizes > di) {
+                    mix32_hdr(post_h, opt_cp->DataDirectory[di].VirtualAddress);
+                    mix32_hdr(post_h, opt_cp->DataDirectory[di].Size);
+                } else {
+                    mix32_hdr(post_h, 0u);
+                    mix32_hdr(post_h, 0u);
+                }
+            }
+            for (WORD si = 0; si < nsec_cp; ++si) {
+                const size_t s_off = sec_base_off + static_cast<size_t>(si) * sizeof(IMAGE_SECTION_HEADER);
+                if (s_off + sizeof(IMAGE_SECTION_HEADER) > hdr_cp_len)
+                    break;
+                IMAGE_SECTION_HEADER shc{};
+                memcpy(&shc, hdr_cp.data() + s_off, sizeof(shc));
+                uint32_t n0 = 0u, n1 = 0u;
+                memcpy(&n0, shc.Name, 4u);
+                memcpy(&n1, shc.Name + 4u, 4u);
+                mix32_hdr(post_h, n0);
+                mix32_hdr(post_h, n1);
+                if (si + 1u < nsec_cp) {
+                    mix32_hdr(post_h, shc.Misc.VirtualSize);
+                    mix32_hdr(post_h, shc.SizeOfRawData);
+                }
+                mix32_hdr(post_h, shc.VirtualAddress);
+                mix32_hdr(post_h, shc.PointerToRawData);
+                mix32_hdr(post_h, shc.PointerToRelocations);
+                mix32_hdr(post_h, shc.PointerToLinenumbers);
+                mix32_hdr(post_h, static_cast<uint32_t>(shc.NumberOfRelocations) |
+                                      (static_cast<uint32_t>(shc.NumberOfLinenumbers) << 16));
+                mix32_hdr(post_h, shc.Characteristics);
+            }
+            const uint32_t post_h_masked = post_h ^ seal_domain_mask(seal_hdr.session_salt, kSealDomHdr);
+            memcpy(buf + ndata_rva + PE_NDATA_POST_HDR_HASH_OFF, &post_h_masked, sizeof(post_h_masked));
+        }
+    }
     uint32_t nd_off = PE_NDATA_TABLES_OFFSET;
     uint32_t nd_limit = (lazy_pool_start_ > 0) ? lazy_pool_start_ : sec_keys->SizeOfRawData;
     if (tramp_table_off_ > 0u && tramp_table_off_ < nd_limit)
@@ -1039,7 +1130,7 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         (stub_entry_off_ > 0u) ? fnv1a_span(buf + sec_stub->VirtualAddress, stub_entry_off_) : 0u;
 
     const uint32_t kResolverOff = 11520u + ((ent8_rand32() % 25u) * 16u);
-    const uint32_t kPackMetaOff = kResolverOff - 64u;
+    const uint32_t kPackMetaOff = 12288u; // dedicated 4 KB data page [12288..16384), wiped post-init
     const uint32_t pack_meta_rva = sec_stub->VirtualAddress + kPackMetaOff;
 
     struct PackMeta {
@@ -1053,10 +1144,17 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         uint32_t ks_add;
         uint32_t ks_rot;
         uint32_t cipher_fnv;
-        uint32_t pad[6];
+        uint32_t text_rva;
+        uint32_t text_enc_len;
+        uint32_t text_virt_len;
+        uint32_t text_salt;
+        uint32_t text_ks_mul;
+        uint32_t text_ks_add;
+        uint32_t text_ks_rot;
+        uint32_t pad[15];
     };
 
-    static_assert(sizeof(PackMeta) == 64u, "PackMeta layout");
+    static_assert(sizeof(PackMeta) == 128u, "PackMeta layout");
     uint32_t resolver_rva_sealed = 0u;
     uint32_t resolver_sz_sealed = 0u;
     uint32_t resolver_fnv_sealed = 0u;
@@ -1090,12 +1188,12 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     uint32_t pdata_seal_rva = 0u;
     uint32_t pdata_seal_len = 0u;
     uint32_t pdata_seal_fnv = 0u;
-    if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION && sec_stub->SizeOfRawData > 12288u) {
+    if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION && sec_stub->SizeOfRawData > 16384u) {
         const uint32_t ex_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
         const uint32_t ex_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
-        if (ex_rva == sec_stub->VirtualAddress + 12296u && ex_sz > 0u) {
-            const uint32_t avail = sec_stub->SizeOfRawData - 12288u;
-            pdata_seal_rva = sec_stub->VirtualAddress + 12288u;
+        if (ex_rva == sec_stub->VirtualAddress + 16392u && ex_sz > 0u) {
+            const uint32_t avail = sec_stub->SizeOfRawData - 16384u;
+            pdata_seal_rva = sec_stub->VirtualAddress + 16384u;
             pdata_seal_len = avail;
             if (static_cast<uint64_t>(pdata_seal_rva) + pdata_seal_len <= buf_sz64) {
                 // Keep ExtSealTable's flags==6 window (first 4096 B from pdata_seal_rva) untouched.
@@ -1207,7 +1305,8 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     bool pack_eligible = (has_nt_find && sec_code_ && fh->NumberOfSections > 0u &&
                           &IMAGE_FIRST_SECTION(nt)[fh->NumberOfSections - 1u] == sec_code_ &&
                           sec_code_->PointerToRawData == sec_code_->VirtualAddress && total_size_used >= 256u &&
-                          (uint64_t)sec_stub->VirtualAddress + kPackMetaOff + sizeof(PackMeta) <= buf_sz64);
+                          (uint64_t)sec_stub->VirtualAddress + kPackMetaOff + 4096u <= buf_sz64 &&
+                          sec_stub->SizeOfRawData >= kPackMetaOff + 4096u);
     if (pack_eligible) {
         const uint32_t sc_begin = sec_code_->VirtualAddress;
         const uint32_t sc_trimmed = PeFile::align_up(total_size_used, pe->section_alignment());
@@ -1227,6 +1326,34 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             const uint32_t dsz = opt->DataDirectory[di].Size;
             if (drva != 0u && dsz != 0u && drva<sc_end&& static_cast<uint64_t>(drva) + dsz> sc_begin) {
                 pack_eligible = false;
+                break;
+            }
+        }
+    }
+    PIMAGE_SECTION_HEADER sec_orig_text = pe->section(".text");
+    bool text_enc_eligible =
+        (pack_eligible && sec_orig_text && sec_orig_text != sec_stub && sec_orig_text != sec_code_ &&
+         sec_orig_text != sec_keys && (sec_orig_text->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u &&
+         sec_orig_text->PointerToRawData == sec_orig_text->VirtualAddress && sec_orig_text->SizeOfRawData >= 64u);
+    if (text_enc_eligible) {
+        const uint32_t tb = sec_orig_text->VirtualAddress;
+        const uint32_t tv = PeFile::align_up(max(sec_orig_text->Misc.VirtualSize, sec_orig_text->SizeOfRawData), 4096u);
+        const uint64_t te = static_cast<uint64_t>(tb) + tv;
+        if (te > buf_sz64 || static_cast<uint64_t>(tb) + sec_orig_text->SizeOfRawData > buf_sz64)
+            text_enc_eligible = false;
+        for (const auto& rr : active_relocs) {
+            if (rr.first < te && rr.second > tb) {
+                text_enc_eligible = false;
+                break;
+            }
+        }
+        for (uint32_t di = 0u; di < min<uint32_t>(opt->NumberOfRvaAndSizes, 16u); ++di) {
+            if (di == IMAGE_DIRECTORY_ENTRY_SECURITY)
+                continue;
+            const uint32_t drva = opt->DataDirectory[di].VirtualAddress;
+            const uint32_t dsz = opt->DataDirectory[di].Size;
+            if (drva != 0u && dsz != 0u && drva<te&& static_cast<uint64_t>(drva) + dsz> tb) {
+                text_enc_eligible = false;
                 break;
             }
         }
@@ -1611,9 +1738,22 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
         a.rol(x86::edx, seal_hash_rot_);
         a.xor_(x86::eax, x86::edx);
-        asmjit::Label hdr_match = a.newLabel();
+        asmjit::Label hdr_match = a.newLabel(), hdr_pre = a.newLabel(), hdr_fail = a.newLabel();
+        a.cmp(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
+        a.jne(hdr_pre);
+        a.cmp(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_ANTIDUMP_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
+        a.jne(hdr_pre);
+        a.cmp(x86::eax,
+              x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_POST_HDR_HASH_OFF - PE_NDATA_SEAL_OFFSET)));
+        a.jne(hdr_fail);
+        // Recover pre-scrub header hash into r12d so re-entrant TLS callbacks keep win_mix intact.
+        a.mov(x86::r12d, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, sealed_hdr_hash))));
+        a.xor_(x86::r12d, x86::edx);
+        a.jmp(hdr_match);
+        a.bind(hdr_pre);
         a.cmp(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, sealed_hdr_hash)));
         a.je(hdr_match);
+        a.bind(hdr_fail);
         a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
         a.ud2();
         a.bind(hdr_match);
@@ -1746,7 +1886,7 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.mov(x86::qword_ptr(x86::rsp, 0x80), x86::rsi);
         a.mov(x86::qword_ptr(x86::rsp, 0x78), x86::rdi);
 
-        // Sanity-check PackMeta bounds before hashing or allocating.
+        // Sanity-check PackMeta bounds (sec_code + optional .text) before hashing or allocating.
         a.mov(x86::eax, x86::dword_ptr(x86::rsi, static_cast<int32_t>(offsetof(PackMeta, unpacked_len))));
         a.mov(x86::ebx, x86::dword_ptr(x86::rsi, static_cast<int32_t>(offsetof(PackMeta, blob_len))));
         a.mov(x86::ecx, x86::dword_ptr(x86::rsi, static_cast<int32_t>(offsetof(PackMeta, raw_len))));
@@ -1765,12 +1905,28 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.ja(pk_bad);
         a.cmp(x86::dword_ptr(x86::rsi, static_cast<int32_t>(offsetof(PackMeta, mode))), 1);
         a.ja(pk_bad);
+        {
+            asmjit::Label pk_t_ok = a.newLabel();
+            a.mov(x86::eax, x86::dword_ptr(x86::rsi, static_cast<int32_t>(offsetof(PackMeta, text_rva))));
+            a.test(x86::eax, x86::eax);
+            a.jz(pk_t_ok);
+            a.mov(x86::eax, x86::dword_ptr(x86::rsi, static_cast<int32_t>(offsetof(PackMeta, text_enc_len))));
+            a.mov(x86::edx, x86::dword_ptr(x86::rsi, static_cast<int32_t>(offsetof(PackMeta, text_virt_len))));
+            a.cmp(x86::eax, 64);
+            a.jb(pk_bad);
+            a.cmp(x86::eax, x86::edx);
+            a.ja(pk_bad);
+            a.bind(pk_t_ok);
+        }
 
-        // Verify keyed hash of PackMeta (excluding cipher_fnv) + full on-disk ciphertext blob [0..raw_len).
+        // Verify keyed hash of full PackMeta page [0..4096) (excluding cipher_fnv),
+        // full on-disk sec_code ciphertext [0..raw_len), and optional encrypted .text [0..text_enc_len).
+        asmjit::Label pk_th_skip = a.newLabel(), pk_th_dw = a.newLabel(), pk_th_b_chk = a.newLabel();
+        asmjit::Label pk_th_b = a.newLabel();
         a.mov(x86::eax, static_cast<int32_t>(seal_hash_basis_));
         a.xor_(x86::ebx, x86::ebx);
         a.bind(pk_h_meta);
-        a.cmp(x86::ebx, 16);
+        a.cmp(x86::ebx, 1024);
         a.jae(pk_h_dw);
         a.cmp(x86::ebx, 9);
         a.je(pk_h_meta_nx);
@@ -1794,7 +1950,7 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jmp(pk_h_dw);
         a.bind(pk_h_b_chk);
         a.test(x86::ecx, x86::ecx);
-        a.jz(pk_h_dn);
+        a.jz(pk_th_skip);
         a.bind(pk_h_b);
         a.movzx(x86::edx, x86::byte_ptr(x86::rdi));
         a.xor_(x86::eax, x86::edx);
@@ -1803,6 +1959,34 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.inc(x86::rdi);
         a.dec(x86::ecx);
         a.jnz(pk_h_b);
+        a.bind(pk_th_skip);
+        a.mov(x86::edx, x86::dword_ptr(x86::rsi, static_cast<int32_t>(offsetof(PackMeta, text_rva))));
+        a.test(x86::edx, x86::edx);
+        a.jz(pk_h_dn);
+        a.mov(x86::rdi, x86::qword_ptr(x86::rsp, 0x60));
+        a.add(x86::rdi, x86::rdx);
+        a.mov(x86::ecx, x86::dword_ptr(x86::rsi, static_cast<int32_t>(offsetof(PackMeta, text_enc_len))));
+        a.bind(pk_th_dw);
+        a.cmp(x86::ecx, 4);
+        a.jb(pk_th_b_chk);
+        a.mov(x86::edx, x86::dword_ptr(x86::rdi));
+        a.xor_(x86::eax, x86::edx);
+        a.imul(x86::eax, x86::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x86::eax, seal_hash_rot_);
+        a.add(x86::rdi, 4);
+        a.sub(x86::ecx, 4);
+        a.jmp(pk_th_dw);
+        a.bind(pk_th_b_chk);
+        a.test(x86::ecx, x86::ecx);
+        a.jz(pk_h_dn);
+        a.bind(pk_th_b);
+        a.movzx(x86::edx, x86::byte_ptr(x86::rdi));
+        a.xor_(x86::eax, x86::edx);
+        a.imul(x86::eax, x86::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x86::eax, seal_hash_rot_);
+        a.inc(x86::rdi);
+        a.dec(x86::ecx);
+        a.jnz(pk_th_b);
         a.bind(pk_h_dn);
         a.cmp(x86::eax, x86::dword_ptr(x86::rsi, static_cast<int32_t>(offsetof(PackMeta, cipher_fnv))));
         a.jne(pk_bad);
@@ -2037,6 +2221,86 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x30));
         a.mov(x86::rcx, -1);
         a.call(x86::qword_ptr(x86::rsp, 0x58));
+
+        // Decrypt original .text in-place (zero RWX) when text_rva != 0.
+        {
+            asmjit::Label td_skip = a.newLabel(), td_dw = a.newLabel(), td_tc = a.newLabel();
+            asmjit::Label td_tl = a.newLabel(), td_dn = a.newLabel();
+            a.mov(x86::r13, x86::qword_ptr(x86::rsp, 0x80));
+            a.mov(x86::eax, x86::dword_ptr(x86::r13, static_cast<int32_t>(offsetof(PackMeta, text_rva))));
+            a.test(x86::eax, x86::eax);
+            a.jz(td_skip);
+            a.mov(x86::r14, x86::qword_ptr(x86::rsp, 0x60));
+            a.add(x86::r14, x86::rax); // r14 = image_base + text_rva
+            a.mov(x86::qword_ptr(x86::rsp, 0x40), x86::r14);
+            a.mov(x86::eax, x86::dword_ptr(x86::r13, static_cast<int32_t>(offsetof(PackMeta, text_virt_len))));
+            a.mov(x86::qword_ptr(x86::rsp, 0x38), x86::rax);
+            a.lea(x86::rax, x86::qword_ptr(x86::rsp, 0x74));
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), x86::rax);
+            a.mov(x86::r9d, 0x04); // PAGE_READWRITE
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x38));
+            a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x40));
+            a.mov(x86::rcx, -1);
+            a.call(x86::qword_ptr(x86::rsp, 0x50));
+            a.test(x86::eax, x86::eax);
+            a.jnz(pk_bad);
+
+            a.mov(x86::r13, x86::qword_ptr(x86::rsp, 0x80));
+            a.mov(x86::r15, x86::qword_ptr(x86::rsp, 0x68));
+            a.mov(x86::eax, x86::dword_ptr(x86::r13, static_cast<int32_t>(offsetof(PackMeta, text_rva))));
+            a.mov(x86::r14, x86::qword_ptr(x86::rsp, 0x60));
+            a.add(x86::r14, x86::rax);
+            a.mov(x86::r8d, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.xor_(x86::r8d, x86::dword_ptr(x86::rsp, 0x70));
+            a.xor_(x86::r8d, x86::dword_ptr(x86::r13, static_cast<int32_t>(offsetof(PackMeta, text_salt))));
+            a.mov(x86::r9d, x86::dword_ptr(x86::r13, static_cast<int32_t>(offsetof(PackMeta, text_ks_mul))));
+            a.mov(x86::r10d, x86::dword_ptr(x86::r13, static_cast<int32_t>(offsetof(PackMeta, text_ks_add))));
+            a.mov(x86::ecx, x86::dword_ptr(x86::r13, static_cast<int32_t>(offsetof(PackMeta, text_ks_rot))));
+            a.mov(x86::edi, x86::dword_ptr(x86::r13, static_cast<int32_t>(offsetof(PackMeta, text_enc_len))));
+            a.xor_(x86::ebx, x86::ebx);
+            a.bind(td_dw);
+            a.mov(x86::eax, x86::ebx);
+            a.add(x86::eax, 4);
+            a.cmp(x86::eax, x86::edi);
+            a.ja(td_tc);
+            a.imul(x86::r8d, x86::r9d);
+            a.add(x86::r8d, x86::r10d);
+            a.rol(x86::r8d, x86::cl);
+            a.xor_(x86::dword_ptr(x86::r14, x86::rbx), x86::r8d);
+            a.add(x86::ebx, 4);
+            a.jmp(td_dw);
+            a.bind(td_tc);
+            a.cmp(x86::ebx, x86::edi);
+            a.jae(td_dn);
+            a.imul(x86::r8d, x86::r9d);
+            a.add(x86::r8d, x86::r10d);
+            a.rol(x86::r8d, x86::cl);
+            a.bind(td_tl);
+            a.xor_(x86::byte_ptr(x86::r14, x86::rbx), x86::r8b);
+            a.shr(x86::r8d, 8);
+            a.inc(x86::ebx);
+            a.cmp(x86::ebx, x86::edi);
+            a.jb(td_tl);
+            a.bind(td_dn);
+
+            a.mov(x86::r13, x86::qword_ptr(x86::rsp, 0x80));
+            a.mov(x86::eax, x86::dword_ptr(x86::r13, static_cast<int32_t>(offsetof(PackMeta, text_rva))));
+            a.mov(x86::r14, x86::qword_ptr(x86::rsp, 0x60));
+            a.add(x86::r14, x86::rax);
+            a.mov(x86::qword_ptr(x86::rsp, 0x40), x86::r14);
+            a.mov(x86::eax, x86::dword_ptr(x86::r13, static_cast<int32_t>(offsetof(PackMeta, text_virt_len))));
+            a.mov(x86::qword_ptr(x86::rsp, 0x38), x86::rax);
+            a.lea(x86::rax, x86::qword_ptr(x86::rsp, 0x74));
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), x86::rax);
+            a.mov(x86::r9d, 0x20); // PAGE_EXECUTE_READ
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x38));
+            a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x40));
+            a.mov(x86::rcx, -1);
+            a.call(x86::qword_ptr(x86::rsp, 0x50));
+            a.test(x86::eax, x86::eax);
+            a.jnz(pk_bad);
+            a.bind(td_skip);
+        }
 
         a.mov(x86::r15, x86::qword_ptr(x86::rsp, 0x68));
         a.mov(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_PACK_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
@@ -3139,6 +3403,80 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.mov(x86::eax, (int32_t)cookie_ok);
         a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
         a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), x86::eax);
+
+        // Post-init anti-dump part A (while init_flag == 2 so concurrent threads wait):
+        // wipe full PackMeta page for both EXEs and DLLs.
+        if (has_nt_find && pack_eligible) {
+            const uint32_t h_nt_prot_ad = keyed_hash_cstr("NtProtectVirtualMemory");
+            a.push(x86::rbx);
+            a.push(x86::rbp);
+            a.push(x86::rsi);
+            a.push(x86::rdi);
+            a.push(x86::r12);
+            a.push(x86::r13);
+            a.push(x86::r14);
+            a.push(x86::r15);
+            a.push(x86::r11);
+            a.mov(x86::r13, x86::rsp);
+            a.and_(x86::rsp, -16);
+            a.sub(x86::rsp, 0x80);
+            a.mov(x86::qword_ptr(x86::rsp, 0x78), x86::r13);
+            a.mov(x86::qword_ptr(x86::rsp, 0x60), x86::r11);
+
+            asmjit::Label pm_wipe_skip = a.newLabel();
+            a.mov(x86::ecx, static_cast<int32_t>(h_nt_prot_ad));
+            a.call(nt_find);
+            a.mov(x86::qword_ptr(x86::rsp, 0x50), x86::rax);
+            a.test(x86::rax, x86::rax);
+            a.jz(pm_wipe_skip);
+
+            a.mov(x86::r11, x86::qword_ptr(x86::rsp, 0x60));
+            a.lea(x86::rax, x86::qword_ptr(x86::r11, static_cast<int32_t>(pack_meta_rva)));
+            a.mov(x86::qword_ptr(x86::rsp, 0x30), x86::rax);
+            a.mov(x86::qword_ptr(x86::rsp, 0x38), 0x1000);
+            a.lea(x86::rax, x86::qword_ptr(x86::rsp, 0x40));
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), x86::rax);
+            a.mov(x86::r9d, 0x04); // PAGE_READWRITE
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x38));
+            a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::rcx, -1);
+            a.call(x86::qword_ptr(x86::rsp, 0x50));
+            a.test(x86::eax, x86::eax);
+            a.jnz(pm_wipe_skip);
+
+            a.cld();
+            a.mov(x86::r11, x86::qword_ptr(x86::rsp, 0x60));
+            a.lea(x86::rdi, x86::qword_ptr(x86::r11, static_cast<int32_t>(pack_meta_rva)));
+            a.mov(x86::ecx, 0x1000);
+            a.xor_(x86::eax, x86::eax);
+            a.rep().stosb();
+
+            a.mov(x86::r11, x86::qword_ptr(x86::rsp, 0x60));
+            a.lea(x86::rax, x86::qword_ptr(x86::r11, static_cast<int32_t>(pack_meta_rva)));
+            a.mov(x86::qword_ptr(x86::rsp, 0x30), x86::rax);
+            a.mov(x86::qword_ptr(x86::rsp, 0x38), 0x1000);
+            a.lea(x86::rax, x86::qword_ptr(x86::rsp, 0x40));
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), x86::rax);
+            a.mov(x86::r9d, 0x02); // PAGE_READONLY
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x38));
+            a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::rcx, -1);
+            a.call(x86::qword_ptr(x86::rsp, 0x50));
+            a.bind(pm_wipe_skip);
+
+            a.mov(x86::rsp, x86::qword_ptr(x86::rsp, 0x78));
+            a.pop(x86::r11);
+            a.pop(x86::r15);
+            a.pop(x86::r14);
+            a.pop(x86::r13);
+            a.pop(x86::r12);
+            a.pop(x86::rdi);
+            a.pop(x86::rsi);
+            a.pop(x86::rbp);
+            a.pop(x86::rbx);
+        }
+
+        a.lea(x86::r15, x86::qword_ptr(x86::r11, (int32_t)ndata_seal_rva));
         a.mov(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
 
         a.bind(init_skip);
@@ -3154,6 +3492,181 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.je(post_ok);
         a.jmp(arm_bad);
         a.bind(post_ok);
+
+        // Post-init anti-dump parts B/C/D (EXEs, run once on real OEP entry after TLS callbacks finish):
+        // hide main thread, inflate PEB->Ldr SizeOfImage / clear EntryPoint, and scrub non-essential PE headers.
+        if (has_nt_find && !is_dll_img) {
+            const uint32_t h_nt_prot_ad = keyed_hash_cstr("NtProtectVirtualMemory");
+            const uint32_t h_nt_sit_ad = keyed_hash_cstr("NtSetInformationThread");
+            const uint32_t ldr_soi_delta = (0x20u + (ent8_rand32() % 0x51u)) * 0x00100000u; // 32..112 MB
+            const uint32_t hdr_prot_sz = PeFile::align_up(max<uint32_t>(opt->SizeOfHeaders, 0x1000u), 0x1000u);
+            asmjit::Label ad_bcd_skip = a.newLabel();
+            if (has_tls) {
+                a.cmp(x86::dword_ptr(x86::rsp, 0), 0);
+                a.jne(ad_bcd_skip);
+            }
+            a.cmp(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_ANTIDUMP_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 0);
+            a.jne(ad_bcd_skip);
+
+            a.push(x86::rbx);
+            a.push(x86::rbp);
+            a.push(x86::rsi);
+            a.push(x86::rdi);
+            a.push(x86::r12);
+            a.push(x86::r13);
+            a.push(x86::r14);
+            a.push(x86::r15);
+            a.push(x86::r11);
+            a.mov(x86::r13, x86::rsp);
+            a.and_(x86::rsp, -16);
+            a.sub(x86::rsp, 0x80);
+            a.mov(x86::qword_ptr(x86::rsp, 0x78), x86::r13);
+            a.mov(x86::qword_ptr(x86::rsp, 0x60), x86::r11);
+            a.mov(x86::qword_ptr(x86::rsp, 0x68), x86::r15);
+
+            // B: Hide main thread from debuggers (NtSetInformationThread(ThreadHideFromDebugger=0x11)).
+            asmjit::Label sit_skip = a.newLabel();
+            a.mov(x86::ecx, static_cast<int32_t>(h_nt_sit_ad));
+            a.call(nt_find);
+            a.test(x86::rax, x86::rax);
+            a.jz(sit_skip);
+            a.xor_(x86::r9d, x86::r9d);
+            a.xor_(x86::r8d, x86::r8d);
+            a.mov(x86::edx, 0x11);
+            a.mov(x86::rcx, -2);
+            a.call(x86::rax);
+            a.bind(sit_skip);
+
+            // C: Inflate LDR_DATA_TABLE_ENTRY.SizeOfImage and clear EntryPoint in PEB->Ldr.
+            {
+                asmjit::Label ldr_lp = a.newLabel(), ldr_nx = a.newLabel(), ldr_dn = a.newLabel();
+                asmjit::x86::Mem peb_ad = x86::qword_ptr(0x60);
+                peb_ad.setSegment(x86::gs);
+                a.mov(x86::r11, x86::qword_ptr(x86::rsp, 0x60));
+                a.mov(x86::rax, peb_ad);
+                a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18)); // Ldr
+                a.lea(x86::r14, x86::qword_ptr(x86::rax, 0x20)); // InMemoryOrderModuleList
+                a.mov(x86::rbx, x86::qword_ptr(x86::r14));
+                a.mov(x86::ecx, 64);
+                a.bind(ldr_lp);
+                a.cmp(x86::rbx, x86::r14);
+                a.je(ldr_dn);
+                a.test(x86::ecx, x86::ecx);
+                a.jz(ldr_dn);
+                a.cmp(x86::qword_ptr(x86::rbx, 0x20), x86::r11); // DllBase
+                a.jne(ldr_nx);
+                a.mov(x86::qword_ptr(x86::rbx, 0x28), 0); // EntryPoint
+                a.add(x86::dword_ptr(x86::rbx, 0x30), static_cast<int32_t>(ldr_soi_delta));
+                a.jmp(ldr_dn);
+                a.bind(ldr_nx);
+                a.mov(x86::rbx, x86::qword_ptr(x86::rbx));
+                a.dec(x86::ecx);
+                a.jmp(ldr_lp);
+                a.bind(ldr_dn);
+            }
+
+            // D: Selectively scrub PE header fields & section names while keeping MZ/e_lfanew/EXCEPTION intact.
+            asmjit::Label hs_skip = a.newLabel(), hs_dos_sk = a.newLabel(), hs_sec_lp = a.newLabel();
+            asmjit::Label hs_sec_dn = a.newLabel();
+            a.mov(x86::ecx, static_cast<int32_t>(h_nt_prot_ad));
+            a.call(nt_find);
+            a.mov(x86::qword_ptr(x86::rsp, 0x50), x86::rax);
+            a.test(x86::rax, x86::rax);
+            a.jz(hs_skip);
+
+            a.mov(x86::r11, x86::qword_ptr(x86::rsp, 0x60));
+            a.mov(x86::qword_ptr(x86::rsp, 0x30), x86::r11);
+            a.mov(x86::qword_ptr(x86::rsp, 0x38), static_cast<int64_t>(hdr_prot_sz));
+            a.lea(x86::rax, x86::qword_ptr(x86::rsp, 0x40));
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), x86::rax);
+            a.mov(x86::r9d, 0x04); // PAGE_READWRITE
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x38));
+            a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::rcx, -1);
+            a.call(x86::qword_ptr(x86::rsp, 0x50));
+            a.test(x86::eax, x86::eax);
+            a.jnz(hs_skip);
+
+            a.cld();
+            a.mov(x86::rsi, x86::qword_ptr(x86::rsp, 0x60));
+            a.mov(x86::edx, x86::dword_ptr(x86::rsi, 0x3C)); // e_lfanew
+            a.cmp(x86::edx, static_cast<int32_t>(PE_HEADER_CAP));
+            a.jae(hs_skip);
+            a.cmp(x86::edx, 0x40);
+            a.jbe(hs_dos_sk);
+            a.mov(x86::ecx, x86::edx);
+            a.sub(x86::ecx, 0x40);
+            a.lea(x86::rdi, x86::qword_ptr(x86::rsi, 0x40));
+            a.xor_(x86::eax, x86::eax);
+            a.rep().stosb();
+            a.bind(hs_dos_sk);
+
+            a.lea(x86::r8, x86::qword_ptr(x86::rsi, x86::rdx)); // nt
+            a.mov(x86::dword_ptr(x86::r8, 0x08), 0);            // TimeDateStamp
+            a.mov(x86::dword_ptr(x86::r8, 0x0C), 0);            // PointerToSymbolTable
+            a.mov(x86::dword_ptr(x86::r8, 0x10), 0);            // NumberOfSymbols
+            a.mov(x86::dword_ptr(x86::r8, 0x1C), 0);            // SizeOfCode
+            a.mov(x86::dword_ptr(x86::r8, 0x20), 0);            // SizeOfInitializedData
+            a.mov(x86::dword_ptr(x86::r8, 0x24), 0);            // SizeOfUninitializedData
+            a.mov(x86::dword_ptr(x86::r8, 0x28), 0);            // AddressOfEntryPoint
+            a.mov(x86::dword_ptr(x86::r8, 0x2C), 0);            // BaseOfCode
+            a.mov(x86::dword_ptr(x86::r8, 0x58), 0);            // CheckSum
+            a.mov(x86::dword_ptr(x86::r8, 0x80), 0);            // LoaderFlags
+            a.mov(x86::ecx, x86::dword_ptr(x86::r8, 0x84));     // NumberOfRvaAndSizes
+            for (uint32_t di : {static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IMPORT),
+                                static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_BASERELOC),
+                                static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_DEBUG),
+                                static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IAT)}) {
+                asmjit::Label dd_sk = a.newLabel();
+                a.cmp(x86::ecx, static_cast<int32_t>(di));
+                a.jbe(dd_sk);
+                a.mov(x86::qword_ptr(x86::r8, static_cast<int32_t>(0x88u + di * 8u)), 0);
+                a.bind(dd_sk);
+            }
+            a.movzx(x86::ecx, x86::word_ptr(x86::r8, 0x06)); // NumberOfSections
+            a.cmp(x86::ecx, 96);
+            asmjit::Label ns_ok = a.newLabel();
+            a.jbe(ns_ok);
+            a.mov(x86::ecx, 96);
+            a.bind(ns_ok);
+            a.movzx(x86::r9d, x86::word_ptr(x86::r8, 0x14)); // SizeOfOptionalHeader
+            a.lea(x86::rdi, x86::qword_ptr(x86::r8, x86::r9, 0, 0x18));
+            a.bind(hs_sec_lp);
+            a.test(x86::ecx, x86::ecx);
+            a.jz(hs_sec_dn);
+            a.mov(x86::qword_ptr(x86::rdi, 0), 0);
+            a.add(x86::rdi, 40);
+            a.dec(x86::ecx);
+            a.jmp(hs_sec_lp);
+            a.bind(hs_sec_dn);
+
+            a.mov(x86::r11, x86::qword_ptr(x86::rsp, 0x60));
+            a.mov(x86::qword_ptr(x86::rsp, 0x30), x86::r11);
+            a.mov(x86::qword_ptr(x86::rsp, 0x38), static_cast<int64_t>(hdr_prot_sz));
+            a.lea(x86::rax, x86::qword_ptr(x86::rsp, 0x40));
+            a.mov(x86::qword_ptr(x86::rsp, 0x20), x86::rax);
+            a.mov(x86::r9d, 0x02); // PAGE_READONLY
+            a.lea(x86::r8, x86::qword_ptr(x86::rsp, 0x38));
+            a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x30));
+            a.mov(x86::rcx, -1);
+            a.call(x86::qword_ptr(x86::rsp, 0x50));
+
+            a.mov(x86::r15, x86::qword_ptr(x86::rsp, 0x68));
+            a.mov(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_ANTIDUMP_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
+            a.bind(hs_skip);
+
+            a.mov(x86::rsp, x86::qword_ptr(x86::rsp, 0x78));
+            a.pop(x86::r11);
+            a.pop(x86::r15);
+            a.pop(x86::r14);
+            a.pop(x86::r13);
+            a.pop(x86::r12);
+            a.pop(x86::rdi);
+            a.pop(x86::rsi);
+            a.pop(x86::rbp);
+            a.pop(x86::rbx);
+            a.bind(ad_bcd_skip);
+        }
     }
     if (has_nt_find)
         emit_nt_ad_stage(3); // NtGetContextThread(-2) DR0..DR3 after init guard
@@ -3618,7 +4131,7 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.ret();
     }
 
-    const uint32_t gap_end_limit = pack_eligible ? kPackMetaOff : kResolverOff;
+    const uint32_t gap_end_limit = kResolverOff;
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
     if ((uint64_t)stub_entry_off_ + ssz > gap_end_limit || (uint64_t)stub_rva + ssz > buf_sz64 ||
@@ -3778,7 +4291,17 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             pm.ks_mul = (ent8_rand32() | 1u) | 0x01000001u;
             pm.ks_add = ent8_rand32() | 1u;
             pm.ks_rot = 1u + (ent8_rand32() % 31u);
-            for (uint32_t pi = 0u; pi < 6u; ++pi)
+            if (text_enc_eligible && sec_orig_text) {
+                pm.text_rva = sec_orig_text->VirtualAddress;
+                pm.text_enc_len = sec_orig_text->SizeOfRawData;
+                pm.text_virt_len =
+                    PeFile::align_up(max(sec_orig_text->Misc.VirtualSize, sec_orig_text->SizeOfRawData), 4096u);
+                pm.text_salt = ent8_rand32() | 0x01010101u;
+                pm.text_ks_mul = (ent8_rand32() | 1u) | 0x01000001u;
+                pm.text_ks_add = ent8_rand32() | 1u;
+                pm.text_ks_rot = 1u + (ent8_rand32() % 31u);
+            }
+            for (uint32_t pi = 0u; pi < 15u; ++pi)
                 pm.pad[pi] = ent8_rand32();
 
             vector<uint8_t> disk(raw_len, 0u);
@@ -3786,9 +4309,21 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             for (uint32_t p = blob_len; p < raw_len; ++p)
                 disk[p] = static_cast<uint8_t>(ent8_rand32() & 0xFFu);
 
-            const uint32_t pack_seed = seal_hdr.session_salt ^ (real_hdr_hash ^ seal_hash_basis_) ^ pm.pack_salt;
+            const uint32_t hdr_mix = real_hdr_hash ^ seal_hash_basis_;
+            const uint32_t pack_seed = seal_hdr.session_salt ^ hdr_mix ^ pm.pack_salt;
             ent8::pack::stream_xor_arx(disk.data(), blob_len, pack_seed, pm.ks_mul, pm.ks_add,
                                        static_cast<uint8_t>(pm.ks_rot));
+
+            if (pm.text_rva != 0u && pm.text_enc_len > 0u) {
+                const uint32_t text_seed = seal_hdr.session_salt ^ hdr_mix ^ pm.text_salt;
+                ent8::pack::stream_xor_arx(buf + pm.text_rva, pm.text_enc_len, text_seed, pm.text_ks_mul,
+                                           pm.text_ks_add, static_cast<uint8_t>(pm.text_ks_rot));
+            }
+
+            // Fill remainder of dedicated 4 KB PackMeta page with decoy bytes before hashing.
+            fill_decoy_bytes(pack_meta_rva + static_cast<uint32_t>(sizeof(pm)),
+                             4096u - static_cast<uint32_t>(sizeof(pm)));
+            memcpy(buf + pack_meta_rva, &pm, sizeof(pm));
 
             uint32_t h = seal_hash_basis_;
             auto mix_u32 = [&](uint32_t v) {
@@ -3796,12 +4331,12 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 h *= seal_hash_prime_;
                 h = (h << seal_hash_rot_) | (h >> (32u - seal_hash_rot_));
             };
-            uint32_t words[16]{};
-            memcpy(words, &pm, sizeof(words));
-            for (uint32_t wi = 0u; wi < 16u; ++wi) {
+            for (uint32_t wi = 0u; wi < 1024u; ++wi) {
                 if (wi == 9u)
                     continue;
-                mix_u32(words[wi]);
+                uint32_t dv = 0u;
+                memcpy(&dv, buf + pack_meta_rva + wi * 4u, 4u);
+                mix_u32(dv);
             }
             uint32_t pos = 0u;
             while (pos + 4u <= raw_len) {
@@ -3810,8 +4345,18 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 mix_u32(dv);
                 pos += 4u;
             }
-            while (pos < raw_len) {
+            while (pos < raw_len)
                 mix_u32(static_cast<uint32_t>(disk[pos++]));
+            if (pm.text_rva != 0u && pm.text_enc_len > 0u) {
+                uint32_t tpos = 0u;
+                while (tpos + 4u <= pm.text_enc_len) {
+                    uint32_t dv = 0u;
+                    memcpy(&dv, buf + pm.text_rva + tpos, 4u);
+                    mix_u32(dv);
+                    tpos += 4u;
+                }
+                while (tpos < pm.text_enc_len)
+                    mix_u32(static_cast<uint32_t>(buf[pm.text_rva + tpos++]));
             }
             pm.cipher_fnv = h;
 
@@ -3819,8 +4364,8 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             memcpy(buf + sc_va, disk.data(), raw_len);
             memcpy(buf + pack_meta_rva, &pm, sizeof(pm));
             packed_code_raw_sz_ = raw_len;
-            dbg_log("[dbg] sec_code packed: mode=%u unpacked=%u blob=%u raw=%u fnv=0x%08X\n", pm.mode, pm.unpacked_len,
-                    pm.blob_len, pm.raw_len, pm.cipher_fnv);
+            dbg_log("[dbg] sec_code packed: mode=%u unpacked=%u blob=%u raw=%u text_enc=%u fnv=0x%08X\n", pm.mode,
+                    pm.unpacked_len, pm.blob_len, pm.raw_len, pm.text_enc_len, pm.cipher_fnv);
         }
     }
 

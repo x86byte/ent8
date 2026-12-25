@@ -133,7 +133,7 @@ namespace {
         uint32_t lf = 0, imgEp = 0;
         const bool epOk =
             readVal(buf, 0x3Cu, lf) && readVal(buf, static_cast<size_t>(lf) + 24u + 16u, imgEp) && (imgEp == stubRva);
-        bool winsValid = (epOk && salt != 0u && cookie != 0u && stubLen >= 64u && stubLen <= 8192u && winCnt >= 1u &&
+        bool winsValid = (epOk && salt != 0u && cookie != 0u && stubLen >= 64u && stubLen <= 12288u && winCnt >= 1u &&
                           winCnt <= 16u && extWinCnt <= 12u);
         if (winsValid) {
             const uint32_t inlineWins = min<uint32_t>(winCnt, 4u);
@@ -149,7 +149,7 @@ namespace {
             }
         }
         return (legacyOk || winsValid || (wmOk && salt != 0u && cookie != 0u && extWinCnt <= 12u)) &&
-               stubRva >= st.virtualAddress && stubRva < st.virtualAddress + 8192u && stubLen > 0 && winCnt > 0 &&
+               stubRva >= st.virtualAddress && stubRva < st.virtualAddress + 12288u && stubLen > 0 && winCnt > 0 &&
                winCnt <= 16u;
     }
 
@@ -479,7 +479,7 @@ QStringList verifyProtectedPe(const QString& path) {
                 textx = &s;
         }
         if (stub && textx) {
-            const QByteArray sb = data.mid(static_cast<int>(stub->rawOffset), min<int>(8192, stub->rawSize));
+            const QByteArray sb = data.mid(static_cast<int>(stub->rawOffset), min<int>(12288, stub->rawSize));
             const QByteArray tb =
                 data.mid(static_cast<int>(textx->rawOffset), static_cast<int>(min<uint32_t>(textx->rawSize, 4194304u)));
             const QByteArray oldXfer = QByteArray::fromHex("4c01d88038cc0f85020000000f0bffe0");

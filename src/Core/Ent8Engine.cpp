@@ -1477,7 +1477,7 @@ void Ent8Engine::run_semantic_scan() {
         ++n_ok;
     }
     // Also scan skipped/chained functions (e.g. MSVC /LTCG splits) so callers with
-    // has_jumptables still seed direct loop-body callees and callbacks into fn_hot_.
+    // indirect jump tables still seed direct loop-body callees and callbacks into fn_hot_.
     if (config_.profile == ProtectionProfile::Balanced && sec) {
         const size_t txt_vsz = (size_t)sec->Misc.VirtualSize;
         vector<pair<uint64_t, uint64_t>> raw_loops;

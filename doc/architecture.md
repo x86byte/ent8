@@ -18,7 +18,7 @@ https://github.com/user-attachments/assets/19ba902c-07cb-4b6e-a31c-3c2d9025b3e8
 
 ## PE Section Layout
 
-ent8 assigns unique randomized `.ent8<0..9>` watermark names (falling back to `.ent810`..`.ent8999` if taken) on every run instead of fixed section names, and renames `.00cfg` to an `.ent8<0..9>` section as well:
+ent8 assigns unique randomized `.ent8<0..9>` watermark names (falling back to `.ent810`..`.ent8999` if taken) on every run:
 
 - `.text`: original code section (ARX-encrypted on disk on eligible user-mode x64 images, decrypted in place via `PAGE_READWRITE -> PAGE_EXECUTE_READ` at startup). Unrelocated functions remain here; relocated functions hold `FF 25` / `E9` trampolines to the relocated code section.
 - Key-store `.ent8<N>` (RW): `Ent8SealHeader` (offset `256`), `init_flag` (`352`), `strike` (`356`), check counter (`360`), `pack_flag` (`364`), `ExtSealTable` (`368`, up to 12 windows), `post_hdr_hash` (`568`), `antidump_flag` (`572`), encrypted descriptor/IAT tables (`576`), scattered OEP VM key shares, decoy slack bytes, lazy string runtime pool, and encrypted indirect trampoline slot table.

@@ -352,7 +352,8 @@ bool obfuscator::manipulate_register_pressure(vector<obfuscator::function_t>::it
 bool obfuscator::insert_memory_fence(vector<obfuscator::function_t>::iterator& func_iter,
                                      vector<obfuscator::instruction_t>::iterator& instr_iter) {
     static const uint8_t fence_table[][3] = {{0x0F, 0xAE, 0xF0}, {0x0F, 0xAE, 0xE8}, {0x0F, 0xAE, 0xF8}};
-    size_t count = 2u + (size_t)(ent8_rand32() % 2u);
+    const size_t count =
+        (config_.profile == ProtectionProfile::Max) ? (1u + static_cast<size_t>(ent8_rand32() % 2u)) : 1u;
     int bid = instr_iter->block_id;
     vector<instruction_t> batch;
     batch.reserve(count);

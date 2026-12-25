@@ -494,8 +494,18 @@ namespace ent8_x86 {
                 a.neg(x::dword_ptr(x::esi, x::ecx, 2));
             else if (op == X86VM_NOT_R)
                 a.not_(x::dword_ptr(x::esi, x::ecx, 2));
-            if (op != X86VM_NOT_R)
+            if (op == X86VM_INC_R || op == X86VM_DEC_R) {
+                // INC/DEC preserve CF; keep prior vflags.CF (bit 0) instead of clobbering it with decoder CF.
+                a.pushfd();
+                a.pop(x::eax);
+                a.and_(x::eax, ~1);
+                a.mov(x::edx, x::dword_ptr(x::esi, 32));
+                a.and_(x::edx, 1);
+                a.or_(x::eax, x::edx);
+                a.mov(x::dword_ptr(x::esi, 32), x::eax);
+            } else if (op != X86VM_NOT_R) {
                 save_vflags();
+            }
             a.jmp(loop_lbl);
         };
         emit_un(X86VM_INC_R);

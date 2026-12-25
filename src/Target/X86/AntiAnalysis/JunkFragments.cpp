@@ -655,6 +655,16 @@ bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator
     emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
     emit_lea_rip_patch(a, ch, x86::r8, rip_patches, fb);
 
+    // Sample after the first 16 calls so hot inner helpers stay fast while keeping deterministic startup coverage.
+    asmjit::Label ap_run = a.newLabel();
+    a.mov(x86::eax, 1);
+    a.lock().xadd(x86::dword_ptr(x86::r10, (int32_t)(PE_NDATA_CHK_CTR_OFF - PE_NDATA_SEAL_OFFSET)), x86::eax);
+    a.cmp(x86::eax, 16);
+    a.jb(ap_run);
+    a.test(x86::eax, 0x3FF);
+    a.jnz(ok_lbl);
+    a.bind(ap_run);
+
     // 1. Check saved RFLAGS.TF (bit 8 = 0x100) for single-stepping
     a.mov(x86::rax, x86::qword_ptr(x86::rsp, pf.flags_off));
     a.test(x86::eax, 0x100);

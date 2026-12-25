@@ -222,7 +222,7 @@ static size_t discover_pdbless_leaf_functions(PeFile* pe, vector<PdbReader::Func
             cur += ins.length;
             if (ins.mnemonic == ZYDIS_MNEMONIC_RET || ins.mnemonic == ZYDIS_MNEMONIC_UD2 ||
                 ins.mnemonic == ZYDIS_MNEMONIC_JMP) {
-                if (cur >= max_br) {
+                if (cur > max_br) {
                     ok = true;
                     break;
                 }
@@ -320,7 +320,7 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
             if (ins.mnemonic == ZYDIS_MNEMONIC_INT3)
                 break;
             if (ins.mnemonic == ZYDIS_MNEMONIC_CALL && ins.operand_count >= 1 &&
-                ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative) {
+                ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative && ops[0].imm.value.s != 0) {
                 const int64_t tgt = (int64_t)cur + ins.length + ops[0].imm.value.s;
                 if (tgt >= 0 && tgt < (int64_t)txt_len) {
                     const uint32_t to = (uint32_t)tgt;
@@ -337,7 +337,7 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
             cur += ins.length;
             if (ins.mnemonic == ZYDIS_MNEMONIC_RET || ins.mnemonic == ZYDIS_MNEMONIC_UD2 ||
                 ins.mnemonic == ZYDIS_MNEMONIC_JMP) {
-                if (cur >= max_br) {
+                if (cur > max_br) {
                     clean_end = true;
                     break;
                 }
@@ -355,7 +355,7 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
             continue;
         uint32_t end = dit->second;
         if (i + 1u < sorted.size() && sorted[i + 1u] < end)
-            end = sorted[i + 1u];
+            continue;
         if (end <= start + 4u)
             continue;
         PdbReader::FuncInfo fn{};
@@ -621,13 +621,13 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                 continue;
             }
             if (functions[i].code_size == 0) {
-                const uint32_t cap_end =
-                    static_cast<uint32_t>(min<uint64_t>(txt_limit, static_cast<uint64_t>(functions[i].offset) + 256u));
-                uint32_t max_end = (i + 1 < functions.size()) ? min(txt_limit, functions[i + 1].offset) : cap_end;
+                const uint32_t max_end =
+                    (i + 1 < functions.size()) ? min(txt_limit, functions[i + 1].offset) : txt_limit;
                 if (max_end > functions[i].offset) {
-                    uint32_t sz = min<uint32_t>(max_end - functions[i].offset, 256u);
+                    uint32_t sz = min<uint32_t>(max_end - functions[i].offset, 65536u);
                     if (txt_ptr && static_cast<uint64_t>(functions[i].offset) + sz <= txt_limit) {
-                        while (sz > 5 && txt_ptr[functions[i].offset + sz - 1] == 0xCC)
+                        while (sz > 5 && (txt_ptr[functions[i].offset + sz - 1] == 0xCC ||
+                                          txt_ptr[functions[i].offset + sz - 1] == 0x90))
                             --sz;
                     }
                     functions[i].code_size = sz;

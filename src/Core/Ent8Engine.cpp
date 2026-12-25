@@ -1918,15 +1918,15 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                                     ii->rva == fa->blocks[ii->block_id].start_rva);
                         const bool is_loop_ins = ii && (ii->is_loop_body || ii->loop_depth >= 1);
                         const bool in_hot_loop = loop_budget && is_loop_ins;
-                        const bool heavy_loop_skip = is_loop_ins && (config_.profile != ProtectionProfile::Max) &&
-                                                     (ii->loop_depth >= 2 || in_hot_loop);
+                        const bool heavy_loop_skip = is_loop_ins && (config_.profile != ProtectionProfile::Max);
                         bool inserted_before = false;
 
                         // Tiered loop-body pass: always runs on loop bodies when not budget_light or loop_budget.
                         if (!budget_light && !cap_heavy && !is_block_head && !fragile_point && is_loop_ins &&
                             !in_hot_loop && func->mutateobf && ii) {
                             const bool deep = (ii->loop_depth >= 2);
-                            const uint32_t loop_gate = deep ? 6u : 3u;
+                            const uint32_t loop_gate =
+                                (config_.profile == ProtectionProfile::Max) ? (deep ? 6u : 3u) : (deep ? 10u : 6u);
                             if ((ent8_rand32() % loop_gate) == 0u && obfuscate_loop_instr(func, ins, *ii)) {
                                 ++cnt_loop_obf;
                                 inserted_before = true;
@@ -1966,7 +1966,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                 ++cnt_poly_inst;
                                 inserted_before = true;
                             }
-                            if (!inserted_before && func->antidisassembly && OBF_GATE(8) &&
+                            if (!inserted_before && func->antidisassembly &&
+                                OBF_GATE(config_.profile == ProtectionProfile::Max ? 8 : 24) &&
                                 insert_memory_fence(func, ins)) {
                                 ++cnt_mem_fence;
                                 inserted_before = true;
@@ -2106,8 +2107,9 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                 continue;
                             }
                         }
-                        const uint32_t m_gate =
-                            (is_loop_ins && ii->loop_depth >= 2 && config_.profile != ProtectionProfile::Max) ? 4u : 2u;
+                        const uint32_t m_gate = (is_loop_ins && config_.profile != ProtectionProfile::Max)
+                                                    ? ((ii->loop_depth >= 2) ? 8u : 5u)
+                                                    : 2u;
                         if (func->mutateobf && mnem == ZYDIS_MNEMONIC_PUSH && OBF_GATE(m_gate + 1u)) {
                             if (mangle_push(func, ins)) {
                                 ++cnt_push_expand;

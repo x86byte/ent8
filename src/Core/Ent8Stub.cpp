@@ -285,6 +285,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     const uint32_t hdr_pad_fnv = (hdr_pad_len > 0u) ? fnv1a_span(buf + hdr_pad_start, hdr_pad_len) : 0u;
 
     vector<pair<uint32_t, uint32_t>> active_relocs;
+    vector<uint32_t> dir64_relocs;
     if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
         const uint32_t rel_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
         const uint32_t rel_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
@@ -302,10 +303,14 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                         continue;
                     const uint32_t tr = blk->VirtualAddress + (ents[ei] & 0x0FFFu);
                     active_relocs.emplace_back(tr, tr + (typ == IMAGE_REL_BASED_DIR64 ? 8u : 4u));
+                    if (typ == IMAGE_REL_BASED_DIR64)
+                        dir64_relocs.push_back(tr);
                 }
                 pos += blk->SizeOfBlock;
             }
             sort(active_relocs.begin(), active_relocs.end());
+            sort(dir64_relocs.begin(), dir64_relocs.end());
+            dir64_relocs.erase(unique(dir64_relocs.begin(), dir64_relocs.end()), dir64_relocs.end());
         }
     }
     auto clip_reloc_end = [&](uint32_t start, uint32_t cand_end) -> uint32_t {
@@ -599,27 +604,106 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         }
     }
 
-    // Build full reloc/table-free immutable manifest verified once inside init_go before CRT/user code.
+    // Build full reloc/table-free immutable manifest + ASLR-normalized DIR64 reloc manifest
+    // verified once inside init_go before CRT/user code.
     vector<SpanEntry> rd_spans;
+    vector<uint32_t> rd_reloc_rvas;
     uint32_t rd_mf_rva = 0u, rd_mf_cnt = 0u, rd_mf_meta = seal_hash_basis_, rd_mf_fnv = seal_hash_basis_;
+    uint32_t rd_rel_rva = 0u, rd_rel_cnt = 0u, rd_rel_meta = seal_hash_basis_, rd_rel_fnv = seal_hash_basis_;
     if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && sec_textx) {
-        // Exclude LoadConfig SecurityCookie slot written by ntdll before EP runs.
+        // Track loader/ent8-mutated slots separately so DIR64 reloc sealing skips them while sealing all other slots.
+        vector<pair<uint32_t, uint32_t>> reloc_mut_excl;
+        auto push_mut_excl = [&](uint32_t s, uint32_t sz) {
+            if (s == 0u || sz == 0u)
+                return;
+            const uint32_t e = static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(s) + sz));
+            if (e > s) {
+                reloc_mut_excl.emplace_back(s, e);
+                push_excl(s, sz);
+            }
+        };
+        for (uint32_t di : {static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_IAT),
+                            static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT),
+                            static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_TLS),
+                            static_cast<uint32_t>(IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT)}) {
+            if (opt->NumberOfRvaAndSizes > di)
+                push_mut_excl(opt->DataDirectory[di].VirtualAddress, opt->DataDirectory[di].Size);
+        }
+        if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT &&
+            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress != 0) {
+            const uint32_t ir = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+            const uint32_t isz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
+            const uint64_t iend = isz ? min<uint64_t>(buf_sz64, static_cast<uint64_t>(ir) + isz) : buf_sz64;
+            for (uint64_t off = ir; off + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= iend;
+                 off += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+                const auto* dsc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(buf + off);
+                if (!dsc->Name && !dsc->FirstThunk)
+                    break;
+                if (dsc->FirstThunk && dsc->FirstThunk < buf_sz64) {
+                    uint32_t n = 0;
+                    while (static_cast<uint64_t>(dsc->FirstThunk) + (static_cast<uint64_t>(n) + 1u) * 8u <= buf_sz64) {
+                        uint64_t tv = 0;
+                        memcpy(&tv, buf + dsc->FirstThunk + static_cast<size_t>(n) * 8u, 8);
+                        ++n;
+                        if (tv == 0)
+                            break;
+                    }
+                    push_mut_excl(dsc->FirstThunk, n * 8u);
+                }
+            }
+        }
+        // Exclude LoadConfig SecurityCookie and loader-written CFG/RF/XFG/CastGuard pointer slots.
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
             const uint32_t lc_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
             const uint32_t lc_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
-            if (lc_rva != 0u && lc_sz >= 0x60u && static_cast<uint64_t>(lc_rva) + 0x60u <= buf_sz64) {
-                uint64_t sc_va = 0;
-                memcpy(&sc_va, buf + lc_rva + 0x58u, 8u);
-                if (sc_va >= opt->ImageBase && (sc_va - opt->ImageBase) + 16u <= buf_sz64)
-                    push_excl(static_cast<uint32_t>(sc_va - opt->ImageBase), 16u);
+#ifdef _WIN32
+            static_assert(offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, SecurityCookie) == 0x58u, "lc sc");
+            static_assert(offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardCFCheckFunctionPointer) == 0x70u, "lc cfchk");
+            static_assert(offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardCFDispatchFunctionPointer) == 0x78u, "lc cfdsp");
+            static_assert(offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardXFGCheckFunctionPointer) == 0x118u, "lc xfg");
+#endif
+            static constexpr uint32_t kLcMutOffs[] = {0x58u,  0x70u,  0x78u,  0xD8u,  0xE8u, 0x118u,
+                                                      0x120u, 0x128u, 0x130u, 0x138u, 0x140u};
+            for (uint32_t loff : kLcMutOffs) {
+                if (lc_rva != 0u && lc_sz >= loff + 8u && static_cast<uint64_t>(lc_rva) + loff + 8u <= buf_sz64) {
+                    uint64_t slot_va = 0;
+                    memcpy(&slot_va, buf + lc_rva + loff, 8u);
+                    if (slot_va >= opt->ImageBase && (slot_va - opt->ImageBase) + 16u <= buf_sz64)
+                        push_mut_excl(static_cast<uint32_t>(slot_va - opt->ImageBase), loff == 0x58u ? 16u : 8u);
+                }
             }
         }
-        sort(rdata_excl.begin(), rdata_excl.end());
+        // Exclude TLS callback[0] slot because Ent8Stub patches it to tls_thunk_rva after hashing.
+        if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS &&
+            opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress != 0u) {
+            const uint32_t tls_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
+            if (static_cast<uint64_t>(tls_rva) + sizeof(IMAGE_TLS_DIRECTORY64) <= buf_sz64) {
+                uint64_t cb_arr_va = 0;
+                memcpy(&cb_arr_va, buf + tls_rva + offsetof(IMAGE_TLS_DIRECTORY64, AddressOfCallBacks),
+                       sizeof(cb_arr_va));
+                if (cb_arr_va >= opt->ImageBase && (cb_arr_va - opt->ImageBase) + 8u <= buf_sz64)
+                    push_mut_excl(static_cast<uint32_t>(cb_arr_va - opt->ImageBase), 8u);
+            }
+        }
+        auto merge_intervals = [](vector<pair<uint32_t, uint32_t>>& v) {
+            sort(v.begin(), v.end());
+            size_t out = 0u;
+            for (const auto& iv : v) {
+                if (out == 0u || iv.first > v[out - 1u].second)
+                    v[out++] = iv;
+                else if (iv.second > v[out - 1u].second)
+                    v[out - 1u].second = iv.second;
+            }
+            v.resize(out);
+        };
+        merge_intervals(reloc_mut_excl);
+        merge_intervals(rdata_excl);
         vector<const char*> ro_secs = {".rdata", ".pdata",     ".xdata",   ".idata",
                                        ".tls",   cfg_sec_name, ".fptable", ".reloc"};
         // On non-DLL EXEs, .data (minus SecurityCookie and relocs) is untouched before init_go runs.
         if (!is_dll_img)
             ro_secs.push_back(".data");
+        vector<pair<uint32_t, uint32_t>> ro_sec_ranges;
         for (const char* sec_nm : ro_secs) {
             if (auto* rd_s = pe->section(sec_nm)) {
                 if ((rd_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u && rd_s->VirtualAddress < buf_sz64) {
@@ -627,6 +711,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                     const uint32_t rd_span = rd_s->SizeOfRawData;
                     const uint32_t rd_end =
                         static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(rd_start) + rd_span));
+                    if (rd_end > rd_start)
+                        ro_sec_ranges.emplace_back(rd_start, rd_end);
                     uint32_t cur = rd_start;
                     uint32_t added = 0u;
                     const uint32_t rd_cap = 16u * 1024u * 1024u;
@@ -651,6 +737,28 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                     }
                 }
             }
+        }
+        auto overlaps_mut = [&](uint32_t s, uint32_t e) -> bool {
+            auto it = upper_bound(reloc_mut_excl.begin(), reloc_mut_excl.end(), s,
+                                  [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+            if (it != reloc_mut_excl.end() && it->first < e)
+                return true;
+            if (it != reloc_mut_excl.begin() && (it - 1)->second > s)
+                return true;
+            return false;
+        };
+        for (uint32_t tr : dir64_relocs) {
+            if (rd_reloc_rvas.size() >= 65536u || static_cast<uint64_t>(tr) + 8u > buf_sz64)
+                continue;
+            bool in_ro = false;
+            for (const auto& rg : ro_sec_ranges) {
+                if (tr >= rg.first && tr + 8u <= rg.second) {
+                    in_ro = true;
+                    break;
+                }
+            }
+            if (in_ro && !overlaps_mut(tr, tr + 8u))
+                rd_reloc_rvas.push_back(tr);
         }
         if (!rd_spans.empty()) {
             const uint32_t rm_off = (total_size_used + 15u) & ~15u;
@@ -681,6 +789,24 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                         rd_mf_fnv = _rotl(rd_mf_fnv, seal_hash_rot_);
                         --rem;
                     }
+                }
+            }
+        }
+        if (!rd_reloc_rvas.empty()) {
+            const uint32_t rr_off = (total_size_used + 15u) & ~15u;
+            const uint32_t rr_bytes = static_cast<uint32_t>(rd_reloc_rvas.size() * sizeof(uint32_t));
+            if (rr_off + rr_bytes <= sec_textx->SizeOfRawData &&
+                static_cast<uint64_t>(sec_textx->VirtualAddress) + rr_off + rr_bytes <= buf_sz64) {
+                rd_rel_rva = sec_textx->VirtualAddress + rr_off;
+                rd_rel_cnt = static_cast<uint32_t>(rd_reloc_rvas.size());
+                memcpy(buf + rd_rel_rva, rd_reloc_rvas.data(), rr_bytes);
+                total_size_used = rr_off + rr_bytes;
+                for (uint32_t tr : rd_reloc_rvas) {
+                    mix32_hdr(rd_rel_meta, tr);
+                    uint64_t qv = 0;
+                    memcpy(&qv, buf + tr, 8u);
+                    mix32_hdr(rd_rel_fnv, static_cast<uint32_t>(qv));
+                    mix32_hdr(rd_rel_fnv, static_cast<uint32_t>(qv >> 32));
                 }
             }
         }
@@ -2007,6 +2133,61 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.lock().inc(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
             a.ud2();
             a.bind(rm_ok);
+            a.pop(x86::r14);
+            a.pop(x86::r13);
+            a.pop(x86::r12);
+        }
+
+        // Verify ASLR-normalized DIR64 reloc slots across sealed read-only / EXE .data sections.
+        if (rd_rel_cnt > 0u && rd_rel_rva != 0u) {
+            asmjit::Label rr_lp = a.newLabel(), rr_dn = a.newLabel(), rr_bad = a.newLabel(), rr_ok = a.newLabel();
+            a.push(x86::r12);
+            a.push(x86::r13);
+            a.push(x86::r14);
+            a.push(x86::rbx);
+            a.mov(x86::rbx, opt->ImageBase);
+            a.neg(x86::rbx);
+            a.add(x86::rbx, x86::r11); // rbx = live_base - preferred_base
+            a.lea(x86::rsi, x86::qword_ptr(x86::r11, static_cast<int32_t>(rd_rel_rva)));
+            a.mov(x86::r12d, static_cast<int32_t>(rd_rel_cnt));
+            a.mov(x86::r13d, static_cast<int32_t>(seal_hash_basis_));
+            a.mov(x86::r14d, static_cast<int32_t>(seal_hash_basis_));
+            a.bind(rr_lp);
+            a.test(x86::r12d, x86::r12d);
+            a.jz(rr_dn);
+            a.pushfq();
+            a.pop(x86::rax);
+            a.and_(x86::eax, 0x100);
+            a.xor_(x86::r14d, x86::eax);
+            a.mov(x86::eax, x86::dword_ptr(x86::rsi));
+            a.add(x86::rsi, 4);
+            a.xor_(x86::r13d, x86::eax);
+            a.imul(x86::r13d, x86::r13d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r13d, seal_hash_rot_);
+            a.mov(x86::rcx, x86::qword_ptr(x86::r11, x86::rax));
+            a.sub(x86::rcx, x86::rbx);
+            a.xor_(x86::r14d, x86::ecx);
+            a.imul(x86::r14d, x86::r14d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r14d, seal_hash_rot_);
+            a.shr(x86::rcx, 32);
+            a.xor_(x86::r14d, x86::ecx);
+            a.imul(x86::r14d, x86::r14d, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::r14d, seal_hash_rot_);
+            a.dec(x86::r12d);
+            a.jmp(rr_lp);
+            a.bind(rr_dn);
+            a.xor_(x86::r13d, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.cmp(x86::r13d, static_cast<int32_t>(rd_rel_meta ^ seal_hdr.session_salt));
+            a.jne(rr_bad);
+            a.xor_(x86::r14d, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.cmp(x86::r14d, static_cast<int32_t>(rd_rel_fnv ^ seal_hdr.session_salt));
+            a.je(rr_ok);
+            a.bind(rr_bad);
+            a.mov(x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, tamper_cookie))), 0);
+            a.lock().inc(x86::dword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
+            a.ud2();
+            a.bind(rr_ok);
+            a.pop(x86::rbx);
             a.pop(x86::r14);
             a.pop(x86::r13);
             a.pop(x86::r12);

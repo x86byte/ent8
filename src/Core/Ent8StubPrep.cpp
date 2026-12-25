@@ -369,15 +369,130 @@ namespace ent8_stub {
                                             : 0u;
                 const uint64_t img_base = opt->ImageBase;
 
-                // Build protected interval list in .rdata so PE directories, .xdata unwind tables,
-                // and .reloc pointer slots are never modified by string encryption.
+                // Build protected interval list in .rdata so PE directories, loader-read import metadata,
+                // .xdata unwind tables, and .reloc pointer slots are never modified by string encryption.
                 vector<pair<uint32_t, uint32_t>> excluded;
+                vector<pair<uint32_t, uint32_t>> loader_dir_excl;
+                auto push_excl_pair = [&](vector<pair<uint32_t, uint32_t>>& dst, uint32_t s, uint32_t sz) {
+                    if (s == 0u || sz == 0u || (uint64_t)s >= buf_sz)
+                        return;
+                    dst.push_back({s, (uint32_t)min<uint64_t>(buf_sz, (uint64_t)s + sz)});
+                };
                 for (uint32_t di = 0; di < opt->NumberOfRvaAndSizes && di < 16; ++di) {
                     uint32_t dva = opt->DataDirectory[di].VirtualAddress;
                     uint32_t dsz = opt->DataDirectory[di].Size;
                     if (dva && dsz && (uint64_t)dva < buf_sz) {
                         uint32_t dend = (uint32_t)min<uint64_t>(buf_sz, (uint64_t)dva + dsz);
                         excluded.push_back({dva, dend});
+                        if (di == IMAGE_DIRECTORY_ENTRY_EXPORT || di == IMAGE_DIRECTORY_ENTRY_IMPORT ||
+                            di == IMAGE_DIRECTORY_ENTRY_EXCEPTION || di == IMAGE_DIRECTORY_ENTRY_SECURITY ||
+                            di == IMAGE_DIRECTORY_ENTRY_BASERELOC || di == IMAGE_DIRECTORY_ENTRY_TLS ||
+                            di == IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG || di == IMAGE_DIRECTORY_ENTRY_BOUND_IMPORT ||
+                            di == IMAGE_DIRECTORY_ENTRY_IAT || di == IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT) {
+                            loader_dir_excl.push_back({dva, dend});
+                        }
+                    }
+                }
+                // Exclude Import DLL names, ILT arrays, and Hint/Name strings read by the OS loader before EP.
+                if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT &&
+                    opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress != 0u) {
+                    const uint32_t ir = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
+                    const uint32_t isz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].Size;
+                    const uint64_t iend = isz ? min<uint64_t>(buf_sz, (uint64_t)ir + isz) : buf_sz;
+                    for (uint64_t off = ir; off + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= iend;
+                         off += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
+                        const auto* dsc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(buf + off);
+                        if (!dsc->Name && !dsc->FirstThunk)
+                            break;
+                        if (dsc->Name && dsc->Name < buf_sz) {
+                            size_t nlen = strnlen(reinterpret_cast<const char*>(buf + dsc->Name), buf_sz - dsc->Name);
+                            push_excl_pair(excluded, dsc->Name, static_cast<uint32_t>(nlen + 1u));
+                        }
+                        const uint32_t ilt_rva = dsc->OriginalFirstThunk ? dsc->OriginalFirstThunk : dsc->FirstThunk;
+                        if (ilt_rva && ilt_rva < buf_sz) {
+                            uint32_t n = 0u;
+                            while ((uint64_t)ilt_rva + ((uint64_t)n + 1u) * 8u <= buf_sz) {
+                                uint64_t tv = 0;
+                                memcpy(&tv, buf + ilt_rva + (size_t)n * 8u, 8);
+                                ++n;
+                                if (tv == 0)
+                                    break;
+                                if ((tv & IMAGE_ORDINAL_FLAG64) == 0u) {
+                                    uint32_t ibn = (uint32_t)(tv & 0x7FFFFFFFULL);
+                                    if (ibn + 2u < buf_sz) {
+                                        size_t fl =
+                                            strnlen(reinterpret_cast<const char*>(buf + ibn + 2u), buf_sz - ibn - 2u);
+                                        push_excl_pair(excluded, ibn, static_cast<uint32_t>(fl + 3u));
+                                    }
+                                }
+                            }
+                            push_excl_pair(excluded, ilt_rva, n * 8u);
+                        }
+                    }
+                }
+                // Exclude RVA-based Delay-Import descriptors' DLL names, INT/IAT arrays, and Hint/Name entries.
+                if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT &&
+                    opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress != 0u) {
+                    const uint32_t dr = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].VirtualAddress;
+                    const uint32_t dsz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT].Size;
+                    const uint64_t dend = dsz ? min<uint64_t>(buf_sz, (uint64_t)dr + dsz) : buf_sz;
+                    for (uint64_t off = dr; off + 32u <= dend; off += 32u) {
+                        uint32_t dfields[8]{};
+                        memcpy(dfields, buf + off, 32u);
+                        if (!dfields[1] && !dfields[3] && !dfields[4])
+                            break;
+                        if ((dfields[0] & 1u) == 0u)
+                            continue;
+                        if (dfields[1] && dfields[1] < buf_sz) {
+                            size_t nlen = strnlen(reinterpret_cast<const char*>(buf + dfields[1]), buf_sz - dfields[1]);
+                            push_excl_pair(excluded, dfields[1], static_cast<uint32_t>(nlen + 1u));
+                        }
+                        if (dfields[3] && dfields[3] < buf_sz) {
+                            uint32_t n = 0u;
+                            while ((uint64_t)dfields[3] + ((uint64_t)n + 1u) * 8u <= buf_sz) {
+                                uint64_t tv = 0;
+                                memcpy(&tv, buf + dfields[3] + (size_t)n * 8u, 8);
+                                ++n;
+                                if (tv == 0)
+                                    break;
+                            }
+                            push_excl_pair(excluded, dfields[3], n * 8u);
+                        }
+                        if (dfields[4] && dfields[4] < buf_sz) {
+                            uint32_t n = 0u;
+                            while ((uint64_t)dfields[4] + ((uint64_t)n + 1u) * 8u <= buf_sz) {
+                                uint64_t tv = 0;
+                                memcpy(&tv, buf + dfields[4] + (size_t)n * 8u, 8);
+                                ++n;
+                                if (tv == 0)
+                                    break;
+                                if ((tv & IMAGE_ORDINAL_FLAG64) == 0u) {
+                                    uint32_t ibn = (uint32_t)(tv & 0x7FFFFFFFULL);
+                                    if (ibn + 2u < buf_sz) {
+                                        size_t fl =
+                                            strnlen(reinterpret_cast<const char*>(buf + ibn + 2u), buf_sz - ibn - 2u);
+                                        push_excl_pair(excluded, ibn, static_cast<uint32_t>(fl + 3u));
+                                    }
+                                }
+                            }
+                            push_excl_pair(excluded, dfields[4], n * 8u);
+                        }
+                    }
+                }
+                // Exclude LoadConfig loader-written pointer slots if any lie inside .rdata.
+                if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG &&
+                    opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress != 0u) {
+                    const uint32_t lc_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
+                    const uint32_t lc_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
+                    static constexpr uint32_t kLcPtrOffs[] = {0x58u,  0x70u,  0x78u,  0xD8u,  0xE8u, 0x118u,
+                                                              0x120u, 0x128u, 0x130u, 0x138u, 0x140u};
+                    for (uint32_t loff : kLcPtrOffs) {
+                        if (lc_sz >= loff + 8u && (uint64_t)lc_rva + loff + 8u <= buf_sz) {
+                            uint64_t pva = 0;
+                            memcpy(&pva, buf + lc_rva + loff, 8u);
+                            if (pva >= img_base && (pva - img_base) + 8u <= buf_sz)
+                                push_excl_pair(excluded, static_cast<uint32_t>(pva - img_base), 8u);
+                        }
                     }
                 }
                 if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
@@ -488,17 +603,33 @@ namespace ent8_stub {
                         candidates.push_back({sc.rva, sc.blen, sc.priority});
                 }
 
-                // Source B: Rust indirect (ptr, len) slices & static fmt::Arguments templates in .rdata
-                for (uint32_t drva = rd_start; drva + 16u <= rd_end; drva += 8u) {
-                    if (!reloc_dir64_rvas.count(drva))
+                sort(loader_dir_excl.begin(), loader_dir_excl.end());
+                auto in_loader_dir = [&](uint32_t rva) -> bool {
+                    for (const auto& iv : loader_dir_excl) {
+                        if (rva >= iv.first && rva < iv.second)
+                            return true;
+                    }
+                    return false;
+                };
+
+                // Source B: All DIR64-relocated pointers (.rdata & .data) targeting .rdata strings:
+                // Rust (ptr, len) slices, C/C++ const wchar_t*, C/C++ const char* tables, and fmt::Arguments.
+                vector<uint32_t> sorted_dir64(reloc_dir64_rvas.begin(), reloc_dir64_rvas.end());
+                sort(sorted_dir64.begin(), sorted_dir64.end());
+                for (uint32_t drva : sorted_dir64) {
+                    if ((uint64_t)drva + 8u > buf_sz || in_loader_dir(drva))
                         continue;
-                    uint64_t ptr_va = *reinterpret_cast<const uint64_t*>(buf + drva);
+                    uint64_t ptr_va = 0;
+                    memcpy(&ptr_va, buf + drva, sizeof(ptr_va));
                     if (ptr_va < img_base + rd_start || ptr_va >= img_base + rd_end)
                         continue;
                     uint32_t srva = (uint32_t)(ptr_va - img_base);
+                    const bool in_rdata = (drva >= rd_start && drva < rd_end);
 
-                    if (!reloc_dir64_rvas.count(drva + 8u)) {
-                        uint64_t slen64 = *reinterpret_cast<const uint64_t*>(buf + drva + 8u);
+                    // B1: Rust indirect (ptr, len) slice in .rdata
+                    if (in_rdata && drva + 16u <= rd_end && !reloc_dir64_rvas.count(drva + 8u)) {
+                        uint64_t slen64 = 0;
+                        memcpy(&slen64, buf + drva + 8u, sizeof(slen64));
                         if (slen64 >= 4 && slen64 <= 220) {
                             uint32_t slen = (uint32_t)slen64;
                             if (srva + slen <= rd_end && !(srva + 4 < rd_end && memcmp(buf + srva, ".?A", 3) == 0) &&
@@ -520,8 +651,63 @@ namespace ent8_stub {
                         }
                     }
 
-                    // Indirect static fmt::Arguments packed bytecode template: [L0][ASCII...][0x00 | >=0xC0]
-                    if (srva + 7u <= rd_end && buf[srva] >= 5u && buf[srva] <= 120u) {
+                    // B3: Indirect .rdata/.data const wchar_t* UTF-16LE NUL-terminated string
+                    if ((srva & 1u) == 0u && srva + 10u <= rd_end && !seen_starts.count(srva)) {
+                        uint32_t wlen = 0;
+                        int walpha = 0;
+                        bool wok = true;
+                        while (srva + (wlen + 1u) * 2u <= rd_end && wlen <= 256u) {
+                            uint8_t lo = buf[srva + wlen * 2u];
+                            uint8_t hi = buf[srva + wlen * 2u + 1u];
+                            if (lo == 0u && hi == 0u)
+                                break;
+                            if (hi != 0u || !is_printable_ascii(lo)) {
+                                wok = false;
+                                break;
+                            }
+                            if ((lo >= 'A' && lo <= 'Z') || (lo >= 'a' && lo <= 'z'))
+                                ++walpha;
+                            ++wlen;
+                        }
+                        uint32_t wbytes = (wlen + 1u) * 2u;
+                        if (wok && wlen >= 4u && wlen <= 256u && walpha >= 2 && srva + wbytes <= rd_end &&
+                            buf[srva + wlen * 2u] == 0u && buf[srva + wlen * 2u + 1u] == 0u &&
+                            !overlaps_excluded(srva, srva + wbytes) && seen_starts.insert(srva).second) {
+                            candidates.push_back({srva, wbytes, 0});
+                        }
+                    }
+
+                    // B4: Indirect .rdata/.data const char* NUL-terminated ASCII string tables
+                    bool cstr_matched = seen_starts.count(srva) != 0u;
+                    if (!cstr_matched && srva + 5u <= rd_end &&
+                        !(srva + 3u <= rd_end && memcmp(buf + srva, ".?A", 3) == 0)) {
+                        uint32_t slen = 0u;
+                        int salpha = 0;
+                        bool sok = true;
+                        while (srva + slen < rd_end && slen <= 512u) {
+                            uint8_t c = buf[srva + slen];
+                            if (c == 0u)
+                                break;
+                            if (!is_printable_ascii(c)) {
+                                sok = false;
+                                break;
+                            }
+                            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                                ++salpha;
+                            ++slen;
+                        }
+                        const uint32_t cbytes = slen + 1u;
+                        if (sok && slen >= 4u && slen <= 512u && salpha >= 2 && srva + cbytes <= rd_end &&
+                            buf[srva + slen] == 0u && !overlaps_excluded(srva, srva + cbytes) &&
+                            seen_starts.insert(srva).second) {
+                            candidates.push_back({srva, cbytes, classify_priority(srva, slen)});
+                            cstr_matched = true;
+                        }
+                    }
+
+                    // B2: Indirect static fmt::Arguments packed bytecode template in .rdata: [L0][ASCII...][0x00 |
+                    // >=0xC0]
+                    if (in_rdata && !cstr_matched && srva + 7u <= rd_end && buf[srva] >= 5u && buf[srva] <= 120u) {
                         const uint32_t L0 = buf[srva];
                         if (srva + 1u + L0 < rd_end && (buf[srva + 1u + L0] == 0u || buf[srva + 1u + L0] >= 0xC0u) &&
                             !(L0 >= 3 && memcmp(buf + srva + 1u, ".?A", 3) == 0)) {
@@ -540,32 +726,6 @@ namespace ent8_stub {
                                 seen_starts.insert(srva + 1u).second) {
                                 candidates.push_back({srva + 1u, L0, classify_priority(srva + 1u, L0)});
                             }
-                        }
-                    }
-
-                    // Indirect .rdata const wchar_t* UTF-16LE string pointer tables
-                    if ((srva & 1u) == 0u && srva + 10u <= rd_end && !seen_starts.count(srva)) {
-                        uint32_t wlen = 0;
-                        int walpha = 0;
-                        bool wok = true;
-                        while (srva + (wlen + 1u) * 2u <= rd_end && wlen <= 110u) {
-                            uint8_t lo = buf[srva + wlen * 2u];
-                            uint8_t hi = buf[srva + wlen * 2u + 1u];
-                            if (lo == 0u && hi == 0u)
-                                break;
-                            if (hi != 0u || !is_printable_ascii(lo)) {
-                                wok = false;
-                                break;
-                            }
-                            if ((lo >= 'A' && lo <= 'Z') || (lo >= 'a' && lo <= 'z'))
-                                ++walpha;
-                            ++wlen;
-                        }
-                        uint32_t wbytes = (wlen + 1u) * 2u;
-                        if (wok && wlen >= 4u && wlen <= 110u && walpha >= 2 && srva + wbytes <= rd_end &&
-                            buf[srva + wlen * 2u] == 0u && buf[srva + wlen * 2u + 1u] == 0u &&
-                            !overlaps_excluded(srva, srva + wbytes) && seen_starts.insert(srva).second) {
-                            candidates.push_back({srva, wbytes, 0});
                         }
                     }
                 }

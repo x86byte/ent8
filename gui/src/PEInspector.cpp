@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-#include "PeInspector.hpp"
+#include "PEInspector.hpp"
 
 #include <QByteArray>
 #include <QFile>

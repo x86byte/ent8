@@ -17,7 +17,7 @@
 
 #pragma once
 
-#include "PeInspector.hpp"
+#include "PEInspector.hpp"
 
 #include <QElapsedTimer>
 #include <QMainWindow>

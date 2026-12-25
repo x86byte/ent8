@@ -1081,5 +1081,5 @@ namespace ent8::oep {
 
 } // namespace ent8::oep
 
-#include "ent8/Core/OepVmEmitX64.hpp"
-#include "ent8/Core/OepVmEmitX86.hpp"
+#include "ent8/Core/OEPVMEmitX64.hpp"
+#include "ent8/Core/OEPVMEmitX86.hpp"

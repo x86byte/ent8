@@ -1,5 +1,5 @@
-// Crackme 05 — Rust Sigil (Hard, Rust x64, TLS + lazy strings + panic unwind)
-// Usage: 05_rust_sigil_x64.exe SIGIL-XXXX-YYYY-ZZZZ
+// Crackme 03 — Rust Sigil (Hard, Rust x64, TLS + lazy strings + panic unwind)
+// Usage: 03_rust_sigil_x64.ent8.exe SIGIL-XXXX-YYYY-ZZZZ
 
 use std::env;
 use std::panic;
@@ -51,7 +51,7 @@ fn verify_stage_c(p0: u16, p1: u16, p2: u16) -> bool {
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() != 2 {
-        println!("usage: 05_rust_sigil_x64 SIGIL-XXXX-YYYY-ZZZZ");
+        println!("usage: 03_rust_sigil_x64.ent8 SIGIL-XXXX-YYYY-ZZZZ");
         std::process::exit(2);
     }
 

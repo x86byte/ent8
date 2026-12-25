@@ -58,3 +58,7 @@ tests/*_out.txt
 tests/*_err.txt
 tests/run_*.txt
 tests/benchmark/
+
+# Python cache
+__pycache__/
+*.pyc

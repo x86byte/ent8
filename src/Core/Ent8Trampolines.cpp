@@ -929,6 +929,295 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
             total_size_used = cursor;
         dbg_log("[dbg] emit_textx_pdata: emitted %d standalone decoy functions\n", emitted_decoys);
     }
+    // Relocate an unrelocated entry-point function (e.g. mainCRTStartup) into sec_code while preserving
+    // instruction offsets for UNWIND_INFO, cloning/relocating __C_specific_handler ScopeTable when present,
+    // scrubbing original .text bytes and .pdata bounds, and bumping any adjacent predecessor EndAddress.
+    if (txt && opt->AddressOfEntryPoint != 0u) {
+        const uint32_t orig_ep_rva = opt->AddressOfEntryPoint;
+        const uint32_t txt_start = txt->VirtualAddress;
+        const uint32_t txt_end =
+            (uint32_t)min<uint64_t>(buf_size, (uint64_t)txt_start + max(txt->Misc.VirtualSize, txt->SizeOfRawData));
+        if (orig_ep_rva >= txt_start && orig_ep_rva < txt_end && !relocated_orig_rvas.count(orig_ep_rva)) {
+            size_t ep_idx = SIZE_MAX;
+            for (size_t ei = 0; ei < entries.size(); ++ei) {
+                if (entries[ei].begin_rva == orig_ep_rva) {
+                    ep_idx = ei;
+                    break;
+                }
+            }
+            if (ep_idx != SIZE_MAX) {
+                const uint32_t ep_end = entries[ep_idx].end_rva;
+                const uint32_t ep_uw = entries[ep_idx].unwind_rva;
+                const uint32_t ep_sz = (ep_end > orig_ep_rva) ? (ep_end - orig_ep_rva) : 0u;
+                bool ok = (ep_sz > 0u && ep_sz <= 256u && ep_end <= txt_end);
+
+                // Ensure no other .pdata entry overlaps (orig_ep_rva, ep_end).
+                if (ok) {
+                    for (size_t ei = 0; ei < entries.size(); ++ei) {
+                        if (ei == ep_idx)
+                            continue;
+                        if (entries[ei].begin_rva > orig_ep_rva && entries[ei].begin_rva < ep_end) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                // Ensure no DIR64 relocation, TLS callback, analyzed call, or raw .text E8/E9 targets orig_ep_rva.
+                if (ok && opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
+                    const uint32_t rel_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress;
+                    const uint32_t rel_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size;
+                    const uint64_t img_base = opt->ImageBase;
+                    if (rel_rva && rel_sz && (uint64_t)rel_rva + rel_sz <= buf_size) {
+                        uint32_t pos = 0;
+                        while (ok && (uint64_t)pos + sizeof(IMAGE_BASE_RELOCATION) <= rel_sz) {
+                            const auto* blk = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(buf + rel_rva + pos);
+                            if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) ||
+                                (uint64_t)pos + blk->SizeOfBlock > rel_sz)
+                                break;
+                            const uint32_t cnt = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
+                            const auto* ents = reinterpret_cast<const uint16_t*>(blk + 1);
+                            for (uint32_t k = 0; k < cnt; ++k) {
+                                if ((ents[k] >> 12) == IMAGE_REL_BASED_DIR64) {
+                                    const uint64_t slot = (uint64_t)blk->VirtualAddress + (ents[k] & 0x0FFFu);
+                                    if (slot + 8ULL <= buf_size) {
+                                        uint64_t ptr_va = 0;
+                                        memcpy(&ptr_va, buf + slot, sizeof(ptr_va));
+                                        if (ptr_va == img_base + orig_ep_rva) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            pos += blk->SizeOfBlock;
+                        }
+                    }
+                }
+                if (ok) {
+                    const uint64_t fb = reinterpret_cast<uint64_t>(buf);
+                    for (const auto& fn : functions) {
+                        for (const auto& pi : fn.pre_insns) {
+                            if ((pi.flags & 2u) != 0 && (pi.flags & 4u) == 0 &&
+                                pi.location_of_data == fb + orig_ep_rva) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (!ok)
+                            break;
+                    }
+                }
+                if (ok) {
+                    for (uint32_t pos = txt_start; pos + 5u <= txt_end; ++pos) {
+                        if (pos >= orig_ep_rva && pos < ep_end)
+                            continue;
+                        if (buf[pos] == 0xE8u || buf[pos] == 0xE9u) {
+                            int32_t rel = 0;
+                            memcpy(&rel, buf + pos + 1u, sizeof(rel));
+                            if ((int64_t)(pos + 5u) + rel == (int64_t)orig_ep_rva) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (ok && opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_TLS &&
+                    opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress != 0u) {
+                    const uint32_t tls_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS].VirtualAddress;
+                    if ((uint64_t)tls_rva + sizeof(IMAGE_TLS_DIRECTORY64) <= buf_size) {
+                        uint64_t cb_arr_va = 0;
+                        memcpy(&cb_arr_va, buf + tls_rva + offsetof(IMAGE_TLS_DIRECTORY64, AddressOfCallBacks), 8);
+                        if (cb_arr_va >= opt->ImageBase && (cb_arr_va - opt->ImageBase) + 8ULL <= buf_size) {
+                            uint32_t arr_rva = (uint32_t)(cb_arr_va - opt->ImageBase);
+                            for (uint32_t ci = 0; ci < 64u && (uint64_t)arr_rva + (ci + 1u) * 8ULL <= buf_size; ++ci) {
+                                uint64_t cb = 0;
+                                memcpy(&cb, buf + arr_rva + ci * 8u, 8);
+                                if (cb == 0)
+                                    break;
+                                if (cb == opt->ImageBase + orig_ep_rva) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Decode instructions and collect exact 32-bit RIP-relative fixup offsets.
+                struct EpFixup {
+                    uint32_t off;
+                    uint64_t target_rva;
+                    uint32_t insn_end_off;
+                };
+
+                vector<EpFixup> fixups;
+                if (ok) {
+                    uint32_t off = 0u;
+                    while (off < ep_sz) {
+                        DecodedInsn d{};
+                        if (!fast_decode(buf + orig_ep_rva + off, ep_sz - off, orig_ep_rva + off, d) ||
+                            d.info.length == 0 || off + d.info.length > ep_sz) {
+                            ok = false;
+                            break;
+                        }
+                        const uint32_t next_off = off + d.info.length;
+                        for (uint8_t oi = 0; oi < d.info.operand_count; ++oi) {
+                            const auto& op = d.operands[oi];
+                            if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base == ZYDIS_REGISTER_RIP) {
+                                if (d.info.raw.disp.size != 32 || d.info.raw.disp.offset + 4u > d.info.length) {
+                                    ok = false;
+                                    break;
+                                }
+                                int64_t tgt = (int64_t)(orig_ep_rva + next_off) + op.mem.disp.value;
+                                if (tgt < 0) {
+                                    ok = false;
+                                    break;
+                                }
+                                fixups.push_back({off + d.info.raw.disp.offset, (uint64_t)tgt, next_off});
+                            } else if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.imm.is_relative) {
+                                int64_t tgt = (int64_t)(orig_ep_rva + next_off) + op.imm.value.s;
+                                if (d.info.raw.imm[0].size == 32 && d.info.raw.imm[0].offset + 4u <= d.info.length) {
+                                    if (tgt < 0) {
+                                        ok = false;
+                                        break;
+                                    }
+                                    fixups.push_back({off + d.info.raw.imm[0].offset, (uint64_t)tgt, next_off});
+                                } else if (tgt < (int64_t)orig_ep_rva || tgt >= (int64_t)ep_end) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!ok)
+                            break;
+                        off = next_off;
+                    }
+                    if (off != ep_sz)
+                        ok = false;
+                }
+
+                // Inspect UNWIND_INFO; clone & relocate __C_specific_handler ScopeTable when present.
+                bool clone_uw = false;
+                uint32_t uw_clone_sz = 0u;
+                uint32_t uw_hdr_sz = 0u;
+                uint32_t uw_scnt = 0u;
+                if (ok && ep_uw != 0u) {
+                    if ((uint64_t)ep_uw + 4ULL > buf_size) {
+                        ok = false;
+                    } else {
+                        const uint8_t uflags = buf[ep_uw] >> 3;
+                        const uint8_t ucodes = buf[ep_uw + 2];
+                        uw_hdr_sz = 4u + ((uint32_t)((ucodes + 1u) & ~1u) * 2u);
+                        if ((uflags & UNW_FLAG_CHAININFO) != 0) {
+                            ok = false;
+                        } else if ((uflags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)) != 0) {
+                            if ((uint64_t)ep_uw + uw_hdr_sz + 8ULL > buf_size) {
+                                ok = false;
+                            } else {
+                                memcpy(&uw_scnt, buf + ep_uw + uw_hdr_sz + 4u, 4);
+                                uw_clone_sz = uw_hdr_sz + 8u + uw_scnt * 16u;
+                                if (uw_scnt == 0u || uw_scnt > 8u || (uint64_t)ep_uw + uw_clone_sz > buf_size) {
+                                    ok = false;
+                                } else {
+                                    for (uint32_t si = 0; si < uw_scnt; ++si) {
+                                        uint32_t rec[4] = {};
+                                        memcpy(rec, buf + ep_uw + uw_hdr_sz + 8u + si * 16u, 16);
+                                        if (rec[0] < orig_ep_rva || rec[1] > ep_end || rec[0] >= rec[1] ||
+                                            rec[2] == 0u) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if (ok)
+                                        clone_uw = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (ok) {
+                    Ent8FastRng ep_rng{};
+                    uint32_t cursor = (total_size_used + 15u) & ~15u;
+                    const uint32_t decoy_pad = 16u + (ep_rng() % 49u);
+                    const uint32_t new_ep_off = cursor + decoy_pad;
+                    const uint32_t uw_off = (new_ep_off + ep_sz + 3u) & ~3u;
+                    const uint32_t end_off = clone_uw ? (uw_off + uw_clone_sz) : (new_ep_off + ep_sz);
+                    const uint64_t new_ep_rva64 = (uint64_t)sec_code->VirtualAddress + new_ep_off;
+                    const uint64_t end_rva64 = (uint64_t)sec_code->VirtualAddress + end_off;
+                    if (end_off <= sec_code->SizeOfRawData && end_rva64 <= buf_size) {
+                        const uint32_t new_ep_rva = (uint32_t)new_ep_rva64;
+                        // Verify all disp32 fixups stay within signed 32-bit range from new_ep_rva.
+                        for (const auto& fx : fixups) {
+                            int64_t target = (int64_t)fx.target_rva;
+                            if (fx.target_rva >= orig_ep_rva && fx.target_rva < ep_end)
+                                target = (int64_t)new_ep_rva + (int64_t)(fx.target_rva - orig_ep_rva);
+                            const int64_t new_disp = target - (int64_t)(new_ep_rva + fx.insn_end_off);
+                            if (new_disp < INT32_MIN || new_disp > INT32_MAX) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if (ok) {
+                            // Fill preceding decoy slack.
+                            for (uint32_t p = cursor; p < new_ep_off; ++p)
+                                buf[sec_code->VirtualAddress + p] = (uint8_t)ep_rng();
+                            memcpy(buf + new_ep_rva, buf + orig_ep_rva, ep_sz);
+                            for (const auto& fx : fixups) {
+                                int64_t target = (int64_t)fx.target_rva;
+                                if (fx.target_rva >= orig_ep_rva && fx.target_rva < ep_end)
+                                    target = (int64_t)new_ep_rva + (int64_t)(fx.target_rva - orig_ep_rva);
+                                const int32_t new_disp = (int32_t)(target - (int64_t)(new_ep_rva + fx.insn_end_off));
+                                memcpy(buf + new_ep_rva + fx.off, &new_disp, 4);
+                            }
+
+                            uint32_t new_uw_rva = ep_uw;
+                            if (clone_uw) {
+                                new_uw_rva = sec_code->VirtualAddress + uw_off;
+                                memcpy(buf + new_uw_rva, buf + ep_uw, uw_clone_sz);
+                                const int64_t delta = (int64_t)new_ep_rva - (int64_t)orig_ep_rva;
+                                for (uint32_t si = 0; si < uw_scnt; ++si) {
+                                    uint32_t* rec =
+                                        reinterpret_cast<uint32_t*>(buf + new_uw_rva + uw_hdr_sz + 8u + si * 16u);
+                                    rec[0] = (uint32_t)((int64_t)rec[0] + delta);
+                                    rec[1] = (uint32_t)((int64_t)rec[1] + delta);
+                                    if (rec[2] >= orig_ep_rva && rec[2] <= ep_end)
+                                        rec[2] = (uint32_t)((int64_t)rec[2] + delta);
+                                    if (rec[3] >= orig_ep_rva && rec[3] <= ep_end)
+                                        rec[3] = (uint32_t)((int64_t)rec[3] + delta);
+                                }
+                                uint32_t uw_refs = 0u;
+                                for (const auto& en : entries) {
+                                    if (en.unwind_rva == ep_uw)
+                                        ++uw_refs;
+                                }
+                                if (uw_refs == 1u)
+                                    memset(buf + ep_uw, 0, uw_clone_sz);
+                            }
+
+                            // Scrub original .text body with random bytes.
+                            for (uint32_t p = 0u; p < ep_sz; ++p)
+                                buf[orig_ep_rva + p] = (uint8_t)ep_rng();
+
+                            // Replace .pdata entry and bump any predecessor EndAddress matching orig_ep_rva.
+                            const uint32_t bump = 1u + (ep_rng() % min<uint32_t>(12u, ep_sz));
+                            entries[ep_idx] = {new_ep_rva, new_ep_rva + ep_sz, new_uw_rva};
+                            for (size_t ei = 0; ei < entries.size(); ++ei) {
+                                if (ei != ep_idx && entries[ei].end_rva == orig_ep_rva)
+                                    entries[ei].end_rva = orig_ep_rva + bump;
+                            }
+                            if (end_off > total_size_used)
+                                total_size_used = end_off;
+                            pe->set_entry_rva(new_ep_rva);
+                            dbg_log("[dbg] emit_textx_pdata: relocated OEP 0x%08X -> 0x%08X (%u bytes, uw=0x%08X, "
+                                    "cloned_uw=%d)\n",
+                                    orig_ep_rva, new_ep_rva, ep_sz, new_uw_rva, clone_uw ? 1 : 0);
+                        }
+                    }
+                }
+            }
+        }
+    }
     sort(entries.begin(), entries.end(),
          [](const PdataEntry& a, const PdataEntry& b) { return a.begin_rva < b.begin_rva; });
     const uint64_t pdata_rva64 = (uint64_t)sec_stub->VirtualAddress + kPdataOffset;

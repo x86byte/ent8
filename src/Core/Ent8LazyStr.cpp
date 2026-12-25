@@ -61,30 +61,62 @@ namespace {
     static bool is_ephemeral_safe_api(const string& lower_name) {
         static const char* const kSafeApis[] = {
             "puts",
+            "fputs",
+            "fputws",
+            "wputs",
+            "_putws",
             "strlen",
+            "wcslen",
+            "memcmp",
             "outputdebugstringa",
+            "outputdebugstringw",
             "loadlibrarya",
+            "loadlibraryw",
             "getmodulehandlea",
+            "getmodulehandlew",
             "lstrlena",
+            "lstrlenw",
             "printf",
+            "wprintf",
             "fprintf",
             "sprintf",
+            "swprintf",
+            "snprintf",
+            "_snprintf",
             "vprintf",
+            "vsnprintf",
+            "_vsnprintf",
+            "_vfprintf_l",
+            "_vprintf_l",
+            "__stdio_common_vfprintf",
+            "__stdio_common_vswprintf",
+            "__stdio_common_vsprintf",
+            "__stdio_common_vfwprintf",
+            "__stdio_common_vsnprintf_s",
             "strcmp",
             "strncmp",
             "_stricmp",
             "stricmp",
-            "strchr",
-            "strstr",
+            "wcscmp",
+            "wcsncmp",
+            "_wcsicmp",
             "lstrcmpa",
+            "lstrcmpw",
             "lstrcmpia",
+            "lstrcmpiw",
             "messageboxa",
+            "messageboxw",
             "createfilea",
+            "createfilew",
             "getprocaddress",
             "regopenkeyexa",
+            "regopenkeyexw",
             "deletefilea",
+            "deletefilew",
             "getfileattributesa",
+            "getfileattributesw",
             "setconsoletitlea",
+            "setconsoletitlew",
             "getenv",
             "atoi",
             "atof",
@@ -98,22 +130,499 @@ namespace {
         return false;
     }
 
-    static bool is_rcx_family(ZydisRegister r) {
-        return r == ZYDIS_REGISTER_RCX || r == ZYDIS_REGISTER_ECX || r == ZYDIS_REGISTER_CX || r == ZYDIS_REGISTER_CL ||
-               r == ZYDIS_REGISTER_CH;
+    static int gpr64_idx(ZydisRegister r) {
+        switch (r) {
+        case ZYDIS_REGISTER_RAX:
+        case ZYDIS_REGISTER_EAX:
+        case ZYDIS_REGISTER_AX:
+        case ZYDIS_REGISTER_AL:
+        case ZYDIS_REGISTER_AH:
+            return 0;
+        case ZYDIS_REGISTER_RCX:
+        case ZYDIS_REGISTER_ECX:
+        case ZYDIS_REGISTER_CX:
+        case ZYDIS_REGISTER_CL:
+        case ZYDIS_REGISTER_CH:
+            return 1;
+        case ZYDIS_REGISTER_RDX:
+        case ZYDIS_REGISTER_EDX:
+        case ZYDIS_REGISTER_DX:
+        case ZYDIS_REGISTER_DL:
+        case ZYDIS_REGISTER_DH:
+            return 2;
+        case ZYDIS_REGISTER_RBX:
+        case ZYDIS_REGISTER_EBX:
+        case ZYDIS_REGISTER_BX:
+        case ZYDIS_REGISTER_BL:
+        case ZYDIS_REGISTER_BH:
+            return 3;
+        case ZYDIS_REGISTER_RSP:
+        case ZYDIS_REGISTER_ESP:
+        case ZYDIS_REGISTER_SP:
+        case ZYDIS_REGISTER_SPL:
+            return 4;
+        case ZYDIS_REGISTER_RBP:
+        case ZYDIS_REGISTER_EBP:
+        case ZYDIS_REGISTER_BP:
+        case ZYDIS_REGISTER_BPL:
+            return 5;
+        case ZYDIS_REGISTER_RSI:
+        case ZYDIS_REGISTER_ESI:
+        case ZYDIS_REGISTER_SI:
+        case ZYDIS_REGISTER_SIL:
+            return 6;
+        case ZYDIS_REGISTER_RDI:
+        case ZYDIS_REGISTER_EDI:
+        case ZYDIS_REGISTER_DI:
+        case ZYDIS_REGISTER_DIL:
+            return 7;
+        case ZYDIS_REGISTER_R8:
+        case ZYDIS_REGISTER_R8D:
+        case ZYDIS_REGISTER_R8W:
+        case ZYDIS_REGISTER_R8B:
+            return 8;
+        case ZYDIS_REGISTER_R9:
+        case ZYDIS_REGISTER_R9D:
+        case ZYDIS_REGISTER_R9W:
+        case ZYDIS_REGISTER_R9B:
+            return 9;
+        case ZYDIS_REGISTER_R10:
+        case ZYDIS_REGISTER_R10D:
+        case ZYDIS_REGISTER_R10W:
+        case ZYDIS_REGISTER_R10B:
+            return 10;
+        case ZYDIS_REGISTER_R11:
+        case ZYDIS_REGISTER_R11D:
+        case ZYDIS_REGISTER_R11W:
+        case ZYDIS_REGISTER_R11B:
+            return 11;
+        case ZYDIS_REGISTER_R12:
+        case ZYDIS_REGISTER_R12D:
+        case ZYDIS_REGISTER_R12W:
+        case ZYDIS_REGISTER_R12B:
+            return 12;
+        case ZYDIS_REGISTER_R13:
+        case ZYDIS_REGISTER_R13D:
+        case ZYDIS_REGISTER_R13W:
+        case ZYDIS_REGISTER_R13B:
+            return 13;
+        case ZYDIS_REGISTER_R14:
+        case ZYDIS_REGISTER_R14D:
+        case ZYDIS_REGISTER_R14W:
+        case ZYDIS_REGISTER_R14B:
+            return 14;
+        case ZYDIS_REGISTER_R15:
+        case ZYDIS_REGISTER_R15D:
+        case ZYDIS_REGISTER_R15W:
+        case ZYDIS_REGISTER_R15B:
+            return 15;
+        default:
+            return -1;
+        }
     }
 
-    static bool insn_touches_rcx(const obfuscator::DecodedInsn* z) {
+    static int arg_reg_idx_from_zydis(ZydisRegister r) {
+        if (r == ZYDIS_REGISTER_RCX)
+            return 0;
+        if (r == ZYDIS_REGISTER_RDX)
+            return 1;
+        if (r == ZYDIS_REGISTER_R8)
+            return 2;
+        if (r == ZYDIS_REGISTER_R9)
+            return 3;
+        return -1;
+    }
+
+    static int arg_gpr_idx(uint8_t arg_idx) {
+        static const int kMap[4] = {1, 2, 8, 9};
+        return kMap[arg_idx & 3u];
+    }
+
+    static ZydisRegister arg_zydis_reg(uint8_t arg_idx) {
+        static const ZydisRegister kMap[4] = {ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX, ZYDIS_REGISTER_R8,
+                                              ZYDIS_REGISTER_R9};
+        return kMap[arg_idx & 3u];
+    }
+
+    static asmjit::x86::Gp arg_asmjit_reg(uint8_t arg_idx) {
+        static const asmjit::x86::Gp kMap[4] = {asmjit::x86::rcx, asmjit::x86::rdx, asmjit::x86::r8, asmjit::x86::r9};
+        return kMap[arg_idx & 3u];
+    }
+
+    static bool insn_touches_arg_reg(const obfuscator::DecodedInsn* z, uint8_t arg_idx) {
+        if (!z)
+            return true;
+        const int want = arg_gpr_idx(arg_idx);
+        for (uint8_t i = 0; i < z->info.operand_count; ++i) {
+            const auto& op = z->operands[i];
+            if (op.type == ZYDIS_OPERAND_TYPE_REGISTER && gpr64_idx(op.reg.value) == want)
+                return true;
+            if (op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                (gpr64_idx(op.mem.base) == want || gpr64_idx(op.mem.index) == want))
+                return true;
+        }
+        return false;
+    }
+
+    static bool insn_writes_stack_arg_slot(const obfuscator::DecodedInsn* z) {
         if (!z)
             return true;
         for (uint8_t i = 0; i < z->info.operand_count; ++i) {
             const auto& op = z->operands[i];
-            if (op.type == ZYDIS_OPERAND_TYPE_REGISTER && is_rcx_family(op.reg.value))
-                return true;
-            if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && (is_rcx_family(op.mem.base) || is_rcx_family(op.mem.index)))
-                return true;
+            if (op.type != ZYDIS_OPERAND_TYPE_MEMORY)
+                continue;
+            if ((op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) == 0)
+                continue;
+            if (op.mem.base == ZYDIS_REGISTER_RSP) {
+                if (op.mem.index != ZYDIS_REGISTER_NONE || op.mem.disp.value >= 0x20)
+                    return true;
+            }
         }
         return false;
+    }
+
+    // Conservative static escape analysis for direct CALL rel32 targets: returns true only when
+    // the argument pointer never escapes to heap/globals/return-value/unknown-callees (depth <= 2)
+    // and the callee never reads caller stack arguments at [rsp + >=0x28].
+    static bool is_callee_arg_non_escaping(const uint8_t* buf, uint32_t txt_start, uint32_t txt_end,
+                                           const unordered_map<uint32_t, string>& iat_name_map, uint32_t root_rva,
+                                           uint8_t arg_idx, int depth, int& budget) {
+        if (depth > 2 || root_rva < txt_start || root_rva >= txt_end || budget <= 0)
+            return false;
+        constexpr uint32_t kCallerSavedMask =
+            (1u << 0) | (1u << 1) | (1u << 2) | (1u << 8) | (1u << 9) | (1u << 10) | (1u << 11);
+        constexpr uint32_t kArgRegsMask = (1u << 1) | (1u << 2) | (1u << 8) | (1u << 9);
+
+        struct State {
+            uint32_t rva;
+            uint32_t taint;
+            uint8_t shadow; // bits 0..3 correspond to [entry_rsp + 0x08, 0x10, 0x18, 0x20]
+            int32_t sp_delta;
+        };
+
+        auto shadow_bit_for = [](int64_t rel_entry_rsp) -> int {
+            if (rel_entry_rsp == 0x08)
+                return 0;
+            if (rel_entry_rsp == 0x10)
+                return 1;
+            if (rel_entry_rsp == 0x18)
+                return 2;
+            if (rel_entry_rsp == 0x20)
+                return 3;
+            return -1;
+        };
+
+        vector<State> work;
+        work.push_back({root_rva, 1u << arg_gpr_idx(arg_idx), 0u, 0});
+        unordered_map<uint64_t, int32_t> seen_sp;
+        while (!work.empty()) {
+            State st = work.back();
+            work.pop_back();
+            if (--budget <= 0)
+                return false;
+            if (st.rva < txt_start || st.rva >= txt_end)
+                return false;
+            const uint64_t key = ((uint64_t)st.rva << 20) | ((uint64_t)(st.taint & 0xFFFFu) << 4) | (st.shadow & 0xFu);
+            auto sit = seen_sp.find(key);
+            if (sit != seen_sp.end()) {
+                if (sit->second != st.sp_delta)
+                    return false;
+                continue;
+            }
+            seen_sp[key] = st.sp_delta;
+
+            obfuscator::DecodedInsn d{};
+            if (!obfuscator::fast_decode(buf + st.rva, txt_end - st.rva, (uint64_t)buf + st.rva, d) ||
+                d.info.length == 0)
+                return false;
+
+            const auto mn = d.info.mnemonic;
+            const uint32_t next_rva = st.rva + d.info.length;
+
+            // Reject reads of caller stack arguments ([entry_rsp + >=0x28]), RBP-based stack arg reads,
+            // and any RSP aliasing (e.g. mov rbp, rsp; lea rbp, [rsp+...]).
+            for (uint8_t oi = 0; oi < d.info.operand_count; ++oi) {
+                const auto& op = d.operands[oi];
+                if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base == ZYDIS_REGISTER_RSP) {
+                    const int64_t rel = (int64_t)op.mem.disp.value - (int64_t)st.sp_delta;
+                    if (rel >= 0x28 ||
+                        (op.mem.index != ZYDIS_REGISTER_NONE && (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ)))
+                        return false;
+                }
+                if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base == ZYDIS_REGISTER_RBP &&
+                    op.mem.disp.value >= 0x30) {
+                    return false;
+                }
+                if (mn != ZYDIS_MNEMONIC_PUSH && mn != ZYDIS_MNEMONIC_POP && mn != ZYDIS_MNEMONIC_CALL &&
+                    mn != ZYDIS_MNEMONIC_RET && mn != ZYDIS_MNEMONIC_SUB && mn != ZYDIS_MNEMONIC_ADD) {
+                    if (op.type == ZYDIS_OPERAND_TYPE_REGISTER && op.reg.value == ZYDIS_REGISTER_RSP &&
+                        (op.actions & (ZYDIS_OPERAND_ACTION_MASK_READ | ZYDIS_OPERAND_ACTION_MASK_WRITE)) != 0)
+                        return false;
+                    if (mn == ZYDIS_MNEMONIC_LEA && op.type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                        (op.mem.base == ZYDIS_REGISTER_RSP || op.mem.index == ZYDIS_REGISTER_RSP))
+                        return false;
+                }
+            }
+
+            // Reject smuggling a tainted GPR into SIMD/vector/x87 state or memory via string ops.
+            if (st.taint != 0u) {
+                if (mn == ZYDIS_MNEMONIC_STOSB || mn == ZYDIS_MNEMONIC_STOSW || mn == ZYDIS_MNEMONIC_STOSD ||
+                    mn == ZYDIS_MNEMONIC_STOSQ || mn == ZYDIS_MNEMONIC_MOVSB || mn == ZYDIS_MNEMONIC_MOVSW ||
+                    mn == ZYDIS_MNEMONIC_MOVSD || mn == ZYDIS_MNEMONIC_MOVSQ) {
+                    if (st.taint & ((1u << 0) | (1u << 6) | (1u << 7)))
+                        return false;
+                }
+                bool has_tainted_op = false;
+                bool has_non_gpr_op = false;
+                for (uint8_t oi = 0; oi < d.info.operand_count; ++oi) {
+                    const auto& op = d.operands[oi];
+                    if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                        const int g = gpr64_idx(op.reg.value);
+                        if (g >= 0 && (st.taint & (1u << g)) != 0u)
+                            has_tainted_op = true;
+                        else if (g < 0 && op.reg.value != ZYDIS_REGISTER_RFLAGS && op.reg.value != ZYDIS_REGISTER_RIP &&
+                                 op.reg.value != ZYDIS_REGISTER_EFLAGS)
+                            has_non_gpr_op = true;
+                    }
+                }
+                if (has_tainted_op && has_non_gpr_op)
+                    return false;
+            }
+
+            if (mn == ZYDIS_MNEMONIC_RET || mn == ZYDIS_MNEMONIC_IRET || mn == ZYDIS_MNEMONIC_IRETD ||
+                mn == ZYDIS_MNEMONIC_IRETQ) {
+                if ((st.taint & 1u) != 0u) // returning tainted pointer in RAX
+                    return false;
+                continue;
+            }
+            if (mn == ZYDIS_MNEMONIC_INT || mn == ZYDIS_MNEMONIC_INT3 || mn == ZYDIS_MNEMONIC_SYSCALL ||
+                mn == ZYDIS_MNEMONIC_SYSENTER) {
+                if (st.taint != 0u || st.shadow != 0u)
+                    return false;
+                continue;
+            }
+            if (mn == ZYDIS_MNEMONIC_PUSH) {
+                if (d.info.operand_count >= 1 && d.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                    int g = gpr64_idx(d.operands[0].reg.value);
+                    if (g >= 0 && (st.taint & (1u << g)) != 0u)
+                        return false;
+                }
+                work.push_back({next_rva, st.taint, st.shadow, st.sp_delta + 8});
+                continue;
+            }
+            if (mn == ZYDIS_MNEMONIC_POP) {
+                if (d.info.operand_count >= 1 && d.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                    int g = gpr64_idx(d.operands[0].reg.value);
+                    if (g >= 0)
+                        st.taint &= ~(1u << g);
+                }
+                work.push_back({next_rva, st.taint, st.shadow, st.sp_delta - 8});
+                continue;
+            }
+            if (mn == ZYDIS_MNEMONIC_CALL) {
+                const uint32_t arg_taint = st.taint & kArgRegsMask;
+                if (d.info.operand_count >= 1 && d.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                    d.operands[0].imm.is_relative) {
+                    const int64_t tgt64 = (int64_t)next_rva + d.operands[0].imm.value.s;
+                    if (tgt64 < (int64_t)txt_start || tgt64 >= (int64_t)txt_end)
+                        return false;
+                    if (arg_taint != 0u) {
+                        for (uint8_t ai = 0; ai < 4u; ++ai) {
+                            if ((arg_taint & (1u << arg_gpr_idx(ai))) != 0u) {
+                                if (!is_callee_arg_non_escaping(buf, txt_start, txt_end, iat_name_map, (uint32_t)tgt64,
+                                                                ai, depth + 1, budget))
+                                    return false;
+                            }
+                        }
+                    }
+                    work.push_back({next_rva, st.taint & ~kCallerSavedMask, st.shadow, st.sp_delta});
+                    continue;
+                }
+                if (d.info.operand_count >= 1 && d.operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                    d.operands[0].mem.base == ZYDIS_REGISTER_RIP) {
+                    const int64_t iat64 = (int64_t)next_rva + d.operands[0].mem.disp.value;
+                    if (arg_taint != 0u && (iat64 <= 0 || !iat_name_map.count((uint32_t)iat64)))
+                        return false;
+                    work.push_back({next_rva, st.taint & ~kCallerSavedMask, st.shadow, st.sp_delta});
+                    continue;
+                }
+                if (st.taint != 0u || st.shadow != 0u)
+                    return false;
+                work.push_back({next_rva, st.taint & ~kCallerSavedMask, st.shadow, st.sp_delta});
+                continue;
+            }
+            if (mn == ZYDIS_MNEMONIC_JMP) {
+                if (d.info.operand_count >= 1 && d.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                    d.operands[0].imm.is_relative) {
+                    const int64_t tgt64 = (int64_t)next_rva + d.operands[0].imm.value.s;
+                    if (tgt64 < (int64_t)txt_start || tgt64 >= (int64_t)txt_end)
+                        return false;
+                    work.push_back({(uint32_t)tgt64, st.taint, st.shadow, st.sp_delta});
+                    continue;
+                }
+                if (d.info.operand_count >= 1 && d.operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                    d.operands[0].mem.base == ZYDIS_REGISTER_RIP) {
+                    const int64_t iat64 = (int64_t)next_rva + d.operands[0].mem.disp.value;
+                    if ((st.taint & kArgRegsMask) != 0u && (iat64 <= 0 || !iat_name_map.count((uint32_t)iat64)))
+                        return false;
+                    continue;
+                }
+                if (st.taint != 0u || st.shadow != 0u)
+                    return false;
+                continue;
+            }
+            if (d.info.meta.category == ZYDIS_CATEGORY_COND_BR) {
+                if (d.info.operand_count >= 1 && d.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                    d.operands[0].imm.is_relative) {
+                    const int64_t tgt64 = (int64_t)next_rva + d.operands[0].imm.value.s;
+                    if (tgt64 >= (int64_t)txt_start && tgt64 < (int64_t)txt_end)
+                        work.push_back({(uint32_t)tgt64, st.taint, st.shadow, st.sp_delta});
+                    else
+                        return false;
+                }
+                work.push_back({next_rva, st.taint, st.shadow, st.sp_delta});
+                continue;
+            }
+
+            // Track frame size adjustments on RSP; reject non-immediate RSP mutations.
+            if (mn == ZYDIS_MNEMONIC_SUB || mn == ZYDIS_MNEMONIC_ADD) {
+                if (d.info.operand_count >= 2 && d.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                    d.operands[0].reg.value == ZYDIS_REGISTER_RSP) {
+                    if (d.operands[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                        return false;
+                    const int64_t imm = d.operands[1].imm.value.s;
+                    const int32_t ns =
+                        (mn == ZYDIS_MNEMONIC_SUB) ? (int32_t)(st.sp_delta + imm) : (int32_t)(st.sp_delta - imm);
+                    if (ns < -0x10000 || ns > 0x10000)
+                        return false;
+                    work.push_back({next_rva, st.taint, st.shadow, ns});
+                    continue;
+                }
+                if (d.info.operand_count >= 2 && d.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                    d.operands[1].reg.value == ZYDIS_REGISTER_RSP)
+                    return false;
+            }
+
+            // Update taint for MOV, LEA, ADD/SUB imm, and conservative stores.
+            uint32_t nt = st.taint;
+            uint8_t nsh = st.shadow;
+            if (mn == ZYDIS_MNEMONIC_MOV && d.info.operand_count >= 2) {
+                const auto& dst = d.operands[0];
+                const auto& src = d.operands[1];
+                if (dst.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                    const int dg = gpr64_idx(dst.reg.value);
+                    if (dg >= 0) {
+                        nt &= ~(1u << dg);
+                        if (src.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                            const int sg = gpr64_idx(src.reg.value);
+                            if (sg >= 0 && (st.taint & (1u << sg)) != 0u)
+                                nt |= (1u << dg);
+                        } else if (src.type == ZYDIS_OPERAND_TYPE_MEMORY && src.mem.base == ZYDIS_REGISTER_RSP &&
+                                   src.mem.index == ZYDIS_REGISTER_NONE) {
+                            const int sb = shadow_bit_for((int64_t)src.mem.disp.value - (int64_t)st.sp_delta);
+                            if (sb >= 0 && (st.shadow & (1u << sb)) != 0u)
+                                nt |= (1u << dg);
+                        }
+                    }
+                } else if (dst.type == ZYDIS_OPERAND_TYPE_MEMORY && src.type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                    const int sg = gpr64_idx(src.reg.value);
+                    const bool src_tainted = (sg >= 0) && ((st.taint & (1u << sg)) != 0u);
+                    if (dst.mem.base == ZYDIS_REGISTER_RSP && dst.mem.index == ZYDIS_REGISTER_NONE) {
+                        const int sb = shadow_bit_for((int64_t)dst.mem.disp.value - (int64_t)st.sp_delta);
+                        if (sb >= 0) {
+                            if (src_tainted)
+                                nsh |= (uint8_t)(1u << sb);
+                            else
+                                nsh &= (uint8_t)~(1u << sb);
+                        } else if (src_tainted) {
+                            return false;
+                        }
+                    } else if (src_tainted) {
+                        return false;
+                    }
+                }
+            } else if (mn == ZYDIS_MNEMONIC_LEA && d.info.operand_count >= 2 &&
+                       d.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                       d.operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+                const int dg = gpr64_idx(d.operands[0].reg.value);
+                if (dg >= 0) {
+                    const int bg = gpr64_idx(d.operands[1].mem.base);
+                    const int ig = gpr64_idx(d.operands[1].mem.index);
+                    const bool t = ((bg >= 0) && ((st.taint & (1u << bg)) != 0u)) ||
+                                   ((ig >= 0) && ((st.taint & (1u << ig)) != 0u));
+                    if (t)
+                        nt |= (1u << dg);
+                    else
+                        nt &= ~(1u << dg);
+                }
+            } else if ((mn == ZYDIS_MNEMONIC_ADD || mn == ZYDIS_MNEMONIC_SUB) && d.info.operand_count >= 2 &&
+                       d.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                       d.operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                // Pointer arithmetic preserves taint.
+            } else if (mn >= ZYDIS_MNEMONIC_CMOVB && mn <= ZYDIS_MNEMONIC_CMOVZ && d.info.operand_count >= 2 &&
+                       d.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                const int dg = gpr64_idx(d.operands[0].reg.value);
+                if (dg >= 0) {
+                    if (d.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                        const int sg = gpr64_idx(d.operands[1].reg.value);
+                        if (sg >= 0 && (st.taint & (1u << sg)) != 0u)
+                            nt |= (1u << dg);
+                    } else if (d.operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                               d.operands[1].mem.base == ZYDIS_REGISTER_RSP &&
+                               d.operands[1].mem.index == ZYDIS_REGISTER_NONE) {
+                        const int sb = shadow_bit_for((int64_t)d.operands[1].mem.disp.value - (int64_t)st.sp_delta);
+                        if (sb >= 0 && (st.shadow & (1u << sb)) != 0u)
+                            nt |= (1u << dg);
+                    }
+                }
+            } else if (mn == ZYDIS_MNEMONIC_XCHG && d.info.operand_count >= 2) {
+                if (d.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                    d.operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                    const int g0 = gpr64_idx(d.operands[0].reg.value);
+                    const int g1 = gpr64_idx(d.operands[1].reg.value);
+                    if (g0 >= 0 && g1 >= 0) {
+                        const bool t0 = (st.taint & (1u << g0)) != 0u;
+                        const bool t1 = (st.taint & (1u << g1)) != 0u;
+                        nt &= ~((1u << g0) | (1u << g1));
+                        if (t0)
+                            nt |= (1u << g1);
+                        if (t1)
+                            nt |= (1u << g0);
+                    }
+                } else {
+                    for (uint8_t oi = 0; oi < d.info.operand_count; ++oi) {
+                        if (d.operands[oi].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                            const int g = gpr64_idx(d.operands[oi].reg.value);
+                            if (g >= 0 && (st.taint & (1u << g)) != 0u)
+                                return false;
+                        }
+                    }
+                }
+            } else {
+                // Reject any store of a tainted GPR value (e.g. CMPXCHG/MOVS/STOS/XADD to memory).
+                bool mem_written = false;
+                bool src_reg_tainted = false;
+                for (uint8_t oi = 0; oi < d.info.operand_count; ++oi) {
+                    const auto& op = d.operands[oi];
+                    if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0)
+                        mem_written = true;
+                    if (op.type == ZYDIS_OPERAND_TYPE_REGISTER && (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) != 0) {
+                        const int sg = gpr64_idx(op.reg.value);
+                        if (sg >= 0 && (st.taint & (1u << sg)) != 0u)
+                            src_reg_tainted = true;
+                    }
+                    if (op.type == ZYDIS_OPERAND_TYPE_REGISTER && (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0) {
+                        const int dg = gpr64_idx(op.reg.value);
+                        if (dg >= 0)
+                            nt &= ~(1u << dg);
+                    }
+                }
+                if (mem_written && src_reg_tainted)
+                    return false;
+            }
+            work.push_back({next_rva, nt, nsh, st.sp_delta});
+        }
+        return true;
     }
 
 } // namespace
@@ -612,31 +1121,72 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
             st.str_rva = elig[(size_t)ei].rva;
             st.blen = elig[(size_t)ei].blen;
 
-            // Check tight Tier 1 ephemeral pattern: LEA rcx, [str]; (0..4 non-branch/non-rcx insns); CALL [iat]
-            if (reg == ZYDIS_REGISTER_RCX) {
-                for (size_t j = i + 1u; j < fn.pre_insns.size() && j <= i + 5u; ++j) {
-                    if (fn_branch_targets.count(iids[j]))
-                        break;
-                    const auto& dj = decoded[j];
-                    const auto& pj = fn.pre_insns[j];
-                    if ((dj.info.mnemonic == ZYDIS_MNEMONIC_CALL || dj.info.mnemonic == ZYDIS_MNEMONIC_JMP) &&
-                        (pj.flags & 2u) != 0 && pj.rel_size == 32u && dj.info.operand_count >= 1 &&
-                        dj.operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
-                        dj.operands[0].mem.base == ZYDIS_REGISTER_RIP) {
-                        const int64_t iat_rva64 =
-                            (int64_t)rvas[j] + (int64_t)dj.info.length + dj.operands[0].mem.disp.value;
-                        if (iat_rva64 > 0 && iat_rva64 < (int64_t)buf_sz && iat_name_map.count((uint32_t)iat_rva64)) {
-                            st.ephemeral = true;
-                            st.call_rva = rvas[j];
-                            st.iat_rva = (uint32_t)iat_rva64;
-                        }
+            // Check tight Tier 1 ephemeral pattern: LEA arg_reg, [str]; (0..4 non-branch/non-arg insns); CALL [iat] or
+            // verified direct CALL rel32.
+            const int arg_idx = arg_reg_idx_from_zydis(reg);
+            if (arg_idx >= 0) {
+                bool stack_arg_hazard = false;
+                const size_t scan_lo = (i >= 48u ? i - 48u : 0u);
+                for (size_t pk = i; pk > scan_lo;) {
+                    --pk;
+                    DecodedInsn dpk{};
+                    if (!fast_decode(buf + rvas[pk], fn.pre_insns[pk].len, fb + rvas[pk], dpk)) {
+                        stack_arg_hazard = true;
                         break;
                     }
-                    if ((pj.flags & 4u) != 0 || dj.info.meta.category == ZYDIS_CATEGORY_COND_BR ||
-                        dj.info.meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
-                        dj.info.meta.category == ZYDIS_CATEGORY_CALL || dj.info.meta.category == ZYDIS_CATEGORY_RET ||
-                        insn_touches_rcx(&dj)) {
+                    if (dpk.info.meta.category == ZYDIS_CATEGORY_CALL || dpk.info.meta.category == ZYDIS_CATEGORY_RET)
                         break;
+                    if (insn_writes_stack_arg_slot(&dpk)) {
+                        stack_arg_hazard = true;
+                        break;
+                    }
+                }
+                if (!stack_arg_hazard) {
+                    for (size_t j = i + 1u; j < fn.pre_insns.size() && j <= i + 5u; ++j) {
+                        if (fn_branch_targets.count(iids[j]))
+                            break;
+                        const auto& dj = decoded[j];
+                        const auto& pj = fn.pre_insns[j];
+                        if (insn_writes_stack_arg_slot(&dj))
+                            break;
+                        if (dj.info.mnemonic == ZYDIS_MNEMONIC_CALL || dj.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
+                            if ((pj.flags & 2u) != 0 && pj.rel_size == 32u && dj.info.operand_count >= 1 &&
+                                dj.operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                                dj.operands[0].mem.base == ZYDIS_REGISTER_RIP) {
+                                const int64_t iat_rva64 =
+                                    (int64_t)rvas[j] + (int64_t)dj.info.length + dj.operands[0].mem.disp.value;
+                                if (iat_rva64 > 0 && iat_rva64 < (int64_t)buf_sz &&
+                                    iat_name_map.count((uint32_t)iat_rva64)) {
+                                    st.ephemeral = true;
+                                    st.call_rva = rvas[j];
+                                    st.iat_rva = (uint32_t)iat_rva64;
+                                    st.arg_reg_idx = (uint8_t)arg_idx;
+                                }
+                            } else if (dj.info.operand_count >= 1 &&
+                                       dj.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                                       dj.operands[0].imm.is_relative) {
+                                const int64_t tgt_rva64 =
+                                    (int64_t)rvas[j] + (int64_t)dj.info.length + dj.operands[0].imm.value.s;
+                                if (tgt_rva64 >= (int64_t)txt_start && tgt_rva64 < (int64_t)txt_end) {
+                                    int budget = 256;
+                                    if (is_callee_arg_non_escaping(buf, txt_start, txt_end, iat_name_map,
+                                                                   (uint32_t)tgt_rva64, (uint8_t)arg_idx, 0, budget)) {
+                                        st.ephemeral = true;
+                                        st.call_rva = rvas[j];
+                                        st.direct_call_rva = (uint32_t)tgt_rva64;
+                                        st.arg_reg_idx = (uint8_t)arg_idx;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        if ((pj.flags & 4u) != 0 || dj.info.meta.category == ZYDIS_CATEGORY_COND_BR ||
+                            dj.info.meta.category == ZYDIS_CATEGORY_UNCOND_BR ||
+                            dj.info.meta.category == ZYDIS_CATEGORY_CALL ||
+                            dj.info.meta.category == ZYDIS_CATEGORY_RET ||
+                            insn_touches_arg_reg(&dj, (uint8_t)arg_idx)) {
+                            break;
+                        }
                     }
                 }
             }
@@ -665,9 +1215,15 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
 
     // Allocate masked descriptors and Tier 2 RW cache slots inside .ndata[pool_off .. SizeOfRawData).
     // Layout: descriptors grow upward from pool_off; Tier 2 plaintext cache slots grow downward from end.
+    // Fill unused pool space and uninitialized slots with PRNG decoy bytes (no zero-filled cave).
     uint32_t desc_cur = pool_off;
     uint32_t slot_cur = sec_keys->SizeOfRawData;
-    memset(buf + pool_rva, 0, kLazyPoolReserve);
+    for (uint32_t off = 0; off + 4u <= kLazyPoolReserve; off += 4u) {
+        const uint32_t rv = ent8_rand32() ^ (off * 0x9E3779B9u);
+        memcpy(buf + pool_rva + off, &rv, sizeof(rv));
+    }
+    for (uint32_t off = (kLazyPoolReserve & ~3u); off < kLazyPoolReserve; ++off)
+        buf[pool_rva + off] = static_cast<uint8_t>(ent8_rand32());
 
     for (auto& ci : elig) {
         if (ci.bad || ci.sites.empty())
@@ -722,6 +1278,10 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         lazy_str_spans_.push_back({ci.rva, ci.rva + ci.blen});
 
         for (auto st : ci.sites) {
+            // Never dispatch lazy_eph_helper on a mixed Tier 1/Tier 2 descriptor because lazy_helper
+            // wipes the descriptor keys once the Tier 2 slot is populated (state -> 1).
+            if (!ci.all_ephemeral)
+                st.ephemeral = false;
             st.desc_rva = desc_rva;
             const size_t sidx = lazy_sites_.size();
             lazy_site_by_lea_rva_[st.lea_rva] = sidx;
@@ -862,6 +1422,9 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
 
     a.mov(x86::r15, x86::rcx); // desc ptr
     a.mov(x86::rdi, x86::rdx); // ephemeral stack buffer
+    asmjit::Label eph_bail = a.newLabel();
+    a.cmp(x86::dword_ptr(x86::r15, 20), 0);
+    a.jne(eph_bail);
     a.mov(x86::eax, x86::r15d);
     a.sub(x86::eax, x86::r11d);
     a.imul(x86::eax, x86::eax, (int32_t)lazy_tbl_mul_);
@@ -887,6 +1450,12 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
     a.call(decrypt_core);
     a.pop(x86::rax);
     a.pop(x86::r15);
+    asmjit::Label eph_done = a.newLabel();
+    a.jmp(eph_done);
+    a.bind(eph_bail);
+    a.mov(x86::byte_ptr(x86::rdi), 0);
+    a.mov(x86::rax, x86::rdi);
+    a.bind(eph_done);
     a.pop(x86::r15);
     a.pop(x86::r14);
     a.pop(x86::r13);
@@ -1182,27 +1751,49 @@ bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func
         const int bid = ins.block_id;
         const int preserved_id = ins.inst_id;
 
-        // Check Tier 1 ephemeral rewrite: LEA rcx, [str] ... CALL [iat_rva] in same basic block.
-        if (st.ephemeral && st.call_rva != 0 && dst_reg == ZYDIS_REGISTER_RCX) {
-            size_t call_idx = SIZE_MAX;
-            for (size_t j = i + 1u; j < func->instructions.size() && j <= i + 6u; ++j) {
-                if (func->instructions[j].block_id != bid)
-                    break;
-                if (func->instructions[j].runtime_address == fb + st.call_rva) {
-                    call_idx = j;
+        // Check Tier 1 ephemeral rewrite: LEA arg_reg, [str] ... CALL [iat_rva] or verified direct CALL rel32.
+        if (st.ephemeral && st.call_rva != 0 && dst_reg == arg_zydis_reg(st.arg_reg_idx)) {
+            bool stack_arg_hazard = false;
+            const size_t scan_lo = (i >= 48u ? i - 48u : 0u);
+            for (size_t pk = i; pk > scan_lo;) {
+                --pk;
+                if (func->instructions[pk].runtime_address == 0)
+                    continue;
+                const auto* zpk = func->instructions[pk].zyinstr;
+                if (!zpk) {
+                    stack_arg_hazard = true;
                     break;
                 }
-                if (branch_targets.count(func->instructions[j].inst_id))
+                if (zpk->info.meta.category == ZYDIS_CATEGORY_CALL || zpk->info.meta.category == ZYDIS_CATEGORY_RET)
                     break;
-                if (func->instructions[j].runtime_address != 0 && insn_touches_rcx(func->instructions[j].zyinstr))
+                if (insn_writes_stack_arg_slot(zpk)) {
+                    stack_arg_hazard = true;
                     break;
+                }
+            }
+            size_t call_idx = SIZE_MAX;
+            if (!stack_arg_hazard) {
+                for (size_t j = i + 1u; j < func->instructions.size() && j <= i + 6u; ++j) {
+                    if (func->instructions[j].block_id != bid)
+                        break;
+                    if (func->instructions[j].runtime_address == fb + st.call_rva) {
+                        call_idx = j;
+                        break;
+                    }
+                    if (branch_targets.count(func->instructions[j].inst_id))
+                        break;
+                    if (func->instructions[j].runtime_address != 0 &&
+                        (insn_touches_arg_reg(func->instructions[j].zyinstr, st.arg_reg_idx) ||
+                         insn_writes_stack_arg_slot(func->instructions[j].zyinstr)))
+                        break;
+                }
             }
             if (call_idx != SIZE_MAX) {
                 const int call_id = func->instructions[call_idx].inst_id;
                 const bool is_tail_jmp = func->instructions[call_idx].zyinstr &&
                                          func->instructions[call_idx].zyinstr->info.mnemonic == ZYDIS_MNEMONIC_JMP;
                 const uint32_t aligned_buf = (st.blen + 15u) & ~15u;
-                const uint32_t frame_sz = 0x20u + aligned_buf;
+                const uint32_t frame_sz = 0x50u + aligned_buf;
 
                 asmjit::CodeHolder ch;
                 ch.init(rt.environment());
@@ -1211,24 +1802,36 @@ bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func
                 a.mov(x86::rbx, x86::rsp);
                 a.and_(x86::rsp, -16);
                 a.sub(x86::rsp, (int32_t)frame_sz);
+                a.mov(x86::qword_ptr(x86::rsp, 0x20), x86::rcx);
+                a.mov(x86::qword_ptr(x86::rsp, 0x28), x86::rdx);
+                a.mov(x86::qword_ptr(x86::rsp, 0x30), x86::r8);
+                a.mov(x86::qword_ptr(x86::rsp, 0x38), x86::r9);
+                a.mov(x86::qword_ptr(x86::rsp, 0x40), x86::rax);
                 const size_t lea_desc_off = ch.textSection()->buffer().size();
                 a.lea(x86::rcx, x86::qword_ptr(x86::rip, 0));
-                a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x20));
+                a.lea(x86::rdx, x86::qword_ptr(x86::rsp, 0x50));
                 const size_t call_eph_off = ch.textSection()->buffer().size();
                 a.call(x86::qword_ptr(x86::rip, 0)); // placeholder patched to E8 rel32 below
-                a.lea(x86::rcx, x86::qword_ptr(x86::rsp, 0x20));
-                const size_t call_iat_off = ch.textSection()->buffer().size();
-                a.call(x86::qword_ptr(x86::rip, 0));
+                a.mov(x86::rcx, x86::qword_ptr(x86::rsp, 0x20));
+                a.mov(x86::rdx, x86::qword_ptr(x86::rsp, 0x28));
+                a.mov(x86::r8, x86::qword_ptr(x86::rsp, 0x30));
+                a.mov(x86::r9, x86::qword_ptr(x86::rsp, 0x38));
+                a.mov(x86::rax, x86::qword_ptr(x86::rsp, 0x40));
+                a.lea(arg_asmjit_reg(st.arg_reg_idx), x86::qword_ptr(x86::rsp, 0x50));
+                const size_t call_tgt_off = ch.textSection()->buffer().size();
+                a.call(x86::qword_ptr(x86::rip, 0)); // patched to IAT FF15 or direct E8 rel32 below
                 a.push(x86::rax);
+                a.push(x86::rdx);
                 a.push(x86::rdi);
                 a.push(x86::rcx);
                 a.cld();
-                a.lea(x86::rdi, x86::qword_ptr(x86::rsp, 0x38));
+                a.lea(x86::rdi, x86::qword_ptr(x86::rsp, 0x70));
                 a.mov(x86::ecx, (int32_t)st.blen);
                 a.xor_(x86::eax, x86::eax);
                 a.rep().stosb();
                 a.pop(x86::rcx);
                 a.pop(x86::rdi);
+                a.pop(x86::rdx);
                 a.pop(x86::rax);
                 a.mov(x86::rsp, x86::rbx);
                 a.pop(x86::rbx);
@@ -1250,10 +1853,16 @@ bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func
                         thunk.push_back(
                             make_rel_insn(func->func_id, bid, b, 5, 1, fb + lazy_eph_helper_rva_, ZYDIS_MNEMONIC_CALL));
                         cur += 6; // skip the 6-byte placeholder call [rip+0]
-                    } else if (cur == call_iat_off) {
-                        uint8_t b[6] = {0xFF, 0x15, 0, 0, 0, 0};
-                        thunk.push_back(
-                            make_rel_insn(func->func_id, bid, b, 6, 2, fb + st.iat_rva, ZYDIS_MNEMONIC_CALL));
+                    } else if (cur == call_tgt_off) {
+                        if (st.direct_call_rva != 0u) {
+                            uint8_t b[5] = {0xE8, 0, 0, 0, 0};
+                            thunk.push_back(make_rel_insn(func->func_id, bid, b, 5, 1, fb + st.direct_call_rva,
+                                                          ZYDIS_MNEMONIC_CALL));
+                        } else {
+                            uint8_t b[6] = {0xFF, 0x15, 0, 0, 0, 0};
+                            thunk.push_back(
+                                make_rel_insn(func->func_id, bid, b, 6, 2, fb + st.iat_rva, ZYDIS_MNEMONIC_CALL));
+                        }
                         cur += 6;
                     } else {
                         DecodedInsn d{};

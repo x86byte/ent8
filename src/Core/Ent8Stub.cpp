@@ -511,14 +511,38 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             if (static_cast<uint64_t>(sec_stub->VirtualAddress) + 8192u + rp_len <= buf_sz64)
                 add_ext_window(sec_stub->VirtualAddress + 8192u, rp_len, 6u);
         }
-        // 4. Fill remaining ExtSealTable slots with pre-decrypt .rdata (flags=5).
+        // 4. Fill remaining ExtSealTable slots with the largest reloc-free .rdata spans (flags=7),
+        // sealed live post-decrypt inside init_go and re-verified at runtime by Variant C.
         if (auto* rd_s = pe->section(".rdata")) {
             if ((rd_s->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u) {
                 const uint32_t rd_start = rd_s->VirtualAddress;
                 const uint32_t rd_span = min(rd_s->Misc.VirtualSize, rd_s->SizeOfRawData);
                 const uint32_t rd_end =
                     static_cast<uint32_t>(min<uint64_t>(buf_sz64, static_cast<uint64_t>(rd_start) + rd_span));
-                add_reloc_free_span(rd_start, rd_end, 2u * 1024u * 1024u, 5u, rdata_excl);
+                vector<pair<uint32_t, uint32_t>> rd_cands;
+                uint32_t cur = rd_start;
+                while (cur + 64u < rd_end) {
+                    auto it = upper_bound(rdata_excl.begin(), rdata_excl.end(), cur,
+                                          [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+                    if (it != rdata_excl.begin() && (it - 1)->second > cur) {
+                        cur = (it - 1)->second;
+                        continue;
+                    }
+                    const uint32_t seg_end = (it != rdata_excl.end() && it->first < rd_end) ? it->first : rd_end;
+                    if (seg_end > cur + 64u)
+                        rd_cands.emplace_back(cur, min<uint32_t>(seg_end - cur, 4096u));
+                    cur = (seg_end < rd_end) ? seg_end : rd_end;
+                }
+                sort(rd_cands.begin(), rd_cands.end(), [](const auto& a, const auto& b) {
+                    if (a.second != b.second)
+                        return a.second > b.second;
+                    return a.first < b.first;
+                });
+                for (const auto& rc : rd_cands) {
+                    if (ext_seal.win_count >= ENT8_EXT_SEAL_MAX_WINS)
+                        break;
+                    add_ext_window(rc.first, rc.second, 7u);
+                }
             }
         }
     }
@@ -812,18 +836,44 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         }
     }
 
+    auto mask_win_field = [&](uint32_t idx, uint32_t field_id) -> uint32_t {
+        return seal_domain_mask(seal_hdr.session_salt, kSealDomWinMeta + idx * 4u + field_id);
+    };
+
+    bool has_ext_f7 = false;
     uint32_t ext_meta_digest = seal_hash_basis_;
     for (uint32_t wi = 0; wi < ext_seal.win_count; ++wi) {
+        const uint32_t raw_rva = ext_seal.windows[wi].rva;
+        const uint32_t raw_len = ext_seal.windows[wi].len;
+        const uint32_t raw_flg = ext_seal.windows[wi].flags;
+        if (raw_flg == 7u) {
+            has_ext_f7 = true;
+            ext_seal.windows[wi].masked_fnv = 0u;
+        } else {
+            const uint32_t w_fnv = fnv1a_span(buf + raw_rva, raw_len);
+            ext_seal.windows[wi].masked_fnv = w_fnv ^ seal_domain_mask(seal_hdr.session_salt, kSealDomWin + 16u + wi);
+        }
+        ext_seal.windows[wi].rva = raw_rva ^ mask_win_field(16u + wi, 0u);
+        ext_seal.windows[wi].len = raw_len ^ mask_win_field(16u + wi, 1u);
+        ext_seal.windows[wi].flags = raw_flg ^ mask_win_field(16u + wi, 2u);
         mix32_hdr(ext_meta_digest, ext_seal.windows[wi].rva);
         mix32_hdr(ext_meta_digest, ext_seal.windows[wi].len);
         mix32_hdr(ext_meta_digest, ext_seal.windows[wi].flags);
-        const uint32_t w_fnv = fnv1a_span(buf + ext_seal.windows[wi].rva, ext_seal.windows[wi].len);
-        ext_seal.windows[wi].masked_fnv = w_fnv ^ seal_domain_mask(seal_hdr.session_salt, kSealDomWin + 16u + wi);
     }
     ext_seal.meta_digest = ext_meta_digest;
 
     uint32_t win_meta_digest = seal_hash_basis_;
+    uint32_t base_win_fnvs[4]{};
     for (uint32_t wi = 0; wi < seal_hdr.win_count; ++wi) {
+        const uint32_t raw_rva = seal_hdr.windows[wi].rva;
+        const uint32_t raw_len = seal_hdr.windows[wi].len;
+        const uint32_t raw_flg = seal_hdr.windows[wi].flags;
+        const uint32_t w_fnv = fnv1a_span(buf + raw_rva, raw_len);
+        base_win_fnvs[wi] = w_fnv;
+        seal_hdr.windows[wi].masked_fnv = w_fnv ^ seal_domain_mask(seal_hdr.session_salt, kSealDomWin + wi);
+        seal_hdr.windows[wi].rva = raw_rva ^ mask_win_field(wi, 0u);
+        seal_hdr.windows[wi].len = raw_len ^ mask_win_field(wi, 1u);
+        seal_hdr.windows[wi].flags = raw_flg ^ mask_win_field(wi, 2u);
         mix32_hdr(win_meta_digest, seal_hdr.windows[wi].rva);
         mix32_hdr(win_meta_digest, seal_hdr.windows[wi].len);
         mix32_hdr(win_meta_digest, seal_hdr.windows[wi].flags);
@@ -831,11 +881,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
 
     uint32_t real_win_mix = seal_hash_basis_ ^ real_hdr_hash;
     mix32_hdr(real_win_mix, win_meta_digest);
-    for (uint32_t w = 0; w < seal_hdr.win_count; ++w) {
-        const uint32_t w_fnv = fnv1a_span(buf + seal_hdr.windows[w].rva, seal_hdr.windows[w].len);
-        seal_hdr.windows[w].masked_fnv = w_fnv ^ seal_domain_mask(seal_hdr.session_salt, kSealDomWin + w);
-        mix32_hdr(real_win_mix, w_fnv);
-    }
+    for (uint32_t w = 0; w < seal_hdr.win_count; ++w)
+        mix32_hdr(real_win_mix, base_win_fnvs[w]);
 
     // Encrypt indirect trampoline slot table and bind its key to real_win_mix.
     uint32_t tramp_tbl_fnv = seal_hash_basis_;
@@ -928,6 +975,28 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         str_cnt = 0;
     }
 
+    auto fill_decoy_bytes = [&](uint32_t rva, uint32_t len) {
+        uint32_t s = ent8_rand32() | 1u;
+        uint8_t* dst = buf + rva;
+        uint32_t i = 0u;
+        for (; i + 4u <= len; i += 4u) {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            memcpy(dst + i, &s, 4u);
+        }
+        for (; i < len; ++i) {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            dst[i] = static_cast<uint8_t>(s);
+        }
+    };
+
+    // Fill unused .ent80 slack with high-entropy decoy bytes before sealing so table boundaries are hidden.
+    if (nd_limit > nd_off && static_cast<uint64_t>(ndata_rva) + nd_limit <= buf_sz64)
+        fill_decoy_bytes(ndata_rva + nd_off, nd_limit - nd_off);
+
     // Seal full ExtSealTable (including unused window slots + padding up to PE_NDATA_TABLES_OFFSET)
     // and full .ent80 table+slack region up to nd_limit (before any mutable lazy pool or tramp table).
     const uint32_t ext_blk_len = PE_NDATA_TABLES_OFFSET - PE_NDATA_EXT_SEAL_OFF;
@@ -943,6 +1012,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         if (tail_end > after_tramp && static_cast<uint64_t>(ndata_rva) + tail_end <= buf_sz64) {
             ent80_tail_off = after_tramp;
             ent80_tail_len = tail_end - after_tramp;
+            fill_decoy_bytes(ndata_rva + ent80_tail_off, ent80_tail_len);
             ent80_tail_fnv = fnv1a_span(buf + ndata_rva + ent80_tail_off, ent80_tail_len);
         }
     }
@@ -967,7 +1037,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     const uint32_t pre_stub_fnv =
         (stub_entry_off_ > 0u) ? fnv1a_span(buf + sec_stub->VirtualAddress, stub_entry_off_) : 0u;
 
-    constexpr uint32_t kResolverOff = 7680u;
+    const uint32_t kResolverOff = 7552u + ((ent8_rand32() % 25u) * 16u);
     uint32_t resolver_rva_sealed = 0u;
     uint32_t resolver_sz_sealed = 0u;
     uint32_t resolver_fnv_sealed = 0u;
@@ -985,6 +1055,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         const size_t rsz = res_bytes.size();
         if (resolver_rva + rsz <= res_limit) {
             memcpy(buf + resolver_rva, rb, rsz);
+            if (static_cast<uint64_t>(resolver_rva) + rsz < res_limit)
+                fill_decoy_bytes(resolver_rva + static_cast<uint32_t>(rsz),
+                                 static_cast<uint32_t>(res_limit - (resolver_rva + rsz)));
             if (resolver_slot_off + 4u <= sec_keys->SizeOfRawData) {
                 memcpy(buf + ndata_rva + resolver_slot_off, &resolver_rva, sizeof(resolver_rva));
             }
@@ -1053,19 +1126,15 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.sub(x86::r11, (int32_t)stub_base); // r11 = image_base
     }
 
-    // Save all entry caller registers (DLL hinstDLL/fdwReason/lpvReserved, SYS DriverObject/RegistryPath)
-    a.push(x86::rcx);
-    a.push(x86::rdx);
-    a.push(x86::r8);
-    a.push(x86::r9);
-    a.push(x86::rbx);
-    a.push(x86::rbp);
-    a.push(x86::rsi);
-    a.push(x86::rdi);
-    a.push(x86::r12);
-    a.push(x86::r13);
-    a.push(x86::r14);
-    a.push(x86::r15);
+    // Save all entry caller registers in a per-build permuted order (DLL / SYS args preserved).
+    array<x86::Gp, 12> ep_saved_regs = {x86::rcx, x86::rdx, x86::r8,  x86::r9,  x86::rbx, x86::rbp,
+                                        x86::rsi, x86::rdi, x86::r12, x86::r13, x86::r14, x86::r15};
+    for (size_t i = ep_saved_regs.size(); i > 1u; --i) {
+        const size_t j = ent8_rand32() % i;
+        swap(ep_saved_regs[i - 1u], ep_saved_regs[j]);
+    }
+    for (const auto& rg : ep_saved_regs)
+        a.push(rg);
 
     if (has_tls) {
         a.push(0); // mode = 0 (OEP path)
@@ -1098,18 +1167,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jmp(tls_slow);
 
         a.bind(tls_slow);
-        a.push(x86::rcx);
-        a.push(x86::rdx);
-        a.push(x86::r8);
-        a.push(x86::r9);
-        a.push(x86::rbx);
-        a.push(x86::rbp);
-        a.push(x86::rsi);
-        a.push(x86::rdi);
-        a.push(x86::r12);
-        a.push(x86::r13);
-        a.push(x86::r14);
-        a.push(x86::r15);
+        for (const auto& rg : ep_saved_regs)
+            a.push(rg);
         a.push(1); // mode = 1 (TLS pre-OEP init -> jump to cb0_rva)
         a.bind(common_body);
     }
@@ -1117,23 +1176,36 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     asmjit::Label nt_find = a.newLabel();
     const bool has_nt_find = (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE);
     if (has_nt_find) {
-        asmjit::Label dbg_ok = a.newLabel();
         asmjit::x86::Mem peb_mem = x86::qword_ptr(0x60);
         peb_mem.setSegment(x86::gs);
-        a.mov(x86::r10, peb_mem);
-        a.movzx(x86::r10d, x86::byte_ptr(x86::r10, 2));
-        a.test(x86::r10d, x86::r10d);
-        a.jz(dbg_ok);
-        a.ud2();
-        a.bind(dbg_ok);
-
-        asmjit::Label ngf_ok = a.newLabel();
-        a.mov(x86::r10, peb_mem);
-        a.mov(x86::r10d, x86::dword_ptr(x86::r10, 0xBC));
-        a.and_(x86::r10d, 0x70);
-        a.jz(ngf_ok);
-        a.ud2();
-        a.bind(ngf_ok);
+        const bool peb_swap = (ent8_rand32() & 1u) != 0u;
+        const x86::Gp peb_r = (ent8_rand32() & 1u) ? x86::rax : x86::r10;
+        const x86::Gp peb_r32 = peb_r.r32();
+        auto emit_bd_chk = [&]() {
+            asmjit::Label dbg_ok = a.newLabel();
+            a.mov(peb_r, peb_mem);
+            a.movzx(peb_r32, x86::byte_ptr(peb_r, 2));
+            a.test(peb_r32, peb_r32);
+            a.jz(dbg_ok);
+            a.ud2();
+            a.bind(dbg_ok);
+        };
+        auto emit_ngf_chk = [&]() {
+            asmjit::Label ngf_ok = a.newLabel();
+            a.mov(peb_r, peb_mem);
+            a.mov(peb_r32, x86::dword_ptr(peb_r, 0xBC));
+            a.and_(peb_r32, 0x70);
+            a.jz(ngf_ok);
+            a.ud2();
+            a.bind(ngf_ok);
+        };
+        if (peb_swap) {
+            emit_ngf_chk();
+            emit_bd_chk();
+        } else {
+            emit_bd_chk();
+            emit_ngf_chk();
+        }
 
         // Helper inline walker over PEB -> Ldr -> InMemoryOrderModuleList matching ntdll.dll by hash
         const uint32_t h_ntdll = keyed_hash_cstr("ntdll.dll");
@@ -1607,9 +1679,24 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.jae(w_done);
         a.mov(x86::r14, x86::rbx);
         a.shl(x86::r14, 4);
+        // Unmask window rva (field 0) and len (field 1) from session_salt + kSealDomWinMeta.
         a.mov(x86::esi, x86::dword_ptr(x86::r15, x86::r14, 0, (int32_t)offsetof(Ent8SealHeader, windows)));
+        a.lea(x86::edx, x86::dword_ptr(x86::rbx, 0));
+        a.shl(x86::edx, 2);
+        a.add(x86::edx, (int32_t)kSealDomWinMeta);
+        a.xor_(x86::edx, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
+        a.rol(x86::edx, seal_hash_rot_);
+        a.xor_(x86::esi, x86::edx);
         a.lea(x86::rdi, x86::qword_ptr(x86::r11, x86::rsi));
         a.mov(x86::ecx, x86::dword_ptr(x86::r15, x86::r14, 0, (int32_t)offsetof(Ent8SealHeader, windows) + 4));
+        a.lea(x86::edx, x86::dword_ptr(x86::rbx, 0));
+        a.shl(x86::edx, 2);
+        a.add(x86::edx, (int32_t)(kSealDomWinMeta + 1u));
+        a.xor_(x86::edx, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
+        a.rol(x86::edx, seal_hash_rot_);
+        a.xor_(x86::ecx, x86::edx);
         a.cmp(x86::ecx, 16);
         a.jae(w_len_ok);
         a.mov(x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, tamper_cookie)), 0);
@@ -1687,12 +1774,22 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.bind(ew_lp);
             a.cmp(x86::ebx, x86::r13d);
             a.jae(ew_done);
-            // Skip pre-decrypt .rdata windows (flags == 5) once init_flag == 1 (already decrypted in place).
+            // Skip flags == 7 (post-init .rdata self-sealed inside init_go) and flags == 5 post-init.
             {
                 asmjit::Label chk_this_ew = a.newLabel();
                 a.mov(x86::rcx, x86::rbx);
                 a.shl(x86::rcx, 4);
-                a.cmp(x86::dword_ptr(x86::r14, x86::rcx, 0, 20), 5);
+                a.mov(x86::eax, x86::dword_ptr(x86::r14, x86::rcx, 0, 20));
+                a.mov(x86::edx, x86::ebx);
+                a.shl(x86::edx, 2);
+                a.add(x86::edx, (int32_t)(kSealDomWinMeta + 16u * 4u + 2u));
+                a.xor_(x86::edx, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+                a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
+                a.rol(x86::edx, seal_hash_rot_);
+                a.xor_(x86::eax, x86::edx);
+                a.cmp(x86::eax, 7);
+                a.je(ew_match);
+                a.cmp(x86::eax, 5);
                 a.jne(chk_this_ew);
                 a.cmp(x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
                 a.je(ew_match);
@@ -1702,8 +1799,22 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.mov(x86::rcx, x86::rbx);
             a.shl(x86::rcx, 4);
             a.mov(x86::esi, x86::dword_ptr(x86::r14, x86::rcx, 0, 8));
+            a.mov(x86::edx, x86::ebx);
+            a.shl(x86::edx, 2);
+            a.add(x86::edx, (int32_t)(kSealDomWinMeta + 16u * 4u + 0u));
+            a.xor_(x86::edx, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+            a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
+            a.rol(x86::edx, seal_hash_rot_);
+            a.xor_(x86::esi, x86::edx);
             a.lea(x86::rdi, x86::qword_ptr(x86::r11, x86::rsi));
             a.mov(x86::ecx, x86::dword_ptr(x86::r14, x86::rcx, 0, 12));
+            a.mov(x86::edx, x86::ebx);
+            a.shl(x86::edx, 2);
+            a.add(x86::edx, (int32_t)(kSealDomWinMeta + 16u * 4u + 1u));
+            a.xor_(x86::edx, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+            a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
+            a.rol(x86::edx, seal_hash_rot_);
+            a.xor_(x86::ecx, x86::edx);
             a.lea(x86::r14, x86::qword_ptr(x86::rdi, x86::rcx));
             a.mov(x86::eax, (int32_t)seal_hash_basis_);
             emit_loop_t0_begin();
@@ -2476,6 +2587,73 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.rep().stosb();
         }
 
+        // Seal post-decrypt live .rdata windows (flags == 7) before restoring PAGE_READONLY and arming init_flag.
+        if (has_ext_f7 && ext_seal.win_count > 0u) {
+            asmjit::Label p7_lp = a.newLabel(), p7_nxt = a.newLabel(), p7_h = a.newLabel(), p7_dn = a.newLabel();
+            a.push(x86::rbx);
+            a.push(x86::r14);
+            a.lea(x86::r15, x86::qword_ptr(x86::r11, static_cast<int32_t>(ndata_seal_rva)));
+            a.lea(x86::r14,
+                  x86::qword_ptr(x86::r15, static_cast<int32_t>(PE_NDATA_EXT_SEAL_OFF - PE_NDATA_SEAL_OFFSET)));
+            a.xor_(x86::ebx, x86::ebx);
+            a.bind(p7_lp);
+            a.cmp(x86::ebx, x86::dword_ptr(x86::r14, 0));
+            a.jae(p7_dn);
+            a.mov(x86::rcx, x86::rbx);
+            a.shl(x86::rcx, 4);
+            a.mov(x86::eax, x86::dword_ptr(x86::r14, x86::rcx, 0, 20));
+            a.mov(x86::edx, x86::ebx);
+            a.shl(x86::edx, 2);
+            a.add(x86::edx, static_cast<int32_t>(kSealDomWinMeta + 16u * 4u + 2u));
+            a.xor_(x86::edx, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.imul(x86::edx, x86::edx, static_cast<int32_t>(seal_mask_mul_));
+            a.rol(x86::edx, seal_hash_rot_);
+            a.xor_(x86::eax, x86::edx);
+            a.cmp(x86::eax, 7);
+            a.jne(p7_nxt);
+            a.mov(x86::esi, x86::dword_ptr(x86::r14, x86::rcx, 0, 8));
+            a.mov(x86::edx, x86::ebx);
+            a.shl(x86::edx, 2);
+            a.add(x86::edx, static_cast<int32_t>(kSealDomWinMeta + 16u * 4u + 0u));
+            a.xor_(x86::edx, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.imul(x86::edx, x86::edx, static_cast<int32_t>(seal_mask_mul_));
+            a.rol(x86::edx, seal_hash_rot_);
+            a.xor_(x86::esi, x86::edx);
+            a.lea(x86::rsi, x86::qword_ptr(x86::r11, x86::rsi));
+            a.mov(x86::ecx, x86::dword_ptr(x86::r14, x86::rcx, 0, 12));
+            a.mov(x86::edx, x86::ebx);
+            a.shl(x86::edx, 2);
+            a.add(x86::edx, static_cast<int32_t>(kSealDomWinMeta + 16u * 4u + 1u));
+            a.xor_(x86::edx, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.imul(x86::edx, x86::edx, static_cast<int32_t>(seal_mask_mul_));
+            a.rol(x86::edx, seal_hash_rot_);
+            a.xor_(x86::ecx, x86::edx);
+            a.lea(x86::rdi, x86::qword_ptr(x86::rsi, x86::rcx));
+            a.mov(x86::eax, static_cast<int32_t>(seal_hash_basis_));
+            a.bind(p7_h);
+            a.movzx(x86::edx, x86::byte_ptr(x86::rsi));
+            a.xor_(x86::eax, x86::edx);
+            a.imul(x86::eax, x86::eax, static_cast<int32_t>(seal_hash_prime_));
+            a.rol(x86::eax, seal_hash_rot_);
+            a.inc(x86::rsi);
+            a.cmp(x86::rsi, x86::rdi);
+            a.jb(p7_h);
+            a.lea(x86::edx, x86::dword_ptr(x86::rbx, static_cast<int32_t>(kSealDomWin + 16u)));
+            a.xor_(x86::edx, x86::dword_ptr(x86::r15, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.imul(x86::edx, x86::edx, static_cast<int32_t>(seal_mask_mul_));
+            a.rol(x86::edx, seal_hash_rot_);
+            a.xor_(x86::eax, x86::edx);
+            a.mov(x86::rcx, x86::rbx);
+            a.shl(x86::rcx, 4);
+            a.mov(x86::dword_ptr(x86::r14, x86::rcx, 0, 16), x86::eax);
+            a.bind(p7_nxt);
+            a.inc(x86::ebx);
+            a.jmp(p7_lp);
+            a.bind(p7_dn);
+            a.pop(x86::r14);
+            a.pop(x86::rbx);
+        }
+
         if (has_nt_find && !ro_restore_ranges.empty()) {
             const uint32_t h_nt_prot = keyed_hash_cstr("NtProtectVirtualMemory");
             asmjit::Label skip_prot = a.newLabel();
@@ -2822,19 +3000,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.add(x86::rsp, 8); // discard saved mode slot
     }
 
-    // Restore caller entry registers, unblind target RVA, verify no 0xCC, CET-safe indirect transfer.
-    a.pop(x86::r15);
-    a.pop(x86::r14);
-    a.pop(x86::r13);
-    a.pop(x86::r12);
-    a.pop(x86::rdi);
-    a.pop(x86::rsi);
-    a.pop(x86::rbp);
-    a.pop(x86::rbx);
-    a.pop(x86::r9);
-    a.pop(x86::r8);
-    a.pop(x86::rdx);
-    a.pop(x86::rcx);
+    // Restore caller entry registers in exact reverse permuted order, unblind target RVA, CET-safe transfer.
+    for (size_t i = ep_saved_regs.size(); i > 0u; --i)
+        a.pop(ep_saved_regs[i - 1u]);
 
     a.xor_(x86::eax, x86::r10d); // eax = resolved target RVA (32-bit zero-extended)
     a.xor_(x86::r10d, x86::r10d);
@@ -3020,6 +3188,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         const uint32_t stub_end_off = stub_entry_off_ + static_cast<uint32_t>(ssz);
         const uint32_t gap_rva = sec_stub->VirtualAddress + stub_end_off;
         const uint32_t gap_len = (stub_end_off < kResolverOff) ? (kResolverOff - stub_end_off) : 0u;
+        if (gap_len > 0u)
+            fill_decoy_bytes(gap_rva, gap_len);
         const uint32_t gap_fnv = (gap_len > 0u) ? (fnv1a_span(buf + gap_rva, gap_len) ^ seal_hdr.session_salt) : 0u;
         if (stub_gap_rva_end >= 4 && stub_gap_rva_end <= ssz)
             memcpy(buf + stub_rva + stub_gap_rva_end - 4, &gap_rva, 4);

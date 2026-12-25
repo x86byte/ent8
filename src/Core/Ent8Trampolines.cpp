@@ -534,7 +534,7 @@ void Ent8Engine::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
         }
         uint64_t first_reloc = fn.reloc_base_va;
         if (first_reloc < (uint64_t)base) {
-            println(MSG_WARN "emit_trampolines: '%s' invalid relocated_address — skipped", fn.name.c_str());
+            println(MSG_WARN "emit_trampolines: '%s' invalid reloc_base_va — skipped", fn.name.c_str());
             ++n_skipped;
             continue;
         }
@@ -743,10 +743,10 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
         }
     }
     dbg_log("[dbg] emit_textx_pdata: loaded %zu original .pdata entries\n", orig_unwind.size());
-    // Reserve the first 8192 bytes of .rsdata for the polymorphic entry decryptor
-    // stub and multi-DLL PEB export resolver so UNWIND_INFO and .pdata never collide.
-    constexpr uint32_t kNullUnwindOffset = 12288u;
-    constexpr uint32_t kPdataOffset = 12296u;
+    // Reserve the first 16384 bytes of .rsdata for the polymorphic entry decryptor
+    // stub, multi-DLL PEB export resolver, and dedicated PackMeta page so UNWIND_INFO and .pdata never collide.
+    constexpr uint32_t kNullUnwindOffset = 16384u;
+    constexpr uint32_t kPdataOffset = 16392u;
     const uint64_t null_unwind_rva64 = (uint64_t)sec_stub->VirtualAddress + kNullUnwindOffset;
     if (kNullUnwindOffset + 4u > sec_stub->SizeOfRawData || null_unwind_rva64 + 4ULL > buf_size) {
         println(MSG_WARN "emit_textx_pdata: no space for null UNWIND_INFO — skipped");

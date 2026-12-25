@@ -89,7 +89,7 @@ def run_tamper(orig_path: Path, prot_path: Path, tmp_dir: Path) -> tuple[int, in
     _, _, secs = parse_pe(prot_b)
     stub = next((s for s in secs if s[0] == ".ent81"), secs[-2])
     textx = next((s for s in secs if s[0] == ".ent82"), secs[-1])
-    sb = prot_b[stub[3] : stub[3] + 8192]
+    sb = prot_b[stub[3] : stub[3] + 12288]
     tb_end = textx[3] + len(prot_b[textx[3] : textx[3] + textx[4]].rstrip(b"\x00"))
     oep_off = next((rp + (orig_ep - va) for _, va, _, rp, rsz in secs if va <= orig_ep < va + rsz), None)
     cc_pat = next((p for p in [b"\x80\x38\xcc", b"\x41\x80\x3a\xcc", b"\x41\x80\x3b\xcc"] if p in sb), None)

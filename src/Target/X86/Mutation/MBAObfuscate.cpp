@@ -187,11 +187,11 @@ namespace {
             return false;
 
         const size_t idx = (size_t)(ins - func->instructions.begin());
-        const int orig_id = ins->op_id;
-        const int orig_bid = ins->block_id;
+        const int saved_op = ins->op_id;
+        const int saved_bid = ins->block_id;
         for (auto& ji : jit)
-            ji.block_id = orig_bid;
-        jit.front().op_id = orig_id;
+            ji.block_id = saved_bid;
+        jit.front().op_id = saved_op;
 
         const size_t count = jit.size();
         func->instructions.erase(func->instructions.begin() + (ptrdiff_t)idx);

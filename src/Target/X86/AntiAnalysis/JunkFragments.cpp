@@ -147,7 +147,7 @@ static void emit_stub_len_check(x86::Assembler& a, const x86::Gp& r_seal, asmjit
     a.xor_(x86::ecx, (int32_t)dom_stub_len);
     a.test(x86::ecx, x86::ecx);
     a.jz(fail_lbl);
-    a.cmp(x86::ecx, 8192);
+    a.cmp(x86::ecx, 12288);
     a.ja(fail_lbl);
 }
 
@@ -673,7 +673,7 @@ bool Ent8Engine::insert_control_flow_guard(vector<Ent8Engine::CodeUnit>::iterato
     a.xor_(x86::eax, (int32_t)kSealDomStubLen);
     a.cmp(x86::eax, 64);
     a.jb(fail_lbl);
-    a.cmp(x86::eax, 8192);
+    a.cmp(x86::eax, 12288);
     a.ja(fail_lbl);
 
     emit_seal_cookie_check(a, x86::r10, fail_lbl, cookie_ok_);
@@ -992,8 +992,19 @@ bool Ent8Engine::insert_data_corruption_trap(vector<Ent8Engine::CodeUnit>::itera
     a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
     a.rol(x86::edx, seal_hash_rot_);
     a.xor_(x86::eax, x86::edx);
-    a.cmp(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, sealed_hdr_hash)));
-    a.jne(fail_lbl);
+    {
+        asmjit::Label use_pre_hdr = a.newLabel(), hdr_cmp_done = a.newLabel();
+        a.cmp(x86::dword_ptr(x86::r10, static_cast<int32_t>(PE_NDATA_ANTIDUMP_FLAG_OFF - PE_NDATA_SEAL_OFFSET)), 1);
+        a.jne(use_pre_hdr);
+        a.cmp(x86::eax,
+              x86::dword_ptr(x86::r10, static_cast<int32_t>(PE_NDATA_POST_HDR_HASH_OFF - PE_NDATA_SEAL_OFFSET)));
+        a.jne(fail_lbl);
+        a.jmp(hdr_cmp_done);
+        a.bind(use_pre_hdr);
+        a.cmp(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, sealed_hdr_hash)));
+        a.jne(fail_lbl);
+        a.bind(hdr_cmp_done);
+    }
 
     a.jmp(ok_lbl);
     emit_tamper_fail(a, fail_lbl, x86::r10, is_kernel);

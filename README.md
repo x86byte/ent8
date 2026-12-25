@@ -69,7 +69,7 @@ Note: protecting signed binaries strips the input Authenticode signature; re-sig
 
 - [Installation](doc/installation.md)
 - [Desktop GUI](gui/README.md)
-- [Architecture Diagram (MP4)](https://github.com/user-attachments/assets/19ba902c-07cb-4b6e-a31c-3c2d9025b3e8)
+- [Architecture Diagram (MP4)](https://github.com/user-attachments/assets/e4cdabd9-3464-4b1a-bb50-ba91d8b67093)
 - [Features](doc/features.md)
 - [Architecture](doc/architecture.md)
 - [Language Support](doc/languages.md)

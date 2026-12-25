@@ -550,6 +550,8 @@ class obfuscator {
         uint32_t blen = 0;
         bool ephemeral = false;
         uint32_t iat_rva = 0;
+        uint32_t direct_call_rva = 0; // non-zero for direct CALL rel32 verified non-escaping
+        uint8_t arg_reg_idx = 0;      // 0=rcx, 1=rdx, 2=r8, 3=r9
     };
 
     struct LazyStrMeta {

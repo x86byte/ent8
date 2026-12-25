@@ -385,6 +385,37 @@ namespace ent8::oep {
         a.jae(trap_lbl);
         a.inc(x::eax);
         a.mov(x::dword_ptr(x::rsp, frame::kStepCnt), x::eax);
+        if (!is_native) {
+            // Every 16 dispatch steps, re-check PEB debugger flags and 64-bit RDTSC delta
+            // branchlessly into kBadDelta and poison kKsLo immediately on anomaly.
+            asmjit::Label skip_periodic_dbg = a.newLabel();
+            a.test(x::eax, 0x0F);
+            a.jnz(skip_periodic_dbg);
+            x::Mem peb_m = x::qword_ptr(0x60);
+            peb_m.setSegment(x::gs);
+            a.mov(x::rcx, peb_m);
+            a.movzx(x::ebx, x::byte_ptr(x::rcx, 2));
+            a.mov(x::esi, x::dword_ptr(x::rcx, 0xBC));
+            a.and_(x::esi, 0x70);
+            a.or_(x::ebx, x::esi);
+            a.rdtsc();
+            a.shl(x::rdx, 32);
+            a.or_(x::rax, x::rdx);
+            a.mov(x::edx, x::dword_ptr(x::rsp, frame::kT0Hi));
+            a.shl(x::rdx, 32);
+            a.mov(x::ecx, x::dword_ptr(x::rsp, frame::kT0Lo));
+            a.or_(x::rdx, x::rcx);
+            a.sub(x::rax, x::rdx);
+            a.mov(x::rcx, static_cast<uint64_t>(0x0000000040000000ULL));
+            a.cmp(x::rax, x::rcx);
+            a.seta(x::cl);
+            a.movzx(x::ecx, x::cl);
+            a.or_(x::ebx, x::ecx);
+            a.or_(x::dword_ptr(x::rsp, frame::kBadDelta), x::ebx);
+            a.imul(x::ebx, x::ebx, static_cast<int32_t>(0x9E3779B1u));
+            a.xor_(x::dword_ptr(x::rsp, frame::kKsLo), x::ebx);
+            a.bind(skip_periodic_dbg);
+        }
 
         a.mov(x::ecx, x::dword_ptr(x::rsp, frame::kPc));
         a.cmp(x::ecx, x::dword_ptr(x::rsp, frame::kBcCount));

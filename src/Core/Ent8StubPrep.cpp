@@ -53,43 +53,84 @@ namespace ent8_stub {
                                     const function<uint32_t(const char*)>& keyed_hash_cstr,
                                     vector<HiddenIatEntry>& hidden_iats,
                                     vector<pair<uint32_t, uint32_t>>& ro_restore_ranges) {
-        auto is_non_forwarded_core_export = [](const char* api_name) -> bool {
+        auto resolve_core_export_name = [](const char* api_name, string& resolved_out) -> bool {
 #ifdef _WIN32
             static const char* const kCoreMods[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll"};
-            for (const char* mname : kCoreMods) {
-                HMODULE hm = GetModuleHandleA(mname);
-                if (!hm)
-                    continue;
-                auto* base = reinterpret_cast<const uint8_t*>(hm);
-                auto* dos_h = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-                if (dos_h->e_magic != IMAGE_DOS_SIGNATURE || dos_h->e_lfanew <= 0)
-                    continue;
-                auto* nt_h = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos_h->e_lfanew);
-                if (nt_h->Signature != IMAGE_NT_SIGNATURE ||
-                    nt_h->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT)
-                    continue;
-                const auto& exp_dd = nt_h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-                if (!exp_dd.VirtualAddress || !exp_dd.Size)
-                    continue;
-                auto* ed = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + exp_dd.VirtualAddress);
-                const auto* names = reinterpret_cast<const uint32_t*>(base + ed->AddressOfNames);
-                const auto* ords = reinterpret_cast<const uint16_t*>(base + ed->AddressOfNameOrdinals);
-                const auto* funcs = reinterpret_cast<const uint32_t*>(base + ed->AddressOfFunctions);
-                for (DWORD ni = 0; ni < ed->NumberOfNames; ++ni) {
-                    const char* en = reinterpret_cast<const char*>(base + names[ni]);
-                    if (strcmp(en, api_name) == 0) {
-                        const uint32_t frva = funcs[ords[ni]];
-                        if (frva >= exp_dd.VirtualAddress && frva < exp_dd.VirtualAddress + exp_dd.Size)
-                            break; // forwarded in this DLL; keep searching other core DLLs
-                        return frva != 0u;
+            auto is_core_mod_prefix = [](const char* s, size_t n) -> const char* {
+                auto ieq = [&](const char* lit) -> bool {
+                    size_t ln = strlen(lit);
+                    if (n != ln)
+                        return false;
+                    for (size_t i = 0; i < n; ++i) {
+                        if (tolower((unsigned char)s[i]) != tolower((unsigned char)lit[i]))
+                            return false;
                     }
+                    return true;
+                };
+                if (ieq("kernel32"))
+                    return "kernel32.dll";
+                if (ieq("kernelbase"))
+                    return "kernelbase.dll";
+                if (ieq("ntdll"))
+                    return "ntdll.dll";
+                return nullptr;
+            };
+            string cur = api_name;
+            const char* hint_mod = nullptr;
+            for (int hop = 0; hop < 3; ++hop) {
+                bool found_fwd = false;
+                for (const char* mname : kCoreMods) {
+                    if (hint_mod && _stricmp(mname, hint_mod) != 0)
+                        continue;
+                    HMODULE hm = GetModuleHandleA(mname);
+                    if (!hm)
+                        continue;
+                    auto* base = reinterpret_cast<const uint8_t*>(hm);
+                    auto* dos_h = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+                    if (dos_h->e_magic != IMAGE_DOS_SIGNATURE || dos_h->e_lfanew <= 0)
+                        continue;
+                    auto* nt_h = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos_h->e_lfanew);
+                    if (nt_h->Signature != IMAGE_NT_SIGNATURE ||
+                        nt_h->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT)
+                        continue;
+                    const auto& exp_dd = nt_h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+                    if (!exp_dd.VirtualAddress || !exp_dd.Size)
+                        continue;
+                    auto* ed = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + exp_dd.VirtualAddress);
+                    const auto* names = reinterpret_cast<const uint32_t*>(base + ed->AddressOfNames);
+                    const auto* ords = reinterpret_cast<const uint16_t*>(base + ed->AddressOfNameOrdinals);
+                    const auto* funcs = reinterpret_cast<const uint32_t*>(base + ed->AddressOfFunctions);
+                    for (DWORD ni = 0; ni < ed->NumberOfNames; ++ni) {
+                        const char* en = reinterpret_cast<const char*>(base + names[ni]);
+                        if (strcmp(en, cur.c_str()) == 0) {
+                            const uint32_t frva = funcs[ords[ni]];
+                            if (frva >= exp_dd.VirtualAddress && frva < exp_dd.VirtualAddress + exp_dd.Size) {
+                                const char* fwd = reinterpret_cast<const char*>(base + frva);
+                                const char* dot = strchr(fwd, '.');
+                                if (!dot || dot[1] == '\0' || dot[1] == '#')
+                                    break;
+                                const char* target_mod = is_core_mod_prefix(fwd, static_cast<size_t>(dot - fwd));
+                                if (!target_mod)
+                                    break;
+                                cur = string(dot + 1);
+                                hint_mod = target_mod;
+                                found_fwd = true;
+                                break;
+                            }
+                            if (frva != 0u) {
+                                resolved_out = cur;
+                                return true;
+                            }
+                        }
+                    }
+                    if (found_fwd)
+                        break;
                 }
+                if (!found_fwd)
+                    break;
             }
             return false;
 #else
-            // On non-Windows hosts we cannot inspect live kernel32/kernelbase/ntdll export tables.
-            // Exclude the 8 APIs known to be forwarded-only across Windows 11 core DLLs; the
-            // runtime PEB walker skips forwarded entries and resolves direct exports across all 3 DLLs.
             static const char* const kForwardedOnly[] = {
                 "HeapAlloc",
                 "HeapReAlloc",
@@ -104,6 +145,7 @@ namespace ent8_stub {
                 if (strcmp(api_name, fw) == 0)
                     return false;
             }
+            resolved_out = api_name;
             return true;
 #endif
         };
@@ -261,7 +303,88 @@ namespace ent8_stub {
                                                              "NtOpenProcessToken",
                                                              "RtlReleaseRelativeName",
                                                              "Sleep",
-                                                             "TerminateProcess"};
+                                                             "TerminateProcess",
+                                                             "CreateProcessA",
+                                                             "CreateProcessW",
+                                                             "CreateThread",
+                                                             "CreateRemoteThread",
+                                                             "CreateToolhelp32Snapshot",
+                                                             "AddVectoredExceptionHandler",
+                                                             "RemoveVectoredExceptionHandler",
+                                                             "ExitProcess",
+                                                             "GetThreadContext",
+                                                             "SetThreadContext",
+                                                             "SuspendThread",
+                                                             "ResumeThread",
+                                                             "CreateFileMappingA",
+                                                             "CreateFileMappingW",
+                                                             "MapViewOfFile",
+                                                             "UnmapViewOfFile",
+                                                             "CopyFileExW",
+                                                             "CreateDirectoryW",
+                                                             "CreatePipe",
+                                                             "CreateEventW",
+                                                             "CreateWaitableTimerExW",
+                                                             "WaitForSingleObject",
+                                                             "WaitForMultipleObjects",
+                                                             "SetFilePointerEx",
+                                                             "GetExitCodeProcess",
+                                                             "GetExitCodeThread",
+                                                             "GetProcessTimes",
+                                                             "GetFileSizeEx",
+                                                             "FlushFileBuffers",
+                                                             "DeleteProcThreadAttributeList",
+                                                             "InitializeProcThreadAttributeList",
+                                                             "UpdateProcThreadAttribute",
+                                                             "CancelIo",
+                                                             "SetEvent",
+                                                             "ResetEvent",
+                                                             "FlsAlloc",
+                                                             "FlsFree",
+                                                             "FlsSetValue",
+                                                             "FlsGetValue",
+                                                             "TlsAlloc",
+                                                             "TlsFree",
+                                                             "TlsGetValue",
+                                                             "TlsSetValue",
+                                                             "GetCurrentDirectoryW",
+                                                             "SetCurrentDirectoryW",
+                                                             "GetCurrentThread",
+                                                             "GetFileInformationByHandle",
+                                                             "GetFinalPathNameByHandleW",
+                                                             "GetOverlappedResult",
+                                                             "GetProcessId",
+                                                             "GetSystemTimePreciseAsFileTime",
+                                                             "GetTempPathW",
+                                                             "IsThreadAFiber",
+                                                             "LockFileEx",
+                                                             "Module32FirstW",
+                                                             "Module32NextW",
+                                                             "QueryPerformanceFrequency",
+                                                             "RaiseException",
+                                                             "ReadFileEx",
+                                                             "RemoveDirectoryW",
+                                                             "RtlCaptureContext",
+                                                             "RtlUnwindEx",
+                                                             "SetEnvironmentVariableW",
+                                                             "SetFileAttributesW",
+                                                             "SetFileInformationByHandle",
+                                                             "SetFileTime",
+                                                             "SetHandleInformation",
+                                                             "SetThreadStackGuarantee",
+                                                             "SetWaitableTimer",
+                                                             "SleepEx",
+                                                             "SwitchToThread",
+                                                             "WaitForSingleObjectEx",
+                                                             "DeleteCriticalSection",
+                                                             "EnterCriticalSection",
+                                                             "LeaveCriticalSection",
+                                                             "InitializeCriticalSection",
+                                                             "InitializeSListHead",
+                                                             "HeapAlloc",
+                                                             "HeapReAlloc",
+                                                             "HeapFree",
+                                                             "HeapSize"};
                 auto is_sensitive = [&](const char* name) -> bool {
                     for (const char* s : kSensitiveApis) {
                         if (strcmp(name, s) == 0)
@@ -322,9 +445,10 @@ namespace ent8_stub {
                         continue;
                     if (!is_sensitive(fn))
                         continue;
-                    if (!is_non_forwarded_core_export(fn))
+                    string resolved_name;
+                    if (!resolve_core_export_name(fn, resolved_name))
                         continue;
-                    uint32_t h = keyed_hash_cstr(fn);
+                    uint32_t h = keyed_hash_cstr(resolved_name.c_str());
                     uint32_t slot_rva = iat_rva + (uint32_t)(i * sizeof(uint64_t));
                     hidden_iats.push_back({slot_rva, h});
                     memset(buf + ibn_rva, 0, 2 + fn_len);
@@ -595,13 +719,8 @@ namespace ent8_stub {
                     return 0;
                 };
 
-                // Source A: Use pre-scanned LEA [rip + disp32] .rdata string candidates collected prior to compaction
-                for (const auto& sc : cached_str_cands) {
-                    if (!seen_starts.insert(sc.rva).second)
-                        continue;
-                    if (!overlaps_excluded(sc.rva, sc.rva + sc.blen))
-                        candidates.push_back({sc.rva, sc.blen, sc.priority});
-                }
+                vector<uint32_t> sorted_dir64(reloc_dir64_rvas.begin(), reloc_dir64_rvas.end());
+                sort(sorted_dir64.begin(), sorted_dir64.end());
 
                 sort(loader_dir_excl.begin(), loader_dir_excl.end());
                 auto in_loader_dir = [&](uint32_t rva) -> bool {
@@ -612,10 +731,91 @@ namespace ent8_stub {
                     return false;
                 };
 
+                // Build .rdata boundary index (excluded regions, DIR64 targets, cached starts, .text LEA targets)
+                // so un-NUL-terminated merged Rust literals are split cleanly before Source A & Source D consume them.
+                vector<uint32_t> rd_bounds;
+                rd_bounds.reserve(merged_excl.size() * 2u + sorted_dir64.size() + cached_str_cands.size() + 256u);
+                rd_bounds.push_back(rd_end);
+                for (const auto& iv : merged_excl) {
+                    if (iv.first >= rd_start && iv.first <= rd_end)
+                        rd_bounds.push_back(iv.first);
+                    if (iv.second >= rd_start && iv.second <= rd_end)
+                        rd_bounds.push_back(iv.second);
+                }
+                for (const auto& sc : cached_str_cands) {
+                    if (sc.rva >= rd_start && sc.rva < rd_end)
+                        rd_bounds.push_back(sc.rva);
+                }
+                for (uint32_t drva : sorted_dir64) {
+                    if ((uint64_t)drva + 8u > buf_sz || in_loader_dir(drva))
+                        continue;
+                    uint64_t ptr_va = 0;
+                    memcpy(&ptr_va, buf + drva, sizeof(ptr_va));
+                    if (ptr_va >= img_base + rd_start && ptr_va < img_base + rd_end)
+                        rd_bounds.push_back(static_cast<uint32_t>(ptr_va - img_base));
+                }
+                vector<uint32_t> lea_rd_targets;
+                if (auto* txt_s = pe->section(".text")) {
+                    const uint32_t ts = txt_s->VirtualAddress;
+                    const uint32_t tspan = min(txt_s->Misc.VirtualSize, txt_s->SizeOfRawData);
+                    const uint32_t te = (uint32_t)min<uint64_t>(buf_sz, (uint64_t)ts + tspan);
+                    for (uint32_t pos = ts + 2u; pos + 4u <= te; ++pos) {
+                        if (buf[pos - 2u] != 0x8Du || (buf[pos - 1u] & 0xC7u) != 0x05u)
+                            continue;
+                        int32_t disp = 0;
+                        memcpy(&disp, buf + pos, sizeof(disp));
+                        const int64_t trva64 = (int64_t)(pos + 4u) + (int64_t)disp;
+                        if (trva64 >= (int64_t)rd_start && trva64 < (int64_t)rd_end) {
+                            const uint32_t trva = (uint32_t)trva64;
+                            lea_rd_targets.push_back(trva);
+                            rd_bounds.push_back(trva);
+                        }
+                    }
+                }
+                sort(rd_bounds.begin(), rd_bounds.end());
+                rd_bounds.erase(unique(rd_bounds.begin(), rd_bounds.end()), rd_bounds.end());
+                sort(lea_rd_targets.begin(), lea_rd_targets.end());
+                lea_rd_targets.erase(unique(lea_rd_targets.begin(), lea_rd_targets.end()), lea_rd_targets.end());
+
+                // Source A: Use pre-scanned LEA [rip + disp32] .rdata string candidates collected prior to compaction.
+                // Split ASCII runs at interior .rdata boundaries (even if NUL-terminated) so merged Rust
+                // literals and pooled suffixes never clash with adjacent DIR64/lazy slices.
+                for (const auto& sc : cached_str_cands) {
+                    const uint32_t sc_end = sc.rva + sc.blen;
+                    if (sc.blen == 0u || sc_end > rd_end)
+                        continue;
+                    const bool is_utf16le = (sc.blen >= 4u && (sc.blen & 1u) == 0u && buf[sc.rva + 1u] == 0u);
+                    if (is_utf16le) {
+                        if (seen_starts.insert(sc.rva).second && !overlaps_excluded(sc.rva, sc_end))
+                            candidates.push_back({sc.rva, sc.blen, sc.priority});
+                        continue;
+                    }
+                    uint32_t cur = sc.rva;
+                    auto bit = upper_bound(rd_bounds.begin(), rd_bounds.end(), sc.rva);
+                    bool split_any = false;
+                    while (bit != rd_bounds.end() && *bit < sc_end) {
+                        const uint32_t seg_end = *bit;
+                        const uint32_t seg_len = seg_end - cur;
+                        if (seg_len >= 4u && !(seg_len == 1u && buf[cur] == 0u) && seen_starts.insert(cur).second &&
+                            !overlaps_excluded(cur, seg_end)) {
+                            candidates.push_back({cur, seg_len, classify_priority(cur, seg_len)});
+                        }
+                        cur = seg_end;
+                        split_any = true;
+                        ++bit;
+                    }
+                    if (!split_any) {
+                        if (seen_starts.insert(sc.rva).second && !overlaps_excluded(sc.rva, sc_end))
+                            candidates.push_back({sc.rva, sc.blen, sc.priority});
+                    } else {
+                        const uint32_t tail_len = sc_end - cur;
+                        if (tail_len >= 4u && seen_starts.insert(cur).second && !overlaps_excluded(cur, sc_end))
+                            candidates.push_back({cur, tail_len, classify_priority(cur, tail_len)});
+                    }
+                }
+
                 // Source B: All DIR64-relocated pointers (.rdata & .data) targeting .rdata strings:
                 // Rust (ptr, len) slices, C/C++ const wchar_t*, C/C++ const char* tables, and fmt::Arguments.
-                vector<uint32_t> sorted_dir64(reloc_dir64_rvas.begin(), reloc_dir64_rvas.end());
-                sort(sorted_dir64.begin(), sorted_dir64.end());
                 for (uint32_t drva : sorted_dir64) {
                     if ((uint64_t)drva + 8u > buf_sz || in_loader_dir(drva))
                         continue;
@@ -630,7 +830,7 @@ namespace ent8_stub {
                     if (in_rdata && drva + 16u <= rd_end && !reloc_dir64_rvas.count(drva + 8u)) {
                         uint64_t slen64 = 0;
                         memcpy(&slen64, buf + drva + 8u, sizeof(slen64));
-                        if (slen64 >= 4 && slen64 <= 220) {
+                        if (slen64 >= 4 && slen64 <= 512) {
                             uint32_t slen = (uint32_t)slen64;
                             if (srva + slen <= rd_end && !(srva + 4 < rd_end && memcmp(buf + srva, ".?A", 3) == 0) &&
                                 seen_starts.insert(srva).second) {
@@ -757,6 +957,37 @@ namespace ent8_stub {
                     if (ok && alpha_cnt >= 6 && space_cnt >= 1 && !overlaps_excluded(srva, srva + ilen) &&
                         seen_starts.insert(srva).second) {
                         candidates.push_back({srva, ilen, classify_priority(srva, ilen)});
+                    }
+                }
+
+                // Source D: Boundary-delimited un-NUL-terminated string slices referenced by RIP-relative
+                // LEA instructions in .text or DIR64 pointers (catches merged Rust panic!/&str literals).
+                for (uint32_t srva : lea_rd_targets) {
+                    if (seen_starts.count(srva) || srva + 6u > rd_end)
+                        continue;
+                    if (srva + 3u <= rd_end && memcmp(buf + srva, ".?A", 3) == 0)
+                        continue;
+                    if (!is_printable_ascii(buf[srva]))
+                        continue;
+                    auto bit = upper_bound(rd_bounds.begin(), rd_bounds.end(), srva);
+                    const uint32_t next_b = (bit != rd_bounds.end()) ? *bit : rd_end;
+                    const uint32_t limit = min<uint32_t>(min<uint32_t>(next_b, rd_end), srva + 256u);
+                    uint32_t slen = 0u;
+                    int alpha_cnt = 0;
+                    while (srva + slen < limit) {
+                        const uint8_t c = buf[srva + slen];
+                        if (!is_printable_ascii(c))
+                            break;
+                        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                            ++alpha_cnt;
+                        ++slen;
+                    }
+                    // Accept only slices terminating cleanly at a known boundary, NUL, or non-printable byte.
+                    const bool clean_end = (srva + slen == next_b) || (srva + slen == rd_end) ||
+                                           (srva + slen < rd_end && !is_printable_ascii(buf[srva + slen]));
+                    if (clean_end && slen >= 6u && alpha_cnt >= 4 && (uint32_t)alpha_cnt * 2u >= slen &&
+                        !overlaps_excluded(srva, srva + slen) && seen_starts.insert(srva).second) {
+                        candidates.push_back({srva, slen, classify_priority(srva, slen)});
                     }
                 }
 

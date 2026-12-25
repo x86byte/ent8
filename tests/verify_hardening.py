@@ -131,6 +131,22 @@ def check_oep_hidden(data: bytes, pe: dict, orig_oep: int, label: str) -> list[s
         pos = kdata.find(oep_bytes)
         if pos != -1:
             errs.append(f"{label}: raw original OEP {hex(orig_oep)} found in key-store at +{hex(pos)}")
+    if pe["is64"] and len(data) >= 0x100:
+        e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+        opt = e_lfanew + 24
+        num_rva = struct.unpack_from("<I", data, opt + 108)[0]
+        if num_rva > 3 and opt + 112 + 4 * 8 <= len(data):
+            ex_rva, ex_sz = struct.unpack_from("<II", data, opt + 112 + 3 * 8)
+            foff = rva_to_file_offset(pe, ex_rva)
+            if foff is not None and ex_sz >= 12 and foff + ex_sz <= len(data):
+                for ei in range(0, ex_sz - (ex_sz % 12), 12):
+                    beg, end, _ = struct.unpack_from("<III", data, foff + ei)
+                    if beg == orig_oep or end == orig_oep:
+                        errs.append(
+                            f"{label}: original OEP {hex(orig_oep)} exposed in .pdata entry #{ei // 12} "
+                            f"({hex(beg)}..{hex(end)})"
+                        )
+                        break
     if pe["ep"] == orig_oep:
         errs.append(f"{label}: protected EP equals original OEP {hex(orig_oep)}")
     return errs
@@ -202,10 +218,18 @@ def self_test() -> int:
     ):
         print("FAIL self-test: valid CET/seal/OEP/secret check failed", file=sys.stderr)
         return 1
-    # Verify raw OEP detection catches leaks.
+    # Verify raw OEP detection catches leaks in key-store and .pdata exception directory.
     struct.pack_into("<I", cet_buf, 0x400 + 0x20, 0x116D)
     if not check_oep_hidden(bytes(cet_buf), cet_pe, 0x116D, "synthetic_oep_leak"):
         print("FAIL self-test: failed to catch raw OEP leak", file=sys.stderr)
+        return 1
+    pdata_buf = bytearray(cet_buf)
+    struct.pack_into("<I", pdata_buf, 0x400 + 0x20, 0)
+    struct.pack_into("<II", pdata_buf, opt + 112 + 3 * 8, 0x700, 12)  # exception dir -> .ent82
+    struct.pack_into("<III", pdata_buf, 0x700, 0x1000, 0x116D, 0x710)
+    pdata_pe = parse_pe(bytes(pdata_buf))
+    if not check_oep_hidden(bytes(pdata_buf), pdata_pe, 0x116D, "synthetic_pdata_oep_leak"):
+        print("FAIL self-test: failed to catch .pdata OEP leak", file=sys.stderr)
         return 1
     print("PASS: verify_hardening.py self-test")
     return 0

@@ -213,6 +213,12 @@ bool obfuscator::mangle_not(vector<function_t>::iterator& func, vector<instructi
     int32_t k1 = (int32_t)ent8_rand32();
     int32_t k2 = (int32_t)ent8_rand32();
     const bool keep_flags = next_is_jcc(func->instructions, ins);
+    if (keep_flags && config_.profile != ProtectionProfile::Max) {
+        const FuncAnalysis* fa = get_active_fa(func->func_id);
+        if (fa && ins->block_id >= 0 && (size_t)ins->block_id < fa->blocks.size() &&
+            fa->blocks[ins->block_id].loop_depth > 0)
+            return false;
+    }
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     PolyFrameState pf;

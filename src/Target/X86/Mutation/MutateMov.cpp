@@ -58,6 +58,12 @@ bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function,
             const size_t imm_off = instruction->zyinstr->info.raw.imm->offset;
             uint8_t* imm_ptr = &instruction->raw_bytes.data()[imm_off];
             const bool keep_flags = mov_flags_may_be_live(function->instructions, instruction);
+            if (keep_flags && config_.profile != ProtectionProfile::Max) {
+                const FuncAnalysis* fa = get_active_fa(function->func_id);
+                if (fa && instruction->block_id >= 0 && (size_t)instruction->block_id < fa->blocks.size() &&
+                    fa->blocks[instruction->block_id].loop_depth > 0)
+                    return false;
+            }
             auto& ch = acquire_code_holder();
             asmjit::x86::Assembler a(&ch);
             PolyFrameState pf;

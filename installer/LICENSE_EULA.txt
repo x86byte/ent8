@@ -7,7 +7,7 @@ Repository: https://github.com/x86byte/ent8
 
 x86byte retains exclusive ownership of all copyrights, trademarks, logos,
 project names, and brand identity associated with ent8, including the
-default .ent80, .ent81, and .ent82 section naming convention.
+.ent8<0..9> section naming convention.
 
 2. Open Source License (GNU AGPLv3)
 

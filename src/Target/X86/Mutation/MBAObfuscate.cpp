@@ -201,6 +201,59 @@ namespace {
         return true;
     }
 
+    // Emit an invertible 32/64-bit immediate decode sequence into scratch register `t` (no plaintext imm).
+    inline void emit_encoded_imm(x86::Assembler& a, const x86::Gp& t, int64_t imm64, bool is64) {
+        const uint32_t scheme = mba_rng() % 3u;
+        if (!is64) {
+            const uint32_t plain = static_cast<uint32_t>(imm64);
+            if (scheme == 0u) {
+                uint32_t mul = mba_rng() | 1u;
+                if (mul == 1u)
+                    mul = 0x9E3779B1u;
+                const uint32_t inv = mba_modinv32(mul);
+                const uint32_t add_k = mba_rng() | 1u;
+                const uint32_t enc = plain * mul + add_k;
+                a.mov(t, static_cast<int32_t>(enc));
+                a.sub(t, static_cast<int32_t>(add_k));
+                a.imul(t, t, static_cast<int32_t>(inv));
+            } else if (scheme == 1u) {
+                const uint32_t k = mba_rng() | 0x01010101u;
+                const uint32_t b = mba_rng() | 1u;
+                const uint8_t r = static_cast<uint8_t>(1u + (mba_rng() % 31u));
+                const uint32_t x = plain ^ k;
+                const uint32_t ror_v = (x >> r) | (x << (32u - r));
+                const uint32_t enc = ror_v + b;
+                a.mov(t, static_cast<int32_t>(enc));
+                a.sub(t, static_cast<int32_t>(b));
+                a.rol(t, r);
+                a.xor_(t, static_cast<int32_t>(k));
+            } else {
+                const uint32_t k = mba_rng() | 0x01010101u;
+                const uint32_t b = mba_rng() | 1u;
+                const uint32_t enc = (~(plain + b)) ^ k;
+                a.mov(t, static_cast<int32_t>(enc));
+                a.xor_(t, static_cast<int32_t>(k));
+                a.not_(t);
+                a.sub(t, static_cast<int32_t>(b));
+            }
+        } else {
+            const uint64_t plain = static_cast<uint64_t>(imm64);
+            const uint64_t m = ((uint64_t)mba_rng() << 32) | (mba_rng() | 1u);
+            const uint64_t inv = mba_modinv64(m);
+            const uint64_t k = ((uint64_t)mba_rng() << 32) | (mba_rng() | 1u);
+            const int32_t b32 = static_cast<int32_t>(mba_rng() | 1u);
+            const uint64_t enc = (plain ^ k) * m + static_cast<uint64_t>(static_cast<int64_t>(b32));
+            a.mov(t, static_cast<int64_t>(enc));
+            a.sub(t, b32);
+            a.push(x86::rax);
+            a.mov(x86::rax, static_cast<int64_t>(inv));
+            a.imul(t, x86::rax);
+            a.mov(x86::rax, static_cast<int64_t>(k));
+            a.xor_(t, x86::rax);
+            a.pop(x86::rax);
+        }
+    }
+
 } // namespace
 
 // Mixed Boolean-Arithmetic (MBA) for ADD:
@@ -491,13 +544,50 @@ bool Ent8Engine::mba_mutate_or(vector<CodeUnit>::iterator& func, vector<CodeInsn
     return replace_ins_with_code(this, func, ins, ch);
 }
 
-// Algebraic & MBA-coupled obfuscation for 2-operand IMUL (dst *= src):
-//   v0: x * y = ((x + k) * y) - (k * y)
-//   v1: x * y = ((x ^ k) + 2*(x & k)) * y - (k * y)
+// Algebraic & MBA-coupled obfuscation for 2-operand IMUL (dst *= src) and 3-operand/2-operand IMUL with immediate:
+//   2-op reg-reg: x * y = ((x + k) * y) - (k * y)  or  ((x ^ k) + 2*(x & k)) * y - (k * y)
+//   3-op/2-op imm: encode imm into scratch register via invertible affine/rot/complement bijection, then imul dst, t.
 bool Ent8Engine::mba_mutate_imul(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
-    if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
+    if (ins->is_first_instruction || ins->has_reloc)
         return false;
-    if (ins->decoded->info.operand_count_visible != 2)
+    const uint8_t nvis = ins->decoded->info.operand_count_visible;
+    const auto& op0 = ins->decoded->operands[0];
+    const auto& op1 = ins->decoded->operands[1];
+    const auto& op2 = ins->decoded->operands[2];
+
+    // 3-operand IMUL dst, src, imm (and 2-operand IMUL dst, imm which Zydis reports as 2 or 3 visible operands).
+    if ((nvis == 3 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER && op1.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+         op2.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
+        (nvis == 2 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER && op1.type == ZYDIS_OPERAND_TYPE_IMMEDIATE)) {
+        if (op0.size != 32 && op0.size != 64)
+            return false;
+        const bool is64 = (op0.size == 64);
+        const auto d_base = resolve_reg(op0.reg.value);
+        const auto s_base = (nvis == 3) ? resolve_reg(op1.reg.value) : d_base;
+        if (!d_base.isValid() || !s_base.isValid() || d_base.id() == x86::rsp.id() || s_base.id() == x86::rsp.id())
+            return false;
+        const auto& imm_op = (nvis == 3) ? op2 : op1;
+        const int64_t imm64 = imm_op.imm.is_signed ? imm_op.imm.value.s : static_cast<int64_t>(imm_op.imm.value.u);
+        x86::Gp t64 = pick_scratch_gp64(d_base, s_base, is64 ? x86::rax : x86::rsp);
+        if (!t64.isValid())
+            return false;
+        const x86::Gp d = as_width(d_base, is64);
+        const x86::Gp s = as_width(s_base, is64);
+        const x86::Gp t = as_width(t64, is64);
+        auto& ch = acquire_code_holder();
+        x86::Assembler a(&ch);
+        a.push(t64);
+        emit_encoded_imm(a, t, imm64, is64);
+        if (d.id() != s.id())
+            a.mov(d, s);
+        a.imul(d, t);
+        a.pop(t64);
+        return replace_ins_with_code(this, func, ins, ch);
+    }
+
+    if (!flags_dead_from(func->instructions, next(ins), 12, true, false))
+        return false;
+    if (nvis != 2)
         return false;
     x86::Gp x, y;
     bool is64 = false;

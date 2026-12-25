@@ -265,13 +265,18 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
     const uint8_t* raw = pe->buffer()->data();
     const uint8_t* code = raw + txt_start;
 
+    set<uint32_t> strong_starts;
     set<uint32_t> starts;
-    auto add_seed = [&](uint32_t rva) {
-        if (rva >= txt_start && rva < txt_start + txt_len)
-            starts.insert(rva - txt_start);
+    auto add_seed = [&](uint32_t rva, bool strong) {
+        if (rva >= txt_start && rva < txt_start + txt_len) {
+            const uint32_t off = rva - txt_start;
+            starts.insert(off);
+            if (strong)
+                strong_starts.insert(off);
+        }
     };
 
-    add_seed(pe->entry_rva());
+    add_seed(pe->entry_rva(), true);
     const auto exp_dir = pe->data_dir(IMAGE_DIRECTORY_ENTRY_EXPORT);
     if (exp_dir.VirtualAddress && exp_dir.Size >= sizeof(IMAGE_EXPORT_DIRECTORY) &&
         (uint64_t)exp_dir.VirtualAddress + sizeof(IMAGE_EXPORT_DIRECTORY) <= img_size) {
@@ -281,22 +286,69 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
             const auto* fns = reinterpret_cast<const uint32_t*>(raw + fn_arr);
             for (uint32_t i = 0; i < ed->NumberOfFunctions; ++i) {
                 if (fns[i] < exp_dir.VirtualAddress || fns[i] >= exp_dir.VirtualAddress + exp_dir.Size)
-                    add_seed(fns[i]);
+                    add_seed(fns[i], true);
             }
         }
     }
 
-    // Conservative standard x86 prologue scan (55 8B EC / 8B FF 55 8B EC).
+    auto is_pad_boundary = [&](uint32_t off) -> bool {
+        if (off == 0u)
+            return true;
+        const uint8_t prev = code[off - 1u];
+        if (prev == 0xCCu || prev == 0x90u)
+            return true;
+        if (off >= 3u && code[off - 3u] == 0x0Fu && code[off - 2u] == 0x1Fu && code[off - 1u] == 0x00u)
+            return true;
+        if (off >= 4u && code[off - 4u] == 0x0Fu && code[off - 3u] == 0x1Fu && code[off - 2u] == 0x40u &&
+            code[off - 1u] == 0x00u)
+            return true;
+        if (off >= 5u && code[off - 5u] == 0x0Fu && code[off - 4u] == 0x1Fu && code[off - 3u] == 0x44u &&
+            code[off - 2u] == 0x00u && code[off - 1u] == 0x00u)
+            return true;
+        return false;
+    };
+
+    // MSVC/Clang/Rust x86 prologue scan including FPO (push ebx/esi/edi, sub esp, SEH).
     for (uint32_t off = 0; off + 5u <= txt_len; ++off) {
         const uint8_t prev = (off > 0u) ? code[off - 1u] : 0xCCu;
-        const bool boundary = (((txt_start + off) & 0xFu) == 0u) || prev == 0xCCu || prev == 0x90u || prev == 0xC3u;
+        const bool aligned = ((txt_start + off) & 0xFu) == 0u;
+        const bool pad_bnd = is_pad_boundary(off);
+        const bool boundary = aligned || pad_bnd || prev == 0xC3u;
         if (!boundary)
             continue;
-        if (code[off] == 0x55u && code[off + 1u] == 0x8Bu && code[off + 2u] == 0xECu)
+        if (code[off] == 0x55u && code[off + 1u] == 0x8Bu && code[off + 2u] == 0xECu) {
             starts.insert(off);
-        else if (code[off] == 0x8Bu && code[off + 1u] == 0xFFu && code[off + 2u] == 0x55u && code[off + 3u] == 0x8Bu &&
-                 code[off + 4u] == 0xECu)
+            if (pad_bnd || off == 0u)
+                strong_starts.insert(off);
+        } else if (code[off] == 0x8Bu && code[off + 1u] == 0xFFu && code[off + 2u] == 0x55u &&
+                   code[off + 3u] == 0x8Bu && code[off + 4u] == 0xECu) {
             starts.insert(off);
+            if (pad_bnd || off == 0u)
+                strong_starts.insert(off);
+        } else if (pad_bnd || (aligned && prev == 0xC3u)) {
+            if (code[off] == 0x83u && code[off + 1u] == 0xECu && code[off + 2u] > 0u && code[off + 2u] <= 0x7Fu &&
+                (code[off + 2u] & 3u) == 0u) {
+                starts.insert(off);
+                if (pad_bnd)
+                    strong_starts.insert(off);
+            } else if (off + 6u <= txt_len && code[off] == 0x81u && code[off + 1u] == 0xECu) {
+                uint32_t imm = 0u;
+                memcpy(&imm, code + off + 2u, 4u);
+                if (imm > 0u && imm < 0x100000u && (imm & 3u) == 0u) {
+                    starts.insert(off);
+                    if (pad_bnd)
+                        strong_starts.insert(off);
+                }
+            } else if (off + 7u <= txt_len && code[off] == 0x6Au && code[off + 2u] == 0x68u) {
+                starts.insert(off);
+                if (pad_bnd)
+                    strong_starts.insert(off);
+            } else if (code[off] == 0x53u || code[off] == 0x56u || code[off] == 0x57u) {
+                starts.insert(off);
+                if (pad_bnd)
+                    strong_starts.insert(off);
+            }
+        }
     }
 
     ZydisDecoder dec{};
@@ -306,6 +358,7 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
 
     unordered_map<uint32_t, uint32_t> decoded_ends;
+    unordered_set<uint32_t> visited(starts.begin(), starts.end());
     vector<uint32_t> worklist(starts.begin(), starts.end());
     size_t wi = 0;
     while (wi < worklist.size() && starts.size() < 32768u) {
@@ -313,7 +366,8 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
         uint32_t cur = start;
         uint32_t max_br = start;
         bool clean_end = false;
-        const uint32_t limit = min<uint32_t>(txt_len, start + 4096u);
+        vector<uint32_t> local_calls;
+        const uint32_t limit = min<uint32_t>(txt_len, start + 16384u);
         while (cur < limit) {
             if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code + cur, limit - cur, &ins, ops)))
                 break;
@@ -322,11 +376,8 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
             if (ins.mnemonic == ZYDIS_MNEMONIC_CALL && ins.operand_count >= 1 &&
                 ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative && ops[0].imm.value.s != 0) {
                 const int64_t tgt = (int64_t)cur + ins.length + ops[0].imm.value.s;
-                if (tgt >= 0 && tgt < (int64_t)txt_len) {
-                    const uint32_t to = (uint32_t)tgt;
-                    if (starts.insert(to).second)
-                        worklist.push_back(to);
-                }
+                if (tgt >= 0 && tgt < (int64_t)txt_len)
+                    local_calls.push_back((uint32_t)tgt);
             } else if ((ins.mnemonic == ZYDIS_MNEMONIC_JMP || ins.meta.category == ZYDIS_CATEGORY_COND_BR) &&
                        ins.operand_count >= 1 && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                        ops[0].imm.is_relative) {
@@ -343,20 +394,44 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
                 }
             }
         }
-        if (clean_end && cur > start + 4u)
+        if (clean_end && cur > start + 4u) {
             decoded_ends[start] = cur;
+            for (uint32_t to : local_calls) {
+                strong_starts.insert(to);
+                if (visited.insert(to).second) {
+                    starts.insert(to);
+                    worklist.push_back(to);
+                }
+            }
+        }
     }
 
-    vector<uint32_t> sorted(starts.begin(), starts.end());
-    for (size_t i = 0; i < sorted.size(); ++i) {
-        const uint32_t start = sorted[i];
-        auto dit = decoded_ends.find(start);
-        if (dit == decoded_ends.end())
+    // Filter using only confirmed starts (strong starts that decode cleanly) so stray interior hits never drop a
+    // valid enclosing function.
+    vector<uint32_t> confirmed;
+    confirmed.reserve(decoded_ends.size());
+    for (uint32_t start : starts) {
+        if (decoded_ends.count(start) != 0u)
+            confirmed.push_back(start);
+    }
+    sort(confirmed.begin(), confirmed.end());
+
+    uint32_t prev_end = 0u;
+    for (size_t i = 0; i < confirmed.size(); ++i) {
+        const uint32_t start = confirmed[i];
+        if (start < prev_end)
             continue;
-        uint32_t end = dit->second;
-        if (i + 1u < sorted.size() && sorted[i + 1u] < end)
-            continue;
+        uint32_t end = decoded_ends[start];
         if (end <= start + 4u)
+            continue;
+        bool split_by_strong = false;
+        for (size_t j = i + 1u; j < confirmed.size() && confirmed[j] < end; ++j) {
+            if (strong_starts.count(confirmed[j]) != 0u) {
+                split_by_strong = true;
+                break;
+            }
+        }
+        if (split_by_strong)
             continue;
         PdbReader::FuncInfo fn{};
         fn.offset = start;
@@ -365,6 +440,7 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
         snprintf(name_buf, sizeof(name_buf), "sub_%08X", txt_start + start);
         fn.name = name_buf;
         functions.push_back(move(fn));
+        prev_end = end;
     }
     return functions;
 }
@@ -653,6 +729,8 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
     CloseHandle(hMap);
     CloseHandle(hFile);
 #endif
+    if (!pe_->is_x86() && !functions.empty())
+        discover_pdbless_leaf_functions(pe_, functions);
     used_pdb_ = true;
     source_label_ = "PDB";
     return functions;

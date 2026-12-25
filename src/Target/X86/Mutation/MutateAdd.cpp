@@ -86,8 +86,10 @@ bool Ent8Engine::mangle_add(vector<Ent8Engine::CodeUnit>::iterator& function,
                 a.sub(first.r64(), -k);
                 a.add(first.r64(), rest);
             } else if (v == 2u) {
+                int32_t k2 = (int32_t)((ent8_rand32() % 0x0FFFFFFFu) + 0x135u);
                 a.not_(first.r64());
-                a.sub(first.r64(), (int32_t)imm);
+                a.sub(first.r64(), k2);
+                a.sub(first.r64(), (int32_t)imm - k2);
                 a.not_(first.r64());
             } else {
                 int32_t k2 = (int32_t)((ent8_rand32() % 0x0FFFFFFFu) + 0x135u);
@@ -103,8 +105,10 @@ bool Ent8Engine::mangle_add(vector<Ent8Engine::CodeUnit>::iterator& function,
                 a.sub(first.r32(), -k);
                 a.add(first.r32(), rest);
             } else if (v == 2u) {
+                int32_t k2 = (int32_t)((ent8_rand32() % 0x0FFFFFFFu) + 0x135u);
                 a.not_(first.r32());
-                a.sub(first.r32(), (int32_t)imm);
+                a.sub(first.r32(), k2);
+                a.sub(first.r32(), (int32_t)imm - k2);
                 a.not_(first.r32());
             } else {
                 int32_t k2 = (int32_t)((ent8_rand32() % 0x0FFFFFFFu) + 0x135u);

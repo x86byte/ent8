@@ -487,6 +487,7 @@ class Ent8Engine {
 
     struct ProtectionConfig {
         ProtectionProfile profile = ProtectionProfile::Balanced;
+        bool no_pack = false;
         vector<string> include_functions;
         vector<string> exclude_functions;
     };

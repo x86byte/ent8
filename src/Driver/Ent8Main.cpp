@@ -136,6 +136,7 @@ static void print_usage() {
 #endif
     println("  -o, --output <path>       Write protected PE to <path>");
     println("  --profile <mode>          Protection profile: light, balanced, max (default: balanced)");
+    println("  --no-pack                 Disable LZ4/ARX code packing and on-disk .text encryption");
     println("  --include-fn <substr>     Include only functions matching substring (repeatable)");
     println("  --exclude-fn <substr>     Exclude functions matching substring (repeatable)");
     println("  -v, --version             Show version and exit");
@@ -288,6 +289,10 @@ int main(int argc, char* argv[]) {
                 println(MSG_ERR_FATAL "Invalid profile '%s' (expected light, balanced, or max)", profile_name.c_str());
                 return 1;
             }
+            continue;
+        }
+        if (arg == "--no-pack") {
+            prot_cfg.no_pack = true;
             continue;
         }
         if (arg == "--include-fn") {

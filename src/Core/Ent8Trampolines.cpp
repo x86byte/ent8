@@ -1052,7 +1052,32 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
 
                 vector<EpFixup> fixups;
                 if (ok) {
+                    // Reject if any other .pdata entry chains back to orig_ep_rva via UNW_FLAG_CHAININFO.
+                    for (size_t ei = 0; ei < entries.size() && ok; ++ei) {
+                        if (ei == ep_idx)
+                            continue;
+                        uint32_t uw = entries[ei].unwind_rva;
+                        for (int depth = 0; depth < 8 && uw != 0u && (uint64_t)uw + 4ULL <= buf_size; ++depth) {
+                            const uint8_t uflags = buf[uw] >> 3;
+                            if ((uflags & UNW_FLAG_CHAININFO) == 0u)
+                                break;
+                            const uint8_t ucodes = buf[uw + 2];
+                            const uint32_t ch_off = uw + 4u + ((uint32_t)((ucodes + 1u) & ~1u) * 2u);
+                            if ((uint64_t)ch_off + 12ULL > buf_size)
+                                break;
+                            uint32_t parent_rf[3] = {};
+                            memcpy(parent_rf, buf + ch_off, 12);
+                            if (parent_rf[0] == orig_ep_rva) {
+                                ok = false;
+                                break;
+                            }
+                            uw = parent_rf[2];
+                        }
+                    }
+                }
+                if (ok) {
                     uint32_t off = 0u;
+                    bool ends_with_term = false;
                     while (off < ep_sz) {
                         DecodedInsn d{};
                         if (!fast_decode(buf + orig_ep_rva + off, ep_sz - off, orig_ep_rva + off, d) ||
@@ -1061,6 +1086,13 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
                             break;
                         }
                         const uint32_t next_off = off + d.info.length;
+                        if (next_off == ep_sz) {
+                            const auto cat = d.info.meta.category;
+                            const auto mn = d.info.mnemonic;
+                            ends_with_term =
+                                (cat == ZYDIS_CATEGORY_RET || cat == ZYDIS_CATEGORY_UNCOND_BR ||
+                                 mn == ZYDIS_MNEMONIC_UD2 || mn == ZYDIS_MNEMONIC_INT3 || mn == ZYDIS_MNEMONIC_HLT);
+                        }
                         for (uint8_t oi = 0; oi < d.info.operand_count; ++oi) {
                             const auto& op = d.operands[oi];
                             if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base == ZYDIS_REGISTER_RIP) {
@@ -1092,7 +1124,7 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
                             break;
                         off = next_off;
                     }
-                    if (off != ep_sz)
+                    if (off != ep_sz || !ends_with_term)
                         ok = false;
                 }
 

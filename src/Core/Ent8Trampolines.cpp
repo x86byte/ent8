@@ -30,7 +30,7 @@
 
 using namespace std;
 
-void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
+void Ent8Engine::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
     auto* nt_hdr = pe->nt();
     auto* sh = IMAGE_FIRST_SECTION(nt_hdr);
     int nsec = pe->section_count();
@@ -96,7 +96,7 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                         }
                         const uint64_t buf_base = reinterpret_cast<uint64_t>(buf);
                         for (const auto& fn : functions) {
-                            if (fn.has_jumptables || fn.reloc_base_va == 0)
+                            if (fn.has_pass(CodeUnit::kSkipUnsafe) || fn.reloc_base_va == 0)
                                 continue;
                             uint64_t frva = (fn.reloc_base_va >= buf_base) ? (fn.reloc_base_va - buf_base) : 0ULL;
                             if (frva > 0 && frva < bsz)
@@ -360,7 +360,7 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             if (txt_sec && rel_rva && rel_sz && (uint64_t)rel_rva + rel_sz <= bsz) {
                 vector<pair<uint32_t, uint32_t>> poisoned = zeroed_lc_ranges;
                 for (const auto& fn : functions) {
-                    if (fn.has_jumptables || fn.offset == (uint32_t)-1 || fn.compacted_size == 0 ||
+                    if (fn.has_pass(CodeUnit::kSkipUnsafe) || fn.offset == (uint32_t)-1 || fn.compacted_size == 0 ||
                         fn.reloc_base_va == 0)
                         continue;
                     uint64_t s64 = (uint64_t)txt_sec->VirtualAddress + fn.offset;
@@ -435,7 +435,7 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
         indir_fn_indices.reserve(functions.size());
         for (size_t fi = 0; fi < functions.size(); ++fi) {
             const auto& fn = functions[fi];
-            if (fn.has_jumptables || fn.offset == (uint32_t)-1 || fn.compacted_size == 0 ||
+            if (fn.has_pass(CodeUnit::kSkipUnsafe) || fn.offset == (uint32_t)-1 || fn.compacted_size == 0 ||
                 fn.reloc_base_va < (uint64_t)base)
                 continue;
             const uint64_t src_rva64 = (uint64_t)txt->VirtualAddress + fn.offset;
@@ -526,7 +526,7 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
     int n_indirect = 0;
     for (size_t fi = 0; fi < functions.size(); ++fi) {
         const auto& fn = functions[fi];
-        if (fn.has_jumptables || fn.offset == (uint32_t)-1)
+        if (fn.has_pass(CodeUnit::kSkipUnsafe) || fn.offset == (uint32_t)-1)
             continue;
         if (fn.compacted_size == 0 || fn.reloc_base_va == 0) {
             ++n_skipped;
@@ -717,7 +717,7 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             n_skipped);
 }
 
-void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_stub) {
+void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_stub) {
     auto* buf = pe->buffer()->data();
     auto* nt = pe->nt();
     auto* opt = &nt->OptionalHeader;
@@ -745,8 +745,8 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
     dbg_log("[dbg] emit_textx_pdata: loaded %zu original .pdata entries\n", orig_unwind.size());
     // Reserve the first 8192 bytes of .rsdata for the polymorphic entry decryptor
     // stub and multi-DLL PEB export resolver so UNWIND_INFO and .pdata never collide.
-    constexpr uint32_t kNullUnwindOffset = 8192u;
-    constexpr uint32_t kPdataOffset = 8200u;
+    constexpr uint32_t kNullUnwindOffset = 12288u;
+    constexpr uint32_t kPdataOffset = 12296u;
     const uint64_t null_unwind_rva64 = (uint64_t)sec_stub->VirtualAddress + kNullUnwindOffset;
     if (kNullUnwindOffset + 4u > sec_stub->SizeOfRawData || null_unwind_rva64 + 4ULL > buf_size) {
         println(MSG_WARN "emit_textx_pdata: no space for null UNWIND_INFO — skipped");
@@ -766,7 +766,8 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
     if (txt) {
         relocated_orig_rvas.reserve(functions.size());
         for (const auto& fn : functions) {
-            if (fn.has_jumptables || fn.compacted_size == 0 || fn.reloc_base_va == 0 || fn.offset == (uint32_t)-1)
+            if (fn.has_pass(CodeUnit::kSkipUnsafe) || fn.compacted_size == 0 || fn.reloc_base_va == 0 ||
+                fn.offset == (uint32_t)-1)
                 continue;
             relocated_orig_rvas.insert(txt->VirtualAddress + fn.offset);
         }
@@ -832,7 +833,7 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
     }
     uint32_t textx_count = 0;
     for (const auto& fn : functions) {
-        if (fn.has_jumptables || fn.compacted_size == 0 || fn.reloc_base_va == 0)
+        if (fn.has_pass(CodeUnit::kSkipUnsafe) || fn.compacted_size == 0 || fn.reloc_base_va == 0)
             continue;
         uint32_t begin_rva = (uint32_t)(fn.reloc_base_va - (uint64_t)buf);
         uint32_t end_rva = begin_rva + fn.compacted_size;
@@ -997,8 +998,7 @@ void obfuscator::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
                     const uint64_t fb = reinterpret_cast<uint64_t>(buf);
                     for (const auto& fn : functions) {
                         for (const auto& pi : fn.pre_insns) {
-                            if ((pi.flags & 2u) != 0 && (pi.flags & 4u) == 0 &&
-                                pi.location_of_data == fb + orig_ep_rva) {
+                            if ((pi.flags & 2u) != 0 && (pi.flags & 4u) == 0 && pi.data_target_va == fb + orig_ep_rva) {
                                 ok = false;
                                 break;
                             }

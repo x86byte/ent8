@@ -137,6 +137,7 @@ struct Ent8FastRng {
 #define PE_NDATA_INIT_FLAG_OFF 352u       // atomic init state (0=uninit, 2=busy, 1=done)
 #define PE_NDATA_STRIKE_OFF 356u          // tamper strike counter
 #define PE_NDATA_CHK_CTR_OFF 360u         // periodic full-code check counter
+#define PE_NDATA_PACK_FLAG_OFF 364u       // atomic unpack state (0=packed, 2=busy, 1=ready)
 #define PE_NDATA_EXT_SEAL_OFF 368u        // extended seal table (count + meta + 12 windows)
 #define ENT8_EXT_SEAL_MAX_WINS 12u        // extra windows (.rdata, .textx tail, .text spans)
 #define PE_NDATA_TABLES_OFFSET 576u       // hidden IAT + encrypted string tables
@@ -145,7 +146,7 @@ struct Ent8FastRng {
 #define ENT8_SEAL_DOM_STUB_LEN 0x66F3u    // domain mask for Ent8SealHeader::stub_len
 #define PE_RSDATA_INIT 65536u             // .rsdata initial size (64 KB)
 #define PE_RSDATA_ENTRY_SIZE 12u          // bytes per .pdata entry
-#define PE_RSDATA_OVERHEAD (64u + 8192u)  // entry stub + resolver + UNWIND_INFO margin
+#define PE_RSDATA_OVERHEAD (64u + 12288u) // entry stub + unpacker + resolver + UNWIND_INFO margin
 
 // ── Unwind flags ───────────────────────────────────────────────────
 #ifndef UNW_FLAG_NHANDLER

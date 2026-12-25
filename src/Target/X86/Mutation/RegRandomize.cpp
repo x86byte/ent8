@@ -27,34 +27,32 @@ using namespace std;
 //   push alt64 ; mov alt, src ; <op> dst, alt ; pop alt64
 // preserving exact hardware RFLAGS (PUSH/MOV/POP do not modify RFLAGS),
 // preserving RSP outside the sequence, and restoring alt64 unconditionally.
-bool obfuscator::randomize_register_usage(vector<obfuscator::function_t>::iterator& func_iter, const FuncAnalysis* fa) {
+bool Ent8Engine::randomize_register_usage(vector<Ent8Engine::CodeUnit>::iterator& func_iter, const FuncAnalysis* fa) {
     (void)fa;
     static const x86::Gp alt_pool[] = {x86::r10, x86::r11, x86::r9, x86::r8, x86::rcx, x86::rdx, x86::rax};
 
-    const uint64_t fn_va_start =
-        (!func_iter->instructions.empty()) ? func_iter->instructions.front().runtime_address : 0;
+    const uint64_t fn_va_start = (!func_iter->instructions.empty()) ? func_iter->instructions.front().orig_va : 0;
     int replacements = 0;
 
     for (size_t idx = 0; idx < func_iter->instructions.size(); ++idx) {
         auto& ins = func_iter->instructions[idx];
-        if (ins.runtime_address == 0 || ins.is_first_instruction || ins.has_relative || ins.isjmpcall)
+        if (ins.orig_va == 0 || ins.is_first_instruction || ins.has_reloc || ins.is_ctrl_xfer)
             continue;
-        if (func_iter->prolog_size > 0 && fn_va_start > 0 &&
-            (ins.runtime_address - fn_va_start) < func_iter->prolog_size)
+        if (func_iter->prolog_size > 0 && fn_va_start > 0 && (ins.orig_va - fn_va_start) < func_iter->prolog_size)
             continue;
         if (!OBF_GATE(6))
             continue;
 
-        auto mn = ins.zyinstr->info.mnemonic;
+        auto mn = ins.decoded->info.mnemonic;
         if (mn != ZYDIS_MNEMONIC_ADD && mn != ZYDIS_MNEMONIC_SUB && mn != ZYDIS_MNEMONIC_XOR &&
             mn != ZYDIS_MNEMONIC_AND && mn != ZYDIS_MNEMONIC_OR && mn != ZYDIS_MNEMONIC_CMP &&
             mn != ZYDIS_MNEMONIC_TEST)
             continue;
 
-        if (ins.zyinstr->info.operand_count_visible != 2)
+        if (ins.decoded->info.operand_count_visible != 2)
             continue;
-        const auto& op0 = ins.zyinstr->operands[0];
-        const auto& op1 = ins.zyinstr->operands[1];
+        const auto& op0 = ins.decoded->operands[0];
+        const auto& op1 = ins.decoded->operands[1];
         if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_REGISTER)
             continue;
         if (op0.size != op1.size || (op0.size != 32 && op0.size != 64))
@@ -150,11 +148,11 @@ bool obfuscator::randomize_register_usage(vector<obfuscator::function_t>::iterat
         if (jit.empty())
             continue;
 
-        int orig_id = ins.inst_id;
+        int orig_id = ins.op_id;
         int orig_bid = ins.block_id;
         for (auto& ji : jit)
             ji.block_id = orig_bid;
-        jit.front().inst_id = orig_id;
+        jit.front().op_id = orig_id;
 
         func_iter->instructions.erase(func_iter->instructions.begin() + idx);
         func_iter->instructions.insert(func_iter->instructions.begin() + idx, make_move_iterator(jit.begin()),

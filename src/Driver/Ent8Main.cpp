@@ -246,7 +246,7 @@ int main(int argc, char* argv[]) {
     }
     string binary_path;
     string output_path_override;
-    obfuscator::ProtectionConfig prot_cfg{};
+    Ent8Engine::ProtectionConfig prot_cfg{};
     string profile_name = "balanced";
     for (int i = 1; i < argc; ++i) {
 #ifdef _WIN32
@@ -279,11 +279,11 @@ int main(int argc, char* argv[]) {
             }
             profile_name = next_arg();
             if (profile_name == "light") {
-                prot_cfg.profile = obfuscator::ProtectionProfile::Light;
+                prot_cfg.profile = Ent8Engine::ProtectionProfile::Light;
             } else if (profile_name == "balanced") {
-                prot_cfg.profile = obfuscator::ProtectionProfile::Balanced;
+                prot_cfg.profile = Ent8Engine::ProtectionProfile::Balanced;
             } else if (profile_name == "max") {
-                prot_cfg.profile = obfuscator::ProtectionProfile::Max;
+                prot_cfg.profile = Ent8Engine::ProtectionProfile::Max;
             } else {
                 println(MSG_ERR_FATAL "Invalid profile '%s' (expected light, balanced, or max)", profile_name.c_str());
                 return 1;
@@ -469,13 +469,19 @@ int main(int argc, char* argv[]) {
         }
         log_printf("    %-8s RVA=0x%08X  size=%uMB      (append, code body)\n\n", code_name.c_str(),
                    sec_code->VirtualAddress, textx_sz / (1024u * 1024u));
-        obfuscator obf(&pe);
+        Ent8Engine obf(&pe);
         obf.set_config(prot_cfg);
         obf.register_function_table(move(functions));
         obf.run(sec_code, sec_keys, sec_stub, true);
-        dbg_log(MSG_DBG "saving output PE to '%s' (obfuscated_size=%u bytes)...\n", out_path.c_str(),
-                obf.get_added_size());
-        pe.save(out_path, sec_code, obf.get_added_size());
+        dbg_log(MSG_DBG "saving output PE to '%s' (obfuscated_size=%u bytes, packed_raw=%u bytes)...\n",
+                out_path.c_str(), obf.emitted_code_bytes(), obf.packed_code_raw_bytes());
+        pe.save(out_path, sec_code, obf.emitted_code_bytes(), obf.packed_code_raw_bytes());
+        if (obf.packed_code_raw_bytes() > 0u && obf.emitted_code_bytes() > 0u) {
+            const double pct = 100.0 * static_cast<double>(obf.packed_code_raw_bytes()) /
+                               static_cast<double>(obf.emitted_code_bytes());
+            log_printf(MSG_INFO "Code section packed & encrypted: %u -> %u bytes (%.1f%% of unpacked)\n",
+                       obf.emitted_code_bytes(), obf.packed_code_raw_bytes(), pct);
+        }
         dbg_log(MSG_DBG "pe.save() complete.\n");
         {
             ifstream fin(out_fpath, ios::binary | ios::ate);

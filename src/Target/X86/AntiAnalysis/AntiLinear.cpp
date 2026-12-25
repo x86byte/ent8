@@ -20,31 +20,31 @@
 using namespace std;
 
 // Emits an atomic self-contained machine-code sequence as a single
-// instruction_t so block shuffling and compaction never split a jump or
+// CodeInsn so block shuffling and compaction never split a jump or
 // return-adjustment trampoline away from its trailing dead-byte island.
-static int emit_raw_linear_gadget(int fid, vector<obfuscator::instruction_t>& instrs,
-                                  vector<obfuscator::instruction_t>::iterator& it, const vector<uint8_t>& blob) {
+static int emit_raw_linear_gadget(int fid, vector<Ent8Engine::CodeInsn>& instrs,
+                                  vector<Ent8Engine::CodeInsn>::iterator& it, const vector<uint8_t>& blob) {
     if (blob.empty() || blob.size() > 32u)
         return 0;
-    obfuscator::instruction_t ni{};
+    Ent8Engine::CodeInsn ni{};
     ni.load(fid, {0x90});
     ni.block_id = it->block_id;
-    ni.raw_bytes = blob;
-    ni.zyinstr->info.length = (ZyanU8)blob.size();
-    ni.zyinstr->info.mnemonic = ZYDIS_MNEMONIC_NOP;
-    ni.runtime_address = 0;
-    ni.has_relative = false;
-    ni.isjmpcall = false;
-    ni.relative.target_inst_id = -1;
+    ni.bytes = blob;
+    ni.decoded->info.length = (ZyanU8)blob.size();
+    ni.decoded->info.mnemonic = ZYDIS_MNEMONIC_NOP;
+    ni.orig_va = 0;
+    ni.has_reloc = false;
+    ni.is_ctrl_xfer = false;
+    ni.relative.target_op_id = -1;
     it = instrs.insert(it, move(ni));
     it += 1;
     return 1;
 }
 
-static bool safe_for_linear_inject(const vector<obfuscator::instruction_t>::iterator& it) {
-    if (it->isjmpcall || it->raw_bytes.empty())
+static bool safe_for_linear_inject(const vector<Ent8Engine::CodeInsn>::iterator& it) {
+    if (it->is_ctrl_xfer || it->bytes.empty())
         return false;
-    const auto mn = it->zyinstr->info.mnemonic;
+    const auto mn = it->decoded->info.mnemonic;
     if (mn == ZYDIS_MNEMONIC_RET || mn == ZYDIS_MNEMONIC_CALL || mn == ZYDIS_MNEMONIC_JMP ||
         mn == ZYDIS_MNEMONIC_PUSH || mn == ZYDIS_MNEMONIC_POP || mn == ZYDIS_MNEMONIC_LEAVE ||
         mn == ZYDIS_MNEMONIC_ENTER) {
@@ -223,8 +223,8 @@ static vector<uint8_t> gadget_linear_prefix_collision() {
     return out;
 }
 
-bool obfuscator::obfuscate_ff(vector<obfuscator::function_t>::iterator& function,
-                              vector<obfuscator::instruction_t>::iterator& instruction, bool allow_ret_tramp) {
+bool Ent8Engine::obfuscate_ff(vector<Ent8Engine::CodeUnit>::iterator& function,
+                              vector<Ent8Engine::CodeInsn>::iterator& instruction, bool allow_ret_tramp) {
     if (!safe_for_linear_inject(instruction))
         return false;
     vector<uint8_t> blob;
@@ -255,7 +255,7 @@ bool obfuscator::obfuscate_ff(vector<obfuscator::function_t>::iterator& function
         blob = gadget_linear_call_ret_mid_overlap();
         break;
     }
-    return emit_raw_linear_gadget(function->func_id, function->instructions, instruction, blob) > 0;
+    return emit_raw_linear_gadget(function->unit_id, function->instructions, instruction, blob) > 0;
 }
 
 // 64-bit LEA identity encodings: lea r64, [r64 + 0] (disp8, disp32, or SIB form).
@@ -323,8 +323,8 @@ static vector<uint8_t> junk_dead_data_island() {
     return out;
 }
 
-bool obfuscator::add_junk(vector<obfuscator::function_t>::iterator& function,
-                          vector<obfuscator::instruction_t>::iterator& instruction) {
+bool Ent8Engine::add_junk(vector<Ent8Engine::CodeUnit>::iterator& function,
+                          vector<Ent8Engine::CodeInsn>::iterator& instruction) {
     if (!safe_for_linear_inject(instruction))
         return false;
     vector<uint8_t> blob;
@@ -348,5 +348,5 @@ bool obfuscator::add_junk(vector<obfuscator::function_t>::iterator& function,
         blob = junk_dead_data_island();
         break;
     }
-    return emit_raw_linear_gadget(function->func_id, function->instructions, instruction, blob) > 0;
+    return emit_raw_linear_gadget(function->unit_id, function->instructions, instruction, blob) > 0;
 }

@@ -364,8 +364,8 @@ bool PeFile::is_already_protected() const {
     uint32_t stub_rva = raw_stub_rva ^ (salt ^ ENT8_SEAL_DOM_STUB_RVA);
     uint32_t stub_len = raw_stub_len ^ (salt ^ ENT8_SEAL_DOM_STUB_LEN);
     // Support legacy binaries written before stub_rva/stub_len were masked by session_salt.
-    if (!(stub_rva >= stub_sec.VirtualAddress && stub_rva < stub_sec.VirtualAddress + 8192u && stub_len > 0u &&
-          stub_len <= 8192u)) {
+    if (!(stub_rva >= stub_sec.VirtualAddress && stub_rva < stub_sec.VirtualAddress + 12288u && stub_len > 0u &&
+          stub_len <= 12288u)) {
         stub_rva = raw_stub_rva;
         stub_len = raw_stub_len;
     }
@@ -382,7 +382,7 @@ bool PeFile::is_already_protected() const {
                                            ->OptionalHeader.AddressOfEntryPoint
                                      : reinterpret_cast<const IMAGE_NT_HEADERS64*>(buf_.data() + dos_h->e_lfanew)
                                            ->OptionalHeader.AddressOfEntryPoint;
-    bool wins_valid = (win_cnt >= 1u && win_cnt <= 16u && stub_len >= 64u && stub_len <= 8192u && img_ep == stub_rva &&
+    bool wins_valid = (win_cnt >= 1u && win_cnt <= 16u && stub_len >= 64u && stub_len <= 12288u && img_ep == stub_rva &&
                        salt != 0u && cookie != 0u && ext_win_cnt <= ENT8_EXT_SEAL_MAX_WINS);
     if (wins_valid) {
         const uint32_t inline_wins = min<uint32_t>(win_cnt, 4u);
@@ -404,7 +404,7 @@ bool PeFile::is_already_protected() const {
     }
     if ((legacy_cookie_ok || wins_valid ||
          (watermarks_match && salt != 0u && cookie != 0u && ext_win_cnt <= ENT8_EXT_SEAL_MAX_WINS)) &&
-        stub_rva >= stub_sec.VirtualAddress && stub_rva < stub_sec.VirtualAddress + 8192u && stub_len > 0u &&
+        stub_rva >= stub_sec.VirtualAddress && stub_rva < stub_sec.VirtualAddress + 12288u && stub_len > 0u &&
         win_cnt > 0u && win_cnt <= 16u) {
         return true;
     }
@@ -679,13 +679,21 @@ PIMAGE_SECTION_HEADER PeFile::adjacent_section(const string& name, uint32_t size
     return push_section_header(name, virt_addr, alloc_size, raw_ptr, alloc_size, chars);
 }
 
-void PeFile::save(const string& out_path, PIMAGE_SECTION_HEADER new_section, uint32_t actual_used) {
+void PeFile::save(const string& out_path, PIMAGE_SECTION_HEADER new_section, uint32_t actual_used,
+                  uint32_t raw_override) {
     if (!new_section)
         throw runtime_error("PeFile::save: null section header");
-    uint32_t sec_align = section_alignment();
-    uint32_t trimmed = align_up(actual_used, sec_align);
-    uint32_t original = new_section->Misc.VirtualSize;
-    new_section->SizeOfRawData = trimmed;
+    const uint32_t sec_align = section_alignment();
+    const uint32_t file_align = file_alignment();
+    const uint32_t trimmed = align_up(actual_used, sec_align);
+    const uint32_t original = new_section->Misc.VirtualSize;
+    uint32_t raw_sz = trimmed;
+    if (raw_override > 0u) {
+        raw_sz = align_up(raw_override, file_align);
+        if (raw_sz > trimmed)
+            raw_sz = trimmed;
+    }
+    new_section->SizeOfRawData = raw_sz;
     new_section->Misc.VirtualSize = trimmed;
     if (original > trimmed) {
         const uint32_t delta = original - trimmed;
@@ -693,6 +701,23 @@ void PeFile::save(const string& out_path, PIMAGE_SECTION_HEADER new_section, uin
     }
     if (size_of_image() > buf_.size())
         throw runtime_error("PeFile::save: SizeOfImage exceeds backing image buffer");
+    uint32_t bytes_to_write = size_of_image();
+    if (raw_override > 0u) {
+        uint64_t file_end = size_of_headers();
+        auto* first = first_section();
+        const int nsec = safe_section_count(buf_, file_hdr());
+        for (int i = 0; i < nsec; ++i) {
+            if (first[i].SizeOfRawData == 0u)
+                continue;
+            const uint64_t sec_end =
+                static_cast<uint64_t>(first[i].PointerToRawData) + static_cast<uint64_t>(first[i].SizeOfRawData);
+            if (sec_end > file_end)
+                file_end = sec_end;
+        }
+        if (file_end > buf_.size())
+            throw runtime_error("PeFile::save: packed file extent exceeds backing image buffer");
+        bytes_to_write = static_cast<uint32_t>(file_end);
+    }
     const filesystem::path out_fpath = ent8_path_from_utf8(out_path);
 #ifdef _WIN32
     const filesystem::path tmp_fpath =
@@ -706,7 +731,7 @@ void PeFile::save(const string& out_path, PIMAGE_SECTION_HEADER new_section, uin
             throw runtime_error("PeFile::save: cannot open temp output: " + out_path);
         vector<char> io_buf(1024u * 1024u);
         ofs.rdbuf()->pubsetbuf(io_buf.data(), (streamsize)io_buf.size());
-        if (!ofs.write(reinterpret_cast<char*>(buf_.data()), size_of_image()) || !ofs.flush()) {
+        if (!ofs.write(reinterpret_cast<char*>(buf_.data()), bytes_to_write) || !ofs.flush()) {
             ofs.close();
             error_code ec;
             filesystem::remove(tmp_fpath, ec);

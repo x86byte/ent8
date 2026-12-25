@@ -155,9 +155,9 @@ namespace {
         return is64 ? static_cast<x86::Gp>(r.r64()) : static_cast<x86::Gp>(r.r32());
     }
 
-    bool extract_reg_reg(const obfuscator::instruction_t& ins, x86::Gp& out_dst, x86::Gp& out_src, bool& out_is64) {
-        const auto& op0 = ins.zyinstr->operands[0];
-        const auto& op1 = ins.zyinstr->operands[1];
+    bool extract_reg_reg(const Ent8Engine::CodeInsn& ins, x86::Gp& out_dst, x86::Gp& out_src, bool& out_is64) {
+        const auto& op0 = ins.decoded->operands[0];
+        const auto& op1 = ins.decoded->operands[1];
         if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_REGISTER)
             return false;
         if (op0.size != op1.size || (op0.size != 32 && op0.size != 64))
@@ -176,8 +176,8 @@ namespace {
         return true;
     }
 
-    bool replace_ins_with_code(obfuscator* self, vector<obfuscator::function_t>::iterator& func,
-                               vector<obfuscator::instruction_t>::iterator& ins, asmjit::CodeHolder& ch) {
+    bool replace_ins_with_code(Ent8Engine* self, vector<Ent8Engine::CodeUnit>::iterator& func,
+                               vector<Ent8Engine::CodeInsn>::iterator& ins, asmjit::CodeHolder& ch) {
         const uint8_t* sb = ch.textSection()->buffer().data();
         const size_t sz = ch.textSection()->buffer().size();
         if (sz == 0)
@@ -187,11 +187,11 @@ namespace {
             return false;
 
         const size_t idx = (size_t)(ins - func->instructions.begin());
-        const int orig_id = ins->inst_id;
+        const int orig_id = ins->op_id;
         const int orig_bid = ins->block_id;
         for (auto& ji : jit)
             ji.block_id = orig_bid;
-        jit.front().inst_id = orig_id;
+        jit.front().op_id = orig_id;
 
         const size_t count = jit.size();
         func->instructions.erase(func->instructions.begin() + (ptrdiff_t)idx);
@@ -207,7 +207,7 @@ namespace {
 //   v0: x + y = (x ^ y) + 2*(x & y)
 //   v1: x + y = (x | y) + (x & y)
 //   v2: x + y = ((x ^ y) + 2*(x & y) + K) - K
-bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
+bool Ent8Engine::mba_mutate_add(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
     if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
         return false;
     x86::Gp x, y;
@@ -219,7 +219,7 @@ bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instr
         return false;
     x86::Gp t = as_width(t64, is64);
 
-    const FuncAnalysis* fa = get_active_fa(func->func_id);
+    const FuncAnalysis* fa = get_active_fa(func->unit_id);
     const bool fast_loop = (config_.profile != ProtectionProfile::Max) && fa && ins->block_id >= 0 &&
                            (size_t)ins->block_id < fa->blocks.size() && fa->blocks[ins->block_id].loop_depth > 0;
     auto& ch = acquire_code_holder();
@@ -280,7 +280,7 @@ bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instr
 // Mixed Boolean-Arithmetic (MBA) for SUB:
 //   v0: x - y = (x ^ y) - 2*(~x & y)
 //   v1: x - y = (x & ~y) - (~x & y)
-bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
+bool Ent8Engine::mba_mutate_sub(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
     if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
         return false;
     x86::Gp x, y;
@@ -292,7 +292,7 @@ bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instr
         return false;
     x86::Gp t1 = as_width(t1_64, is64);
 
-    const FuncAnalysis* fa = get_active_fa(func->func_id);
+    const FuncAnalysis* fa = get_active_fa(func->unit_id);
     const bool fast_loop = (config_.profile != ProtectionProfile::Max) && fa && ins->block_id >= 0 &&
                            (size_t)ins->block_id < fa->blocks.size() && fa->blocks[ins->block_id].loop_depth > 0;
     auto& ch = acquire_code_holder();
@@ -338,7 +338,7 @@ bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instr
 // Mixed Boolean-Arithmetic (MBA) for XOR:
 //   v0: x ^ y = (x | y) - (x & y)
 //   v1: x ^ y = (x + y) - 2*(x & y)
-bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
+bool Ent8Engine::mba_mutate_xor(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
     if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
         return false;
     x86::Gp x, y;
@@ -350,7 +350,7 @@ bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instr
         return false;
     x86::Gp t = as_width(t64, is64);
 
-    const FuncAnalysis* fa = get_active_fa(func->func_id);
+    const FuncAnalysis* fa = get_active_fa(func->unit_id);
     const bool fast_loop = (config_.profile != ProtectionProfile::Max) && fa && ins->block_id >= 0 &&
                            (size_t)ins->block_id < fa->blocks.size() && fa->blocks[ins->block_id].loop_depth > 0;
     auto& ch = acquire_code_holder();
@@ -404,7 +404,7 @@ bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instr
 // Mixed Boolean-Arithmetic (MBA) for AND:
 //   v0: x & y = (x + y) - (x | y)
 //   v1: x & y = ~(~x | ~y)
-bool obfuscator::mba_mutate_and(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
+bool Ent8Engine::mba_mutate_and(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
     if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
         return false;
     x86::Gp x, y;
@@ -416,7 +416,7 @@ bool obfuscator::mba_mutate_and(vector<function_t>::iterator& func, vector<instr
         return false;
     x86::Gp t = as_width(t64, is64);
 
-    const FuncAnalysis* fa = get_active_fa(func->func_id);
+    const FuncAnalysis* fa = get_active_fa(func->unit_id);
     const bool fast_loop = (config_.profile != ProtectionProfile::Max) && fa && ins->block_id >= 0 &&
                            (size_t)ins->block_id < fa->blocks.size() && fa->blocks[ins->block_id].loop_depth > 0;
     auto& ch = acquire_code_holder();
@@ -449,7 +449,7 @@ bool obfuscator::mba_mutate_and(vector<function_t>::iterator& func, vector<instr
 // Mixed Boolean-Arithmetic (MBA) for OR:
 //   v0: x | y = (x + y) - (x & y)
 //   v1: x | y = ~(~x & ~y)
-bool obfuscator::mba_mutate_or(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
+bool Ent8Engine::mba_mutate_or(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
     if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
         return false;
     x86::Gp x, y;
@@ -461,7 +461,7 @@ bool obfuscator::mba_mutate_or(vector<function_t>::iterator& func, vector<instru
         return false;
     x86::Gp t = as_width(t64, is64);
 
-    const FuncAnalysis* fa = get_active_fa(func->func_id);
+    const FuncAnalysis* fa = get_active_fa(func->unit_id);
     const bool fast_loop = (config_.profile != ProtectionProfile::Max) && fa && ins->block_id >= 0 &&
                            (size_t)ins->block_id < fa->blocks.size() && fa->blocks[ins->block_id].loop_depth > 0;
     auto& ch = acquire_code_holder();
@@ -494,10 +494,10 @@ bool obfuscator::mba_mutate_or(vector<function_t>::iterator& func, vector<instru
 // Algebraic & MBA-coupled obfuscation for 2-operand IMUL (dst *= src):
 //   v0: x * y = ((x + k) * y) - (k * y)
 //   v1: x * y = ((x ^ k) + 2*(x & k)) * y - (k * y)
-bool obfuscator::mba_mutate_imul(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
+bool Ent8Engine::mba_mutate_imul(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
     if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
         return false;
-    if (ins->zyinstr->info.operand_count_visible != 2)
+    if (ins->decoded->info.operand_count_visible != 2)
         return false;
     x86::Gp x, y;
     bool is64 = false;

@@ -53,9 +53,9 @@ namespace ent8_stub {
                                     const function<uint32_t(const char*)>& keyed_hash_cstr,
                                     vector<HiddenIatEntry>& hidden_iats,
                                     vector<pair<uint32_t, uint32_t>>& ro_restore_ranges) {
-        auto resolve_core_export_name = [](const char* api_name, string& resolved_out) -> bool {
+        auto resolve_core_export_name = [](const char* dll_name, const char* api_name, string& resolved_out) -> bool {
 #ifdef _WIN32
-            static const char* const kCoreMods[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll"};
+            static const char* const kCoreMods[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll", "ws2_32.dll"};
             auto is_core_mod_prefix = [](const char* s, size_t n) -> const char* {
                 auto ieq = [&](const char* lit) -> bool {
                     size_t ln = strlen(lit);
@@ -73,33 +73,50 @@ namespace ent8_stub {
                     return "kernelbase.dll";
                 if (ieq("ntdll"))
                     return "ntdll.dll";
+                if (ieq("ws2_32"))
+                    return "ws2_32.dll";
                 return nullptr;
             };
             string cur = api_name;
-            const char* hint_mod = nullptr;
+            const char* hint_mod = (dll_name && _stricmp(dll_name, "ws2_32.dll") == 0) ? "ws2_32.dll" : nullptr;
             for (int hop = 0; hop < 3; ++hop) {
                 bool found_fwd = false;
                 for (const char* mname : kCoreMods) {
                     if (hint_mod && _stricmp(mname, hint_mod) != 0)
                         continue;
                     HMODULE hm = GetModuleHandleA(mname);
+                    bool loaded_temp = false;
+                    if (!hm && _stricmp(mname, "ws2_32.dll") == 0) {
+                        hm = LoadLibraryExA(mname, nullptr, DONT_RESOLVE_DLL_REFERENCES);
+                        loaded_temp = (hm != nullptr);
+                    }
                     if (!hm)
                         continue;
                     auto* base = reinterpret_cast<const uint8_t*>(hm);
                     auto* dos_h = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-                    if (dos_h->e_magic != IMAGE_DOS_SIGNATURE || dos_h->e_lfanew <= 0)
+                    if (dos_h->e_magic != IMAGE_DOS_SIGNATURE || dos_h->e_lfanew <= 0) {
+                        if (loaded_temp)
+                            FreeLibrary(hm);
                         continue;
+                    }
                     auto* nt_h = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + dos_h->e_lfanew);
                     if (nt_h->Signature != IMAGE_NT_SIGNATURE ||
-                        nt_h->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT)
+                        nt_h->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXPORT) {
+                        if (loaded_temp)
+                            FreeLibrary(hm);
                         continue;
+                    }
                     const auto& exp_dd = nt_h->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
-                    if (!exp_dd.VirtualAddress || !exp_dd.Size)
+                    if (!exp_dd.VirtualAddress || !exp_dd.Size) {
+                        if (loaded_temp)
+                            FreeLibrary(hm);
                         continue;
+                    }
                     auto* ed = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(base + exp_dd.VirtualAddress);
                     const auto* names = reinterpret_cast<const uint32_t*>(base + ed->AddressOfNames);
                     const auto* ords = reinterpret_cast<const uint16_t*>(base + ed->AddressOfNameOrdinals);
                     const auto* funcs = reinterpret_cast<const uint32_t*>(base + ed->AddressOfFunctions);
+                    bool matched_direct = false;
                     for (DWORD ni = 0; ni < ed->NumberOfNames; ++ni) {
                         const char* en = reinterpret_cast<const char*>(base + names[ni]);
                         if (strcmp(en, cur.c_str()) == 0) {
@@ -119,10 +136,15 @@ namespace ent8_stub {
                             }
                             if (frva != 0u) {
                                 resolved_out = cur;
-                                return true;
+                                matched_direct = true;
+                                break;
                             }
                         }
                     }
+                    if (loaded_temp)
+                        FreeLibrary(hm);
+                    if (matched_direct)
+                        return true;
                     if (found_fwd)
                         break;
                 }
@@ -131,6 +153,7 @@ namespace ent8_stub {
             }
             return false;
 #else
+            (void)dll_name;
             static const char* const kForwardedOnly[] = {
                 "HeapAlloc",
                 "HeapReAlloc",
@@ -177,7 +200,8 @@ namespace ent8_stub {
                     ++total_imp_count;
                 const bool is_target_dll =
                     (_stricmp(dll_name, "KERNEL32.dll") == 0) || (_stricmp(dll_name, "KERNELBASE.dll") == 0) ||
-                    (_stricmp(dll_name, "ntdll.dll") == 0) || (_strnicmp(dll_name, "api-ms-win-core-", 16) == 0);
+                    (_stricmp(dll_name, "ntdll.dll") == 0) || (_stricmp(dll_name, "WS2_32.dll") == 0) ||
+                    (_strnicmp(dll_name, "api-ms-win-core-", 16) == 0);
                 if (!is_target_dll)
                     continue;
                 static const char* const kSensitiveApis[] = {"IsDebuggerPresent",
@@ -384,7 +408,42 @@ namespace ent8_stub {
                                                              "HeapAlloc",
                                                              "HeapReAlloc",
                                                              "HeapFree",
-                                                             "HeapSize"};
+                                                             "HeapSize",
+                                                             "UnlockFile",
+                                                             "WriteFileEx",
+                                                             "NtCreateFile",
+                                                             "NtCreateNamedPipeFile",
+                                                             "NtOpenFile",
+                                                             "NtReadFile",
+                                                             "NtWriteFile",
+                                                             "WSACleanup",
+                                                             "WSADuplicateSocketW",
+                                                             "WSARecv",
+                                                             "WSASend",
+                                                             "WSASocketW",
+                                                             "WSAStartup",
+                                                             "WSAConnect",
+                                                             "WSASendTo",
+                                                             "WSARecvFrom",
+                                                             "WSAEventSelect",
+                                                             "WSACreateEvent",
+                                                             "WSACloseEvent",
+                                                             "accept",
+                                                             "bind",
+                                                             "closesocket",
+                                                             "connect",
+                                                             "getaddrinfo",
+                                                             "getpeername",
+                                                             "getsockname",
+                                                             "getsockopt",
+                                                             "listen",
+                                                             "recv",
+                                                             "recvfrom",
+                                                             "select",
+                                                             "send",
+                                                             "sendto",
+                                                             "setsockopt",
+                                                             "shutdown"};
                 auto is_sensitive = [&](const char* name) -> bool {
                     for (const char* s : kSensitiveApis) {
                         if (strcmp(name, s) == 0)
@@ -446,7 +505,7 @@ namespace ent8_stub {
                     if (!is_sensitive(fn))
                         continue;
                     string resolved_name;
-                    if (!resolve_core_export_name(fn, resolved_name))
+                    if (!resolve_core_export_name(dll_name, fn, resolved_name))
                         continue;
                     uint32_t h = keyed_hash_cstr(resolved_name.c_str());
                     uint32_t slot_rva = iat_rva + (uint32_t)(i * sizeof(uint64_t));
@@ -463,7 +522,7 @@ namespace ent8_stub {
     }
 
     StrCipherParams encrypt_rdata_strings(PeFile* pe, uint8_t* buf, PIMAGE_OPTIONAL_HEADER64 opt,
-                                          const vector<obfuscator::str_cand_t>& cached_str_cands, uint32_t max_str_cap,
+                                          const vector<Ent8Engine::str_cand_t>& cached_str_cands, uint32_t max_str_cap,
                                           const vector<pair<uint32_t, uint32_t>>& lazy_str_spans,
                                           vector<EncStrEntry>& enc_strings,
                                           vector<pair<uint32_t, uint32_t>>& ro_restore_ranges) {
@@ -1099,7 +1158,8 @@ namespace ent8_stub {
     }
 
     vector<uint8_t> emit_peb_export_resolver(asmjit::JitRuntime& rt, uint32_t seal_hash_basis, uint32_t seal_hash_prime,
-                                             uint8_t seal_hash_rot, uint32_t h_k32, uint32_t h_kb, uint32_t h_nt) {
+                                             uint8_t seal_hash_rot, uint32_t h_k32, uint32_t h_kb, uint32_t h_nt,
+                                             uint32_t h_ws2) {
         asmjit::CodeHolder rch;
         rch.init(rt.environment());
         asmjit::x86::Assembler ra(&rch);
@@ -1148,6 +1208,10 @@ namespace ent8_stub {
         ra.je(rm_match);
         ra.cmp(x86::eax, (int32_t)h_nt);
         ra.je(rm_match);
+        if (h_ws2 != 0u) {
+            ra.cmp(x86::eax, (int32_t)h_ws2);
+            ra.je(rm_match);
+        }
         ra.bind(rm_next);
         ra.mov(x86::rbx, x86::qword_ptr(x86::rbx));
         ra.jmp(rm_lp);

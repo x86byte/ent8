@@ -20,8 +20,8 @@
 
 using namespace std;
 
-bool obfuscator::inject_dead_code(vector<obfuscator::function_t>::iterator& func,
-                                  vector<obfuscator::instruction_t>::iterator& instruction, const InstrInfo& info) {
+bool Ent8Engine::inject_dead_code(vector<Ent8Engine::CodeUnit>::iterator& func,
+                                  vector<Ent8Engine::CodeInsn>::iterator& instruction, const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.empty())
         return false;

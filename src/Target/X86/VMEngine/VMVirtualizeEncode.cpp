@@ -321,12 +321,12 @@ namespace ent8_vm {
             bc.push_back((uint8_t)(ev >> (i * 8)));
     }
 
-    bool try_encode_superop(const obfuscator::instruction_t& i0, const obfuscator::instruction_t& i1,
+    bool try_encode_superop(const Ent8Engine::CodeInsn& i0, const Ent8Engine::CodeInsn& i1,
                             const array<uint8_t, VM_OP_COUNT>& op_map, const array<uint8_t, 16>& reg_perm,
                             const VmImmBlind& ib, vector<uint8_t>& bc, array<bool, VM_OP_COUNT>& used_ops) {
-        if (i0.is_first_instruction || i0.has_relative || i0.isjmpcall)
+        if (i0.is_first_instruction || i0.has_reloc || i0.is_ctrl_xfer)
             return false;
-        if (i1.is_first_instruction || i1.has_relative || i1.isjmpcall)
+        if (i1.is_first_instruction || i1.has_reloc || i1.is_ctrl_xfer)
             return false;
 
         auto emit_op = [&](VmOpKind k) {
@@ -335,8 +335,8 @@ namespace ent8_vm {
         };
         auto rp = [&](int logical_idx) -> uint8_t { return reg_perm[(size_t)logical_idx]; };
 
-        const auto& z0 = *i0.zyinstr;
-        const auto& z1 = *i1.zyinstr;
+        const auto& z0 = *i0.decoded;
+        const auto& z1 = *i1.decoded;
         const auto m0 = z0.info.mnemonic;
         const auto m1 = z1.info.mnemonic;
 
@@ -606,7 +606,7 @@ namespace ent8_vm {
         return false;
     }
 
-    bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uint8_t, VM_OP_COUNT>& op_map,
+    bool encode_vm_insn(const Ent8Engine::CodeInsn& ins, const array<uint8_t, VM_OP_COUNT>& op_map,
                         const array<uint8_t, 16>& reg_perm, const VmImmBlind& ib, vector<uint8_t>& bc,
                         array<bool, VM_OP_COUNT>& used_ops) {
         auto emit_op = [&](VmOpKind k) {
@@ -614,10 +614,10 @@ namespace ent8_vm {
             used_ops[k] = true;
         };
         auto rp = [&](int logical_idx) -> uint8_t { return reg_perm[(size_t)logical_idx]; };
-        if (ins.is_first_instruction || ins.has_relative || ins.isjmpcall)
+        if (ins.is_first_instruction || ins.has_reloc || ins.is_ctrl_xfer)
             return false;
 
-        const auto& zy = *ins.zyinstr;
+        const auto& zy = *ins.decoded;
         auto mn = zy.info.mnemonic;
         if (mn == ZYDIS_MNEMONIC_NOP)
             return true;
@@ -1291,8 +1291,7 @@ namespace ent8_vm {
             s.vreg_stride = 0x9E3779B97F4A7C15ULL;
     }
 
-    bool encode_vm_slice(const vector<obfuscator::instruction_t>& insns, size_t lo, size_t hi, VmSite& s,
-                         Ent8FastRng& rng) {
+    bool encode_vm_slice(const vector<Ent8Engine::CodeInsn>& insns, size_t lo, size_t hi, VmSite& s, Ent8FastRng& rng) {
         for (size_t idx = lo; idx < hi && s.plain_bc.size() < 440;) {
             if ((rng() % 4u) == 0u && s.plain_bc.size() < 420u) {
                 const uint8_t skip_n = (uint8_t)(2u + (rng() % 4u));

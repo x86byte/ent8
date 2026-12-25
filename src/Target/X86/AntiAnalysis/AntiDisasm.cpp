@@ -21,42 +21,42 @@
 
 using namespace std;
 
-// Emits an atomic raw machine-code gadget as a single instruction_t without
+// Emits an atomic raw machine-code gadget as a single CodeInsn without
 // re-disassembling it through Zydis, preserving intentional overlapping rogue
 // opcode prefixes at the tail of complementary-Jcc desync gadgets.
-static int inject_raw_gadget(int fid, vector<obfuscator::instruction_t>& instrs,
-                             vector<obfuscator::instruction_t>::iterator& it, const vector<uint8_t>& blob) {
+static int inject_raw_gadget(int fid, vector<Ent8Engine::CodeInsn>& instrs, vector<Ent8Engine::CodeInsn>::iterator& it,
+                             const vector<uint8_t>& blob) {
     if (blob.empty() || blob.size() > 64)
         return 0;
-    obfuscator::instruction_t ni{};
-    ni.load(fid, {0x90}); // allocates inst_id and initializes Zydis fields safely
+    Ent8Engine::CodeInsn ni{};
+    ni.load(fid, {0x90}); // allocates op_id and initializes Zydis fields safely
     ni.block_id = it->block_id;
-    ni.raw_bytes = blob;
-    ni.zyinstr->info.length = (ZyanU8)blob.size();
-    ni.zyinstr->info.mnemonic = ZYDIS_MNEMONIC_NOP;
-    ni.runtime_address = 0;
-    ni.has_relative = false;
-    ni.isjmpcall = false;
-    ni.relative.target_inst_id = -1;
+    ni.bytes = blob;
+    ni.decoded->info.length = (ZyanU8)blob.size();
+    ni.decoded->info.mnemonic = ZYDIS_MNEMONIC_NOP;
+    ni.orig_va = 0;
+    ni.has_reloc = false;
+    ni.is_ctrl_xfer = false;
+    ni.relative.target_op_id = -1;
     it = instrs.insert(it, move(ni));
     it += 1;
     return 1;
 }
 
-static int inject_blob(int fid, vector<obfuscator::instruction_t>& instrs,
-                       vector<obfuscator::instruction_t>::iterator& it, const vector<uint8_t>& blob) {
+static int inject_blob(int fid, vector<Ent8Engine::CodeInsn>& instrs, vector<Ent8Engine::CodeInsn>::iterator& it,
+                       const vector<uint8_t>& blob) {
     if (blob.empty())
         return 0;
-    vector<obfuscator::instruction_t> recs;
+    vector<Ent8Engine::CodeInsn> recs;
     uint32_t off = 0;
-    obfuscator::DecodedInsn zy{};
+    Ent8Engine::DecodedInsn zy{};
     while (off < (uint32_t)blob.size() &&
-           obfuscator::fast_decode(blob.data() + off, blob.size() - off, (uint64_t)(blob.data() + off), zy)) {
-        obfuscator::instruction_t ni{};
+           Ent8Engine::fast_decode(blob.data() + off, blob.size() - off, (uint64_t)(blob.data() + off), zy)) {
+        Ent8Engine::CodeInsn ni{};
         ni.load(fid, blob.data() + off, zy.info.length);
         ni.block_id = it->block_id;
-        ni.has_relative = false;
-        ni.isjmpcall = false;
+        ni.has_reloc = false;
+        ni.is_ctrl_xfer = false;
         recs.push_back(move(ni));
         off += zy.info.length;
     }
@@ -246,10 +246,10 @@ static vector<uint8_t> pick_nop() {
     }
 }
 
-static bool safe_to_inject(const vector<obfuscator::instruction_t>::iterator& it) {
-    if (it->isjmpcall)
+static bool safe_to_inject(const vector<Ent8Engine::CodeInsn>::iterator& it) {
+    if (it->is_ctrl_xfer)
         return false;
-    auto mn = it->zyinstr->info.mnemonic;
+    auto mn = it->decoded->info.mnemonic;
     if (mn == ZYDIS_MNEMONIC_RET)
         return false;
     if (mn == ZYDIS_MNEMONIC_PUSH)
@@ -261,31 +261,31 @@ static bool safe_to_inject(const vector<obfuscator::instruction_t>::iterator& it
     return true;
 }
 
-bool obfuscator::mangle_ff(vector<obfuscator::function_t>::iterator& func,
-                           vector<obfuscator::instruction_t>::iterator& instruction) {
+bool Ent8Engine::mangle_ff(vector<Ent8Engine::CodeUnit>::iterator& func,
+                           vector<Ent8Engine::CodeInsn>::iterator& instruction) {
     if (!safe_to_inject(instruction))
         return false;
-    inject_raw_gadget(func->func_id, func->instructions, instruction, pick_aggressive_gadget());
+    inject_raw_gadget(func->unit_id, func->instructions, instruction, pick_aggressive_gadget());
     return true;
 }
 
-bool obfuscator::splice_junk(vector<obfuscator::function_t>::iterator& func,
-                             vector<obfuscator::instruction_t>::iterator& instruction) {
+bool Ent8Engine::splice_junk(vector<Ent8Engine::CodeUnit>::iterator& func,
+                             vector<Ent8Engine::CodeInsn>::iterator& instruction) {
     if (!safe_to_inject(instruction))
         return false;
     if ((ent8_rand32() % 3u) != 0u)
-        inject_raw_gadget(func->func_id, func->instructions, instruction, pick_aggressive_gadget());
+        inject_raw_gadget(func->unit_id, func->instructions, instruction, pick_aggressive_gadget());
     else
-        inject_blob(func->func_id, func->instructions, instruction, pick_nop());
+        inject_blob(func->unit_id, func->instructions, instruction, pick_nop());
     return true;
 }
 
-bool obfuscator::widen_cf_noise(vector<obfuscator::function_t>::iterator& func,
-                                vector<obfuscator::instruction_t>::iterator& instruction) {
+bool Ent8Engine::widen_cf_noise(vector<Ent8Engine::CodeUnit>::iterator& func,
+                                vector<Ent8Engine::CodeInsn>::iterator& instruction) {
     if (!safe_to_inject(instruction))
         return false;
-    inject_raw_gadget(func->func_id, func->instructions, instruction, pick_aggressive_gadget());
+    inject_raw_gadget(func->unit_id, func->instructions, instruction, pick_aggressive_gadget());
     if ((ent8_rand32() % 3u) == 0u)
-        inject_blob(func->func_id, func->instructions, instruction, pick_nop());
+        inject_blob(func->unit_id, func->instructions, instruction, pick_nop());
     return true;
 }

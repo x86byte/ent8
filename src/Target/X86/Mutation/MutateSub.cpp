@@ -19,11 +19,10 @@
 
 using namespace std;
 
-static bool next_is_jcc(const vector<obfuscator::instruction_t>& instrs,
-                        vector<obfuscator::instruction_t>::const_iterator it) {
+static bool next_is_jcc(const vector<Ent8Engine::CodeInsn>& instrs, vector<Ent8Engine::CodeInsn>::const_iterator it) {
     ++it;
     for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
-        auto m = it->zyinstr->info.mnemonic;
+        auto m = it->decoded->info.mnemonic;
         if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
             m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND || m == ZYDIS_MNEMONIC_OR || m == ZYDIS_MNEMONIC_CALL ||
             m == ZYDIS_MNEMONIC_RET)
@@ -37,8 +36,8 @@ static bool next_is_jcc(const vector<obfuscator::instruction_t>& instrs,
     return true;
 }
 
-static bool splice_replacement(obfuscator* self, vector<obfuscator::function_t>::iterator& func,
-                               vector<obfuscator::instruction_t>::iterator& ins, asmjit::CodeHolder& ch) {
+static bool splice_replacement(Ent8Engine* self, vector<Ent8Engine::CodeUnit>::iterator& func,
+                               vector<Ent8Engine::CodeInsn>::iterator& ins, asmjit::CodeHolder& ch) {
     size_t sz = ch.textSection()->buffer().size();
     if (sz == 0)
         return false;
@@ -46,11 +45,11 @@ static bool splice_replacement(obfuscator* self, vector<obfuscator::function_t>:
     if (jit.empty())
         return false;
 
-    int orig_id = ins->inst_id;
+    int orig_id = ins->op_id;
     int orig_bid = ins->block_id;
     for (auto& ji : jit)
         ji.block_id = orig_bid;
-    jit.front().inst_id = orig_id;
+    jit.front().op_id = orig_id;
 
     size_t idx = (size_t)(ins - func->instructions.begin());
     size_t jsz = jit.size();
@@ -61,11 +60,11 @@ static bool splice_replacement(obfuscator* self, vector<obfuscator::function_t>:
     return true;
 }
 
-bool obfuscator::mangle_sub(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || ins->has_relative || next_is_jcc(func->instructions, ins))
+bool Ent8Engine::mangle_sub(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
+    if (ins->is_first_instruction || ins->has_reloc || next_is_jcc(func->instructions, ins))
         return false;
-    const auto& op0 = ins->zyinstr->operands[0];
-    const auto& op1 = ins->zyinstr->operands[1];
+    const auto& op0 = ins->decoded->operands[0];
+    const auto& op1 = ins->decoded->operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || (op0.size != 32 && op0.size != 64))
         return false;
 
@@ -160,10 +159,10 @@ bool obfuscator::mangle_sub(vector<function_t>::iterator& func, vector<instructi
     return false;
 }
 
-bool obfuscator::mangle_neg(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
+bool Ent8Engine::mangle_neg(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
     if (ins->is_first_instruction || next_is_jcc(func->instructions, ins))
         return false;
-    const auto& op0 = ins->zyinstr->operands[0];
+    const auto& op0 = ins->decoded->operands[0];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || (op0.size != 32 && op0.size != 64))
         return false;
     auto base0 = resolve_reg(op0.reg.value);
@@ -200,10 +199,10 @@ bool obfuscator::mangle_neg(vector<function_t>::iterator& func, vector<instructi
     return splice_replacement(this, func, ins, ch);
 }
 
-bool obfuscator::mangle_not(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
+bool Ent8Engine::mangle_not(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
     if (ins->is_first_instruction)
         return false;
-    const auto& op0 = ins->zyinstr->operands[0];
+    const auto& op0 = ins->decoded->operands[0];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || (op0.size != 32 && op0.size != 64))
         return false;
     auto base0 = resolve_reg(op0.reg.value);
@@ -214,7 +213,7 @@ bool obfuscator::mangle_not(vector<function_t>::iterator& func, vector<instructi
     int32_t k2 = (int32_t)ent8_rand32();
     const bool keep_flags = next_is_jcc(func->instructions, ins);
     if (keep_flags && config_.profile != ProtectionProfile::Max) {
-        const FuncAnalysis* fa = get_active_fa(func->func_id);
+        const FuncAnalysis* fa = get_active_fa(func->unit_id);
         if (fa && ins->block_id >= 0 && (size_t)ins->block_id < fa->blocks.size() &&
             fa->blocks[ins->block_id].loop_depth > 0)
             return false;
@@ -250,17 +249,17 @@ bool obfuscator::mangle_not(vector<function_t>::iterator& func, vector<instructi
     return splice_replacement(this, func, ins, ch);
 }
 
-bool obfuscator::mangle_incdec(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
+bool Ent8Engine::mangle_incdec(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
     if (ins->is_first_instruction || next_is_jcc(func->instructions, ins))
         return false;
-    const auto& op0 = ins->zyinstr->operands[0];
+    const auto& op0 = ins->decoded->operands[0];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || (op0.size != 32 && op0.size != 64))
         return false;
     auto base0 = resolve_reg(op0.reg.value);
     if (!base0.isValid() || base0.id() == x86::rsp.id())
         return false;
 
-    bool is_inc = (ins->zyinstr->info.mnemonic == ZYDIS_MNEMONIC_INC);
+    bool is_inc = (ins->decoded->info.mnemonic == ZYDIS_MNEMONIC_INC);
     int32_t target = is_inc ? 1 : -1;
     int32_t k = (int32_t)(ent8_rand32() % 4095u + 17u);
     int32_t rest = target - k;

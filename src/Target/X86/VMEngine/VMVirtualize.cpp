@@ -68,31 +68,31 @@ static int mnemonic_to_jcc_cc(ZydisMnemonic mn) {
     }
 }
 
-static bool try_encode_multiblock_region(const vector<obfuscator::instruction_t>& insns, int func_id, size_t start_idx,
+static bool try_encode_multiblock_region(const vector<Ent8Engine::CodeInsn>& insns, int unit_id, size_t start_idx,
                                          VmSite& out_site, size_t& out_count, Ent8FastRng& rng) {
     if (start_idx + 2u >= insns.size())
         return false;
     const size_t max_end = min(insns.size(), start_idx + 36u);
 
-    // Map inst_id -> index across the entire function for closure checks.
+    // Map op_id -> index across the entire function for closure checks.
     unordered_map<int, size_t> iid_to_idx;
     iid_to_idx.reserve(insns.size());
     for (size_t i = 0; i < insns.size(); ++i)
-        iid_to_idx[insns[i].inst_id] = i;
+        iid_to_idx[insns[i].op_id] = i;
 
     static const array<uint8_t, VM_OP_COUNT> kProbeOpMap{};
     static const array<uint8_t, 16> kProbeRegPerm = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
     static const VmImmBlind kProbeBlind{};
 
-    auto is_jcc_rel = [&](const obfuscator::instruction_t& ins) -> int {
-        if (!ins.has_relative || !ins.isjmpcall || ins.relative.target_func_id != func_id ||
-            ins.relative.target_inst_id == -1)
+    auto is_jcc_rel = [&](const Ent8Engine::CodeInsn& ins) -> int {
+        if (!ins.has_reloc || !ins.is_ctrl_xfer || ins.relative.target_unit_id != unit_id ||
+            ins.relative.target_op_id == -1)
             return -1;
-        return mnemonic_to_jcc_cc(ins.zyinstr->info.mnemonic);
+        return mnemonic_to_jcc_cc(ins.decoded->info.mnemonic);
     };
-    auto is_jmp_rel = [&](const obfuscator::instruction_t& ins) -> bool {
-        return ins.zyinstr->info.mnemonic == ZYDIS_MNEMONIC_JMP && ins.has_relative && ins.isjmpcall &&
-               ins.relative.target_func_id == func_id && ins.relative.target_inst_id != -1;
+    auto is_jmp_rel = [&](const Ent8Engine::CodeInsn& ins) -> bool {
+        return ins.decoded->info.mnemonic == ZYDIS_MNEMONIC_JMP && ins.has_reloc && ins.is_ctrl_xfer &&
+               ins.relative.target_unit_id == unit_id && ins.relative.target_op_id != -1;
     };
 
     // Grow candidate region to the smallest closed SESE prefix containing >= 1 branch.
@@ -107,7 +107,7 @@ static bool try_encode_multiblock_region(const vector<obfuscator::instruction_t>
         const int jcc = is_jcc_rel(ins);
         const bool is_jmp = is_jmp_rel(ins);
         if (jcc >= 0 || is_jmp) {
-            auto tit = iid_to_idx.find(ins.relative.target_inst_id);
+            auto tit = iid_to_idx.find(ins.relative.target_op_id);
             if (tit == iid_to_idx.end())
                 return false;
             const size_t tidx = tit->second;
@@ -120,7 +120,7 @@ static bool try_encode_multiblock_region(const vector<obfuscator::instruction_t>
             ++branch_cnt;
             est_bc += (jcc >= 0) ? 8u : 7u;
         } else {
-            if (ins.has_relative || ins.isjmpcall)
+            if (ins.has_reloc || ins.is_ctrl_xfer)
                 return false;
             array<bool, VM_OP_COUNT> p_used{};
             vector<uint8_t> p_bc;
@@ -141,9 +141,9 @@ static bool try_encode_multiblock_region(const vector<obfuscator::instruction_t>
         if (i >= start_idx && i < region_end)
             continue;
         const auto& ins = insns[i];
-        if (!ins.has_relative || ins.relative.target_func_id != func_id || ins.relative.target_inst_id == -1)
+        if (!ins.has_reloc || ins.relative.target_unit_id != unit_id || ins.relative.target_op_id == -1)
             continue;
-        auto tit = iid_to_idx.find(ins.relative.target_inst_id);
+        auto tit = iid_to_idx.find(ins.relative.target_op_id);
         if (tit != iid_to_idx.end() && tit->second > start_idx && tit->second < region_end)
             return false;
     }
@@ -156,7 +156,7 @@ static bool try_encode_multiblock_region(const vector<obfuscator::instruction_t>
         const int jcc = is_jcc_rel(insns[i]);
         const bool is_jmp = is_jmp_rel(insns[i]);
         if (jcc >= 0 || is_jmp) {
-            const size_t tidx = iid_to_idx[insns[i].relative.target_inst_id];
+            const size_t tidx = iid_to_idx[insns[i].relative.target_op_id];
             if (tidx < start_idx || tidx > region_end)
                 return false;
             bstarts.insert(tidx);
@@ -210,12 +210,12 @@ static bool try_encode_multiblock_region(const vector<obfuscator::instruction_t>
             const auto& ins = insns[i];
             const int jcc = is_jcc_rel(ins);
             if (jcc >= 0) {
-                const size_t tidx = iid_to_idx[ins.relative.target_inst_id];
+                const size_t tidx = iid_to_idx[ins.relative.target_op_id];
                 emit_jmp_op(VM_JCC_ABS16, jcc, idx_to_blk[tidx]);
                 continue;
             }
             if (is_jmp_rel(ins)) {
-                const size_t tidx = iid_to_idx[ins.relative.target_inst_id];
+                const size_t tidx = iid_to_idx[ins.relative.target_op_id];
                 emit_jmp_op(VM_JMP_ABS16, 0, idx_to_blk[tidx]);
                 ended_uncond = true;
                 break;
@@ -245,7 +245,7 @@ static bool try_encode_multiblock_region(const vector<obfuscator::instruction_t>
     return true;
 }
 
-bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins,
+bool Ent8Engine::vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins,
                                         bool multiblock_only) {
     if (ins->is_first_instruction)
         return false;
@@ -263,12 +263,12 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     bool use_multiblock = false;
 
     // Attempt full multi-block closed SESE CFG lift (diamonds, if/else, short loops).
-    if (try_encode_multiblock_region(func->instructions, func->func_id, start_idx, outer, count, rng)) {
+    if (try_encode_multiblock_region(func->instructions, func->unit_id, start_idx, outer, count, rng)) {
         use_multiblock = true;
     } else if (multiblock_only) {
         return false;
     } else {
-        if (ins->has_relative || ins->isjmpcall)
+        if (ins->has_reloc || ins->is_ctrl_xfer)
             return false;
         if (func->instructions[start_idx + 1].block_id != seq_bid)
             return false;
@@ -291,8 +291,8 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
         unordered_set<int> branch_targets;
         branch_targets.reserve(func->instructions.size() / 4u + 8u);
         for (const auto& other : func->instructions) {
-            if (other.has_relative && other.relative.target_inst_id != -1)
-                branch_targets.insert(other.relative.target_inst_id);
+            if (other.has_reloc && other.relative.target_op_id != -1)
+                branch_targets.insert(other.relative.target_op_id);
         }
 
         {
@@ -304,7 +304,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
                 if (k > 0) {
                     if (cand.block_id != seq_bid)
                         break;
-                    if (branch_targets.count(cand.inst_id))
+                    if (branch_targets.count(cand.op_id))
                         break;
                 }
                 if (!encode_vm_insn(cand, kProbeOpMap, kProbeRegPerm, kProbeBlind, probe_bc, probe_used))
@@ -445,7 +445,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
 
     // Split emitted buffer around all raw encrypted bytecode spans while recording
     // exact CodeHolder offsets so branches and seal LEA targets resolve across spans.
-    vector<obfuscator::instruction_t> combined;
+    vector<Ent8Engine::CodeInsn> combined;
     vector<size_t> combined_ch_offs;
     unordered_map<int64_t, int> ch_off_to_inst_id;
     const uint64_t seal_va = seal_bind ? ((uint64_t)pe->buffer()->data() + ndata_seal_rva_) : 0ULL;
@@ -463,23 +463,23 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
             for (auto& ji : seg) {
                 const size_t abs_off = cursor + local_off;
                 ji.block_id = seq_bid;
-                ch_off_to_inst_id[(int64_t)abs_off] = ji.inst_id;
+                ch_off_to_inst_id[(int64_t)abs_off] = ji.op_id;
                 combined_ch_offs.push_back(abs_off);
                 combined.push_back(move(ji));
-                local_off += combined.back().zyinstr->info.length;
+                local_off += combined.back().decoded->info.length;
             }
         }
         if (si < bc_spans.size()) {
-            obfuscator::instruction_t bc_ins{};
-            bc_ins.load(func->func_id, {0x90});
+            Ent8Engine::CodeInsn bc_ins{};
+            bc_ins.load(func->unit_id, {0x90});
             bc_ins.block_id = seq_bid;
-            bc_ins.raw_bytes = *bc_blobs[si];
-            bc_ins.zyinstr->info.length = (ZyanU8)bc_blobs[si]->size();
-            bc_ins.zyinstr->info.mnemonic = ZYDIS_MNEMONIC_NOP;
-            bc_ins.runtime_address = 0;
-            bc_ins.has_relative = false;
-            bc_ins.isjmpcall = false;
-            bc_ins.relative.target_inst_id = -1;
+            bc_ins.bytes = *bc_blobs[si];
+            bc_ins.decoded->info.length = (ZyanU8)bc_blobs[si]->size();
+            bc_ins.decoded->info.mnemonic = ZYDIS_MNEMONIC_NOP;
+            bc_ins.orig_va = 0;
+            bc_ins.has_reloc = false;
+            bc_ins.is_ctrl_xfer = false;
+            bc_ins.relative.target_op_id = -1;
             combined_ch_offs.push_back(bc_spans[si].first);
             combined.push_back(move(bc_ins));
             cursor = bc_spans[si].second;
@@ -491,7 +491,7 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     for (size_t i = 0; i < combined.size(); ++i) {
         auto& ji = combined[i];
         const size_t abs_off = combined_ch_offs[i];
-        if (seal_bind && ji.zyinstr->info.mnemonic == ZYDIS_MNEMONIC_LEA && ji.has_relative) {
+        if (seal_bind && ji.decoded->info.mnemonic == ZYDIS_MNEMONIC_LEA && ji.has_reloc) {
             bool is_seal_lea = false;
             for (size_t sl : seal_lea_offs) {
                 if (abs_off == sl) {
@@ -500,29 +500,29 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
                 }
             }
             if (is_seal_lea) {
-                ji.isjmpcall = false;
-                ji.location_of_data = seal_va;
-                ji.runtime_address = seal_va;
+                ji.is_ctrl_xfer = false;
+                ji.data_target_va = seal_va;
+                ji.orig_va = seal_va;
                 continue;
             }
         }
-        if (!ji.isjmpcall || !ji.has_relative)
+        if (!ji.is_ctrl_xfer || !ji.has_reloc)
             continue;
         int64_t rel = 0;
         if (ji.relative.size == 8)
-            rel = *(int8_t*)(&ji.raw_bytes[ji.relative.offset]);
+            rel = *(int8_t*)(&ji.bytes[ji.relative.offset]);
         else if (ji.relative.size == 32)
-            rel = *(int32_t*)(&ji.raw_bytes[ji.relative.offset]);
-        int64_t target_off = (int64_t)abs_off + ji.zyinstr->info.length + rel;
+            rel = *(int32_t*)(&ji.bytes[ji.relative.offset]);
+        int64_t target_off = (int64_t)abs_off + ji.decoded->info.length + rel;
         auto tit = ch_off_to_inst_id.find(target_off);
         if (tit != ch_off_to_inst_id.end()) {
-            ji.relative.target_func_id = func->func_id;
-            ji.relative.target_inst_id = tit->second;
+            ji.relative.target_unit_id = func->unit_id;
+            ji.relative.target_op_id = tit->second;
         }
     }
 
-    int preserved_id = func->instructions[start_idx].inst_id;
-    combined.front().inst_id = preserved_id;
+    int preserved_id = func->instructions[start_idx].op_id;
+    combined.front().op_id = preserved_id;
 
     func->instructions.erase(func->instructions.begin() + start_idx, func->instructions.begin() + start_idx + count);
     ins = func->instructions.insert(func->instructions.begin() + start_idx, make_move_iterator(combined.begin()),
@@ -531,14 +531,14 @@ bool obfuscator::vm_virtualize_sequence(vector<function_t>::iterator& func, vect
     return true;
 }
 
-bool obfuscator::vm_virtualize_multiblock(vector<function_t>::iterator& func) {
+bool Ent8Engine::vm_virtualize_multiblock(vector<CodeUnit>::iterator& func) {
     bool any = false;
-    const uint64_t fn_va_start = (!func->instructions.empty()) ? func->instructions.front().runtime_address : 0;
+    const uint64_t fn_va_start = (!func->instructions.empty()) ? func->instructions.front().orig_va : 0;
     for (size_t idx = 0; idx < func->instructions.size(); ++idx) {
         auto it = func->instructions.begin() + idx;
-        if (it->runtime_address == 0)
+        if (it->orig_va == 0)
             continue;
-        if (func->prolog_size > 0 && fn_va_start > 0 && (it->runtime_address - fn_va_start) < func->prolog_size)
+        if (func->prolog_size > 0 && fn_va_start > 0 && (it->orig_va - fn_va_start) < func->prolog_size)
             continue;
         if (vm_virtualize_sequence(func, it, true)) {
             any = true;
@@ -548,14 +548,14 @@ bool obfuscator::vm_virtualize_multiblock(vector<function_t>::iterator& func) {
     return any;
 }
 
-bool obfuscator::vm_virtualize_function(vector<function_t>::iterator& func) {
+bool Ent8Engine::vm_virtualize_function(vector<CodeUnit>::iterator& func) {
     bool any = false;
-    const uint64_t fn_va_start = (!func->instructions.empty()) ? func->instructions.front().runtime_address : 0;
+    const uint64_t fn_va_start = (!func->instructions.empty()) ? func->instructions.front().orig_va : 0;
     for (size_t idx = 0; idx < func->instructions.size(); ++idx) {
         auto it = func->instructions.begin() + idx;
-        if (it->runtime_address == 0)
+        if (it->orig_va == 0)
             continue;
-        if (func->prolog_size > 0 && fn_va_start > 0 && (it->runtime_address - fn_va_start) < func->prolog_size)
+        if (func->prolog_size > 0 && fn_va_start > 0 && (it->orig_va - fn_va_start) < func->prolog_size)
             continue;
         if (vm_virtualize_sequence(func, it)) {
             any = true;

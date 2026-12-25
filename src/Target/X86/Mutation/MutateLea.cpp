@@ -20,13 +20,13 @@
 using namespace asmjit;
 using namespace std;
 
-bool obfuscator::mangle_lea(vector<obfuscator::function_t>::iterator& function,
-                            vector<obfuscator::instruction_t>::iterator& instruction) {
-    if (!instruction->has_relative || instruction->isjmpcall || instruction->relative.size != 32)
+bool Ent8Engine::mangle_lea(vector<Ent8Engine::CodeUnit>::iterator& function,
+                            vector<Ent8Engine::CodeInsn>::iterator& instruction) {
+    if (!instruction->has_reloc || instruction->is_ctrl_xfer || instruction->relative.size != 32)
         return false;
-    if (instruction->zyinstr->operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER)
+    if (instruction->decoded->operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER)
         return false;
-    auto x86_reg = resolve_reg(instruction->zyinstr->operands[0].reg.value);
+    auto x86_reg = resolve_reg(instruction->decoded->operands[0].reg.value);
     if (!x86_reg.isValid() || !x86_reg.isGpq() || x86_reg.id() == x86::rsp.id())
         return false;
 
@@ -93,7 +93,7 @@ bool obfuscator::mangle_lea(vector<obfuscator::function_t>::iterator& function,
         return false;
 
     int bid = instruction->block_id;
-    instruction->location_of_data = (uint64_t)((int64_t)instruction->location_of_data + delta);
+    instruction->data_target_va = (uint64_t)((int64_t)instruction->data_target_va + delta);
     for (auto& jit : jitinstructions)
         jit.block_id = bid;
     size_t cnt = jitinstructions.size();

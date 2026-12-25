@@ -59,12 +59,13 @@ namespace ent8_stub {
                                     vector<pair<uint32_t, uint32_t>>& ro_restore_ranges);
 
     StrCipherParams encrypt_rdata_strings(PeFile* pe, uint8_t* buf, PIMAGE_OPTIONAL_HEADER64 opt,
-                                          const vector<obfuscator::str_cand_t>& cached_str_cands, uint32_t max_str_cap,
+                                          const vector<Ent8Engine::str_cand_t>& cached_str_cands, uint32_t max_str_cap,
                                           const vector<pair<uint32_t, uint32_t>>& lazy_str_spans,
                                           vector<EncStrEntry>& enc_strings,
                                           vector<pair<uint32_t, uint32_t>>& ro_restore_ranges);
 
     vector<uint8_t> emit_peb_export_resolver(asmjit::JitRuntime& rt, uint32_t seal_hash_basis, uint32_t seal_hash_prime,
-                                             uint8_t seal_hash_rot, uint32_t h_k32, uint32_t h_kb, uint32_t h_nt);
+                                             uint8_t seal_hash_rot, uint32_t h_k32, uint32_t h_kb, uint32_t h_nt,
+                                             uint32_t h_ws2 = 0u);
 
 } // namespace ent8_stub

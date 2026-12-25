@@ -19,15 +19,15 @@
 
 using namespace std;
 
-bool obfuscator::mangle_add(vector<obfuscator::function_t>::iterator& function,
-                            vector<obfuscator::instruction_t>::iterator& instruction) {
-    if (instruction->is_first_instruction || instruction->has_relative)
+bool Ent8Engine::mangle_add(vector<Ent8Engine::CodeUnit>::iterator& function,
+                            vector<Ent8Engine::CodeInsn>::iterator& instruction) {
+    if (instruction->is_first_instruction || instruction->has_reloc)
         return false;
     if (!flags_dead_from(function->instructions, next(instruction), 12, true, false))
         return false;
 
-    const auto& op0 = instruction->zyinstr->operands[0];
-    const auto& op1 = instruction->zyinstr->operands[1];
+    const auto& op0 = instruction->decoded->operands[0];
+    const auto& op1 = instruction->decoded->operands[1];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER)
         return false;
 
@@ -125,11 +125,11 @@ bool obfuscator::mangle_add(vector<obfuscator::function_t>::iterator& function,
     if (jit.empty())
         return false;
 
-    int orig_id = instruction->inst_id;
+    int saved_op_id = instruction->op_id;
     int orig_bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = orig_bid;
-    jit.front().inst_id = orig_id;
+    jit.front().op_id = saved_op_id;
 
     size_t jsz = jit.size();
     size_t idx = (size_t)(instruction - function->instructions.begin());

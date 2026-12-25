@@ -59,8 +59,8 @@ namespace {
 
 } // namespace
 
-bool obfuscator::obfuscate_loop_instr(vector<obfuscator::function_t>::iterator& func,
-                                      vector<obfuscator::instruction_t>::iterator& instruction, const InstrInfo& info) {
+bool Ent8Engine::obfuscate_loop_instr(vector<Ent8Engine::CodeUnit>::iterator& func,
+                                      vector<Ent8Engine::CodeInsn>::iterator& instruction, const InstrInfo& info) {
     if (!info.is_loop_body)
         return false;
     auto dead_list = info.dead_in.all64(true);
@@ -133,7 +133,7 @@ bool obfuscator::obfuscate_loop_instr(vector<obfuscator::function_t>::iterator& 
     return true;
 }
 
-int obfuscator::obfuscate_loop_preheaders(vector<function_t>::iterator& func, const FuncAnalysis& fa, uint64_t buf_base,
+int Ent8Engine::obfuscate_loop_preheaders(vector<CodeUnit>::iterator& func, const FuncAnalysis& fa, uint64_t buf_base,
                                           uint64_t fn_va_start, bool is_kernel, bool allow_tamper, int& out_opaque,
                                           int& out_integrity, int& out_anti_patch) {
     if (!fa.profile.has_loops)
@@ -163,17 +163,17 @@ int obfuscator::obfuscate_loop_preheaders(vector<function_t>::iterator& func, co
     bool placed_guard = false;
 
     for (auto ins = func->instructions.begin(); ins != func->instructions.end(); ++ins) {
-        if (ins->runtime_address == 0)
+        if (ins->orig_va == 0)
             continue;
-        if (func->prolog_size > 0 && (ins->runtime_address - fn_va_start) < func->prolog_size)
+        if (func->prolog_size > 0 && (ins->orig_va - fn_va_start) < func->prolog_size)
             continue;
-        const auto mnem = ins->zyinstr->info.mnemonic;
+        const auto mnem = ins->decoded->info.mnemonic;
         if (mnem == ZYDIS_MNEMONIC_CALL || mnem == ZYDIS_MNEMONIC_JMP || mnem == ZYDIS_MNEMONIC_RET ||
             mnem == ZYDIS_MNEMONIC_PUSH || mnem == ZYDIS_MNEMONIC_POP || mnem == ZYDIS_MNEMONIC_LEAVE ||
             mnem == ZYDIS_MNEMONIC_ENTER) {
             continue;
         }
-        const InstrInfo* ii = fa.get(ins->runtime_address - buf_base);
+        const InstrInfo* ii = fa.get(ins->orig_va - buf_base);
         if (!ii || ii->block_id < 0 || static_cast<size_t>(ii->block_id) >= fa.blocks.size())
             continue;
         if (preheaders.count(ii->block_id) == 0 || done_blocks.count(ii->block_id) != 0)

@@ -19,10 +19,10 @@
 
 using namespace std;
 
-bool obfuscator::mangle_push(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->runtime_address == 0 || ins->is_first_instruction)
+bool Ent8Engine::mangle_push(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
+    if (ins->orig_va == 0 || ins->is_first_instruction)
         return false;
-    const auto& op0 = ins->zyinstr->operands[0];
+    const auto& op0 = ins->decoded->operands[0];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op0.size != 64)
         return false;
     ZydisRegister r64 = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op0.reg.value);
@@ -52,11 +52,11 @@ bool obfuscator::mangle_push(vector<function_t>::iterator& func, vector<instruct
     if (jit.empty())
         return false;
 
-    int orig_id = ins->inst_id;
+    int orig_id = ins->op_id;
     int orig_bid = ins->block_id;
     for (auto& ji : jit)
         ji.block_id = orig_bid;
-    jit.front().inst_id = orig_id;
+    jit.front().op_id = orig_id;
 
     size_t jsz = jit.size();
     size_t idx = (size_t)(ins - func->instructions.begin());
@@ -67,10 +67,10 @@ bool obfuscator::mangle_push(vector<function_t>::iterator& func, vector<instruct
     return true;
 }
 
-bool obfuscator::mangle_pop(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->runtime_address == 0 || ins->is_first_instruction)
+bool Ent8Engine::mangle_pop(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins) {
+    if (ins->orig_va == 0 || ins->is_first_instruction)
         return false;
-    const auto& op0 = ins->zyinstr->operands[0];
+    const auto& op0 = ins->decoded->operands[0];
     if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op0.size != 64)
         return false;
     ZydisRegister r64 = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op0.reg.value);
@@ -100,11 +100,11 @@ bool obfuscator::mangle_pop(vector<function_t>::iterator& func, vector<instructi
     if (jit.empty())
         return false;
 
-    int orig_id = ins->inst_id;
+    int orig_id = ins->op_id;
     int orig_bid = ins->block_id;
     for (auto& ji : jit)
         ji.block_id = orig_bid;
-    jit.front().inst_id = orig_id;
+    jit.front().op_id = orig_id;
 
     size_t jsz = jit.size();
     size_t idx = (size_t)(ins - func->instructions.begin());

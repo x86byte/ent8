@@ -52,6 +52,7 @@ FetchContent_MakeAvailable(raw_pdb)
 set(SOURCES
     src/Core/Ent8Engine.cpp
     src/Core/Ent8LazyStr.cpp
+    src/Core/Ent8Pack.cpp
     src/Core/Ent8Stub.cpp
     src/Core/Ent8StubPrep.cpp
     src/Core/Ent8Trampolines.cpp

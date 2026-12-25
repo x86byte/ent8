@@ -347,7 +347,7 @@ namespace {
         return kMap[arg_idx & 3u];
     }
 
-    static bool insn_touches_arg_reg(const obfuscator::DecodedInsn* z, uint8_t arg_idx) {
+    static bool insn_touches_arg_reg(const Ent8Engine::DecodedInsn* z, uint8_t arg_idx) {
         if (!z)
             return true;
         const int want = arg_gpr_idx(arg_idx);
@@ -362,7 +362,7 @@ namespace {
         return false;
     }
 
-    static bool insn_writes_stack_arg_slot(const obfuscator::DecodedInsn* z) {
+    static bool insn_writes_stack_arg_slot(const Ent8Engine::DecodedInsn* z) {
         if (!z)
             return true;
         for (uint8_t i = 0; i < z->info.operand_count; ++i) {
@@ -429,8 +429,8 @@ namespace {
             }
             seen_sp[key] = st.sp_delta;
 
-            obfuscator::DecodedInsn d{};
-            if (!obfuscator::fast_decode(buf + st.rva, txt_end - st.rva, (uint64_t)buf + st.rva, d) ||
+            Ent8Engine::DecodedInsn d{};
+            if (!Ent8Engine::fast_decode(buf + st.rva, txt_end - st.rva, (uint64_t)buf + st.rva, d) ||
                 d.info.length == 0)
                 return false;
 
@@ -725,7 +725,7 @@ namespace {
 
 } // namespace
 
-void obfuscator::encrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t len, uint8_t mode, uint32_t key0,
+void Ent8Engine::encrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t len, uint8_t mode, uint32_t key0,
                                    uint32_t key1) const {
     if (mode == 0u) {
         for (uint32_t j = 0; j < len; ++j) {
@@ -792,7 +792,7 @@ void obfuscator::encrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
     }
 }
 
-void obfuscator::decrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t len, uint8_t mode, uint32_t key0,
+void Ent8Engine::decrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t len, uint8_t mode, uint32_t key0,
                                    uint32_t key1) const {
     if (mode == 0u) {
         for (uint32_t j = 0; j < len; ++j) {
@@ -857,7 +857,7 @@ void obfuscator::decrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
     }
 }
 
-void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_code,
+void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_code,
                                       uint32_t& textx_consumed, const vector<size_t>& work_indices) {
     lazy_strings_.clear();
     lazy_sites_.clear();
@@ -1243,7 +1243,7 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         const auto& fn = functions[fi];
         if (fn.pre_insns.empty())
             continue;
-        const bool is_active = active_work.count(fi) != 0 && !fn.has_jumptables;
+        const bool is_active = active_work.count(fi) != 0 && !fn.has_pass(CodeUnit::kSkipUnsafe);
 
         vector<DecodedInsn> decoded;
         vector<uint32_t> rvas;
@@ -1258,7 +1258,7 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         for (const auto& pi : fn.pre_insns) {
             const uint32_t irva = txt_start + fn.offset + pi.off_in_fn;
             if ((pi.flags & 2u) != 0 && (pi.flags & 4u) == 0 && pi.rel_size == 32u) {
-                const uint32_t trva = (uint32_t)(pi.location_of_data - fb);
+                const uint32_t trva = (uint32_t)(pi.data_target_va - fb);
                 const int ei = find_elig(trva);
                 if (ei >= 0) {
                     accounted_disp32_rvas.insert(irva + pi.rel_off);
@@ -1268,7 +1268,7 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
                 }
             }
             if ((pi.flags & 8u) != 0 && (pi.flags & 4u) != 0)
-                fn_branch_targets.insert(pi.tgt.target_inst_id);
+                fn_branch_targets.insert(pi.tgt.target_op_id);
         }
         if (!is_active)
             continue;
@@ -1277,7 +1277,7 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         bool fn_has_hit = false;
         for (const auto& pi : fn.pre_insns) {
             if ((pi.flags & 2u) != 0 && (pi.flags & 4u) == 0 && pi.rel_size == 32u) {
-                const uint32_t trva = (uint32_t)(pi.location_of_data - fb);
+                const uint32_t trva = (uint32_t)(pi.data_target_va - fb);
                 if (find_elig(trva) >= 0) {
                     fn_has_hit = true;
                     break;
@@ -1296,14 +1296,14 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
                 decoded.push_back(d);
             }
             rvas.push_back(irva);
-            iids.push_back(pi.inst_id);
+            iids.push_back(pi.op_id);
         }
 
         for (size_t i = 0; i < fn.pre_insns.size(); ++i) {
             const auto& pi = fn.pre_insns[i];
             if ((pi.flags & 2u) == 0 || (pi.flags & 4u) != 0 || pi.rel_size != 32u)
                 continue;
-            const uint32_t trva = (uint32_t)(pi.location_of_data - fb);
+            const uint32_t trva = (uint32_t)(pi.data_target_va - fb);
             const int ei = find_elig(trva);
             if (ei < 0 || elig[(size_t)ei].bad)
                 continue;
@@ -1411,7 +1411,7 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         active_spans.reserve(work_indices.size());
         for (size_t fi : work_indices) {
             const auto& fn = functions[fi];
-            if (!fn.has_jumptables && !fn.pre_insns.empty())
+            if (!fn.has_pass(CodeUnit::kSkipUnsafe) && !fn.pre_insns.empty())
                 active_spans.push_back({txt_start + fn.offset, txt_start + fn.offset + fn.size});
         }
         sort(active_spans.begin(), active_spans.end());
@@ -2142,7 +2142,7 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
             last_lazy_strings, last_ephemeral_strings, pending_eh_patches.size(), hsz, lazy_helper_rva_);
 }
 
-bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func) {
+bool Ent8Engine::rewrite_lazy_strings_in_func(vector<CodeUnit>::iterator& func) {
     if (lazy_helper_rva_ == 0 || lazy_site_by_lea_rva_.empty())
         return false;
     uint8_t* const buf = pe->buffer()->data();
@@ -2151,55 +2151,55 @@ bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func
 
     unordered_set<int> branch_targets;
     for (const auto& ins : func->instructions) {
-        if (ins.has_relative && ins.relative.target_inst_id != -1)
-            branch_targets.insert(ins.relative.target_inst_id);
+        if (ins.has_reloc && ins.relative.target_op_id != -1)
+            branch_targets.insert(ins.relative.target_op_id);
     }
 
     auto make_rel_insn = [&](int fid, int bid, const uint8_t* raw, size_t len, uint8_t rel_off, uint64_t target_va,
-                             ZydisMnemonic mn) -> instruction_t {
-        instruction_t ni{};
+                             ZydisMnemonic mn) -> CodeInsn {
+        CodeInsn ni{};
         ni.load(fid, raw, len);
         ni.block_id = bid;
-        ni.runtime_address = 0; // invisible to mutation/VM passes
-        ni.has_relative = true;
-        ni.isjmpcall = false; // direct disp32 relocation via location_of_data
+        ni.orig_va = 0; // invisible to mutation/VM passes
+        ni.has_reloc = true;
+        ni.is_ctrl_xfer = false; // direct disp32 relocation via data_target_va
         ni.relative.offset = rel_off;
         ni.relative.size = 32;
-        ni.relative.target_inst_id = -1;
-        ni.relative.target_func_id = -1;
-        ni.location_of_data = target_va;
-        ni.zyinstr->info.length = (ZyanU8)len;
-        ni.zyinstr->info.mnemonic = mn;
+        ni.relative.target_op_id = -1;
+        ni.relative.target_unit_id = -1;
+        ni.data_target_va = target_va;
+        ni.decoded->info.length = (ZyanU8)len;
+        ni.decoded->info.mnemonic = mn;
         return ni;
     };
 
-    auto make_plain_insn = [&](int fid, int bid, initializer_list<uint8_t> bytes) -> instruction_t {
-        instruction_t ni{};
+    auto make_plain_insn = [&](int fid, int bid, initializer_list<uint8_t> bytes) -> CodeInsn {
+        CodeInsn ni{};
         ni.load(fid, bytes);
         ni.block_id = bid;
-        ni.runtime_address = 0;
-        ni.has_relative = false;
-        ni.isjmpcall = false;
-        ni.location_of_data = 0;
+        ni.orig_va = 0;
+        ni.has_reloc = false;
+        ni.is_ctrl_xfer = false;
+        ni.data_target_va = 0;
         return ni;
     };
 
     for (size_t i = 0; i < func->instructions.size(); ++i) {
         const auto& ins = func->instructions[i];
-        if (ins.runtime_address == 0)
+        if (ins.orig_va == 0)
             continue;
-        const uint32_t irva = (uint32_t)(ins.runtime_address - fb);
+        const uint32_t irva = (uint32_t)(ins.orig_va - fb);
         auto sit = lazy_site_by_lea_rva_.find(irva);
         if (sit == lazy_site_by_lea_rva_.end())
             continue;
         const LazyStrSite st = lazy_sites_[sit->second];
-        if (!ins.zyinstr || ins.zyinstr->info.mnemonic != ZYDIS_MNEMONIC_LEA || ins.zyinstr->info.operand_count < 1 ||
-            ins.zyinstr->operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER)
+        if (!ins.decoded || ins.decoded->info.mnemonic != ZYDIS_MNEMONIC_LEA || ins.decoded->info.operand_count < 1 ||
+            ins.decoded->operands[0].type != ZYDIS_OPERAND_TYPE_REGISTER)
             continue;
 
-        const auto dst_reg = ins.zyinstr->operands[0].reg.value;
+        const auto dst_reg = ins.decoded->operands[0].reg.value;
         const int bid = ins.block_id;
-        const int preserved_id = ins.inst_id;
+        const int preserved_id = ins.op_id;
 
         // Check Tier 1 ephemeral rewrite: LEA arg_reg, [str] ... CALL [iat_rva] or verified direct CALL rel32.
         if (st.ephemeral && st.call_rva != 0 && dst_reg == arg_zydis_reg(st.arg_reg_idx)) {
@@ -2207,9 +2207,9 @@ bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func
             const size_t scan_lo = (i >= 48u ? i - 48u : 0u);
             for (size_t pk = i; pk > scan_lo;) {
                 --pk;
-                if (func->instructions[pk].runtime_address == 0)
+                if (func->instructions[pk].orig_va == 0)
                     continue;
-                const auto* zpk = func->instructions[pk].zyinstr;
+                const auto* zpk = func->instructions[pk].decoded;
                 if (!zpk) {
                     stack_arg_hazard = true;
                     break;
@@ -2226,22 +2226,22 @@ bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func
                 for (size_t j = i + 1u; j < func->instructions.size() && j <= i + 6u; ++j) {
                     if (func->instructions[j].block_id != bid)
                         break;
-                    if (func->instructions[j].runtime_address == fb + st.call_rva) {
+                    if (func->instructions[j].orig_va == fb + st.call_rva) {
                         call_idx = j;
                         break;
                     }
-                    if (branch_targets.count(func->instructions[j].inst_id))
+                    if (branch_targets.count(func->instructions[j].op_id))
                         break;
-                    if (func->instructions[j].runtime_address != 0 &&
-                        (insn_touches_arg_reg(func->instructions[j].zyinstr, st.arg_reg_idx) ||
-                         insn_writes_stack_arg_slot(func->instructions[j].zyinstr)))
+                    if (func->instructions[j].orig_va != 0 &&
+                        (insn_touches_arg_reg(func->instructions[j].decoded, st.arg_reg_idx) ||
+                         insn_writes_stack_arg_slot(func->instructions[j].decoded)))
                         break;
                 }
             }
             if (call_idx != SIZE_MAX) {
-                const int call_id = func->instructions[call_idx].inst_id;
-                const bool is_tail_jmp = func->instructions[call_idx].zyinstr &&
-                                         func->instructions[call_idx].zyinstr->info.mnemonic == ZYDIS_MNEMONIC_JMP;
+                const int call_id = func->instructions[call_idx].op_id;
+                const bool is_tail_jmp = func->instructions[call_idx].decoded &&
+                                         func->instructions[call_idx].decoded->info.mnemonic == ZYDIS_MNEMONIC_JMP;
                 const uint32_t aligned_buf = (st.blen + 15u) & ~15u;
                 const uint32_t frame_sz = 0x50u + aligned_buf;
 
@@ -2290,49 +2290,49 @@ bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func
 
                 const uint8_t* raw = ch.textSection()->buffer().data();
                 const size_t rsz = ch.textSection()->buffer().size();
-                vector<instruction_t> thunk;
+                vector<CodeInsn> thunk;
                 size_t cur = 0;
                 while (cur < rsz) {
                     if (cur == lea_desc_off) {
                         uint8_t b[7] = {0x48, 0x8D, 0x0D, 0, 0, 0, 0};
                         thunk.push_back(
-                            make_rel_insn(func->func_id, bid, b, 7, 3, fb + st.desc_rva, ZYDIS_MNEMONIC_LEA));
+                            make_rel_insn(func->unit_id, bid, b, 7, 3, fb + st.desc_rva, ZYDIS_MNEMONIC_LEA));
                         cur += 7;
                     } else if (cur == call_eph_off) {
                         uint8_t b[5] = {0xE8, 0, 0, 0, 0};
                         thunk.push_back(
-                            make_rel_insn(func->func_id, bid, b, 5, 1, fb + lazy_eph_helper_rva_, ZYDIS_MNEMONIC_CALL));
+                            make_rel_insn(func->unit_id, bid, b, 5, 1, fb + lazy_eph_helper_rva_, ZYDIS_MNEMONIC_CALL));
                         cur += 6; // skip the 6-byte placeholder call [rip+0]
                     } else if (cur == call_tgt_off) {
                         if (st.direct_call_rva != 0u) {
                             uint8_t b[5] = {0xE8, 0, 0, 0, 0};
-                            thunk.push_back(make_rel_insn(func->func_id, bid, b, 5, 1, fb + st.direct_call_rva,
+                            thunk.push_back(make_rel_insn(func->unit_id, bid, b, 5, 1, fb + st.direct_call_rva,
                                                           ZYDIS_MNEMONIC_CALL));
                         } else {
                             uint8_t b[6] = {0xFF, 0x15, 0, 0, 0, 0};
                             thunk.push_back(
-                                make_rel_insn(func->func_id, bid, b, 6, 2, fb + st.iat_rva, ZYDIS_MNEMONIC_CALL));
+                                make_rel_insn(func->unit_id, bid, b, 6, 2, fb + st.iat_rva, ZYDIS_MNEMONIC_CALL));
                         }
                         cur += 6;
                     } else {
                         DecodedInsn d{};
                         if (!fast_decode(raw + cur, rsz - cur, 0, d) || d.info.length == 0)
                             break;
-                        instruction_t ni{};
-                        ni.load(func->func_id, raw + cur, d.info.length);
+                        CodeInsn ni{};
+                        ni.load(func->unit_id, raw + cur, d.info.length);
                         ni.block_id = bid;
-                        ni.runtime_address = 0;
+                        ni.orig_va = 0;
                         thunk.push_back(move(ni));
                         cur += d.info.length;
                     }
                 }
                 if (cur == rsz && !thunk.empty()) {
-                    // Replace LEA with NOP preserving its inst_id (for branch targets).
-                    instruction_t nop_ins = make_plain_insn(func->func_id, bid, {0x90});
-                    nop_ins.inst_id = preserved_id;
+                    // Replace LEA with NOP preserving its op_id (for branch targets).
+                    CodeInsn nop_ins = make_plain_insn(func->unit_id, bid, {0x90});
+                    nop_ins.op_id = preserved_id;
                     func->instructions[i] = move(nop_ins);
 
-                    thunk.front().inst_id = call_id;
+                    thunk.front().op_id = call_id;
                     func->instructions.erase(func->instructions.begin() + (ptrdiff_t)call_idx);
                     func->instructions.insert(func->instructions.begin() + (ptrdiff_t)call_idx,
                                               make_move_iterator(thunk.begin()), make_move_iterator(thunk.end()));
@@ -2400,31 +2400,31 @@ bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func
 
         const uint8_t* raw = ch.textSection()->buffer().data();
         const size_t rsz = ch.textSection()->buffer().size();
-        vector<instruction_t> thunk;
+        vector<CodeInsn> thunk;
         size_t cur = 0;
         while (cur < rsz) {
             if (cur == lea_desc_off) {
                 uint8_t b[7] = {0x48, 0x8D, 0x0D, 0, 0, 0, 0};
-                thunk.push_back(make_rel_insn(func->func_id, bid, b, 7, 3, fb + st.desc_rva, ZYDIS_MNEMONIC_LEA));
+                thunk.push_back(make_rel_insn(func->unit_id, bid, b, 7, 3, fb + st.desc_rva, ZYDIS_MNEMONIC_LEA));
                 cur += 7;
             } else if (cur == call_hlp_off) {
                 uint8_t b[5] = {0xE8, 0, 0, 0, 0};
-                thunk.push_back(make_rel_insn(func->func_id, bid, b, 5, 1, fb + lazy_helper_rva_, ZYDIS_MNEMONIC_CALL));
+                thunk.push_back(make_rel_insn(func->unit_id, bid, b, 5, 1, fb + lazy_helper_rva_, ZYDIS_MNEMONIC_CALL));
                 cur += 6;
             } else {
                 DecodedInsn d{};
                 if (!fast_decode(raw + cur, rsz - cur, 0, d) || d.info.length == 0)
                     break;
-                instruction_t ni{};
-                ni.load(func->func_id, raw + cur, d.info.length);
+                CodeInsn ni{};
+                ni.load(func->unit_id, raw + cur, d.info.length);
                 ni.block_id = bid;
-                ni.runtime_address = 0;
+                ni.orig_va = 0;
                 thunk.push_back(move(ni));
                 cur += d.info.length;
             }
         }
         if (cur == rsz && !thunk.empty()) {
-            thunk.front().inst_id = preserved_id;
+            thunk.front().op_id = preserved_id;
             const size_t tlen = thunk.size();
             func->instructions.erase(func->instructions.begin() + (ptrdiff_t)i);
             func->instructions.insert(func->instructions.begin() + (ptrdiff_t)i, make_move_iterator(thunk.begin()),
@@ -2440,7 +2440,7 @@ bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func
     return changed;
 }
 
-void obfuscator::rollback_lazy_strings_for_func(const function_t& fn) {
+void Ent8Engine::rollback_lazy_strings_for_func(const CodeUnit& fn) {
     if (lazy_strings_.empty() || !pe)
         return;
     uint8_t* buf = pe->buffer()->data();

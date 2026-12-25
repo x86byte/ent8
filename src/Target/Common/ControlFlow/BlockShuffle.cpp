@@ -22,15 +22,15 @@
 
 using namespace std;
 
-static bool never_falls_through(const obfuscator::instruction_t& ins) {
-    auto m = ins.zyinstr->info.mnemonic;
+static bool never_falls_through(const Ent8Engine::CodeInsn& ins) {
+    auto m = ins.decoded->info.mnemonic;
     return m == ZYDIS_MNEMONIC_JMP || m == ZYDIS_MNEMONIC_RET || m == ZYDIS_MNEMONIC_UD2 || m == ZYDIS_MNEMONIC_INT3;
 }
 
 // Emits an unreachable overlapping-opcode dead barrier placed ONLY after an
 // unconditional JMP/RET/UD2 at the end of a shuffled chain, breaking linear
 // sweep and function-boundary heuristics between chains.
-static obfuscator::instruction_t make_inter_chain_barrier(int fid, int bid, const Ent8FastRng& rng) {
+static Ent8Engine::CodeInsn make_inter_chain_barrier(int fid, int bid, const Ent8FastRng& rng) {
     static constexpr uint8_t kB0[] = {0x0F, 0x0B, 0x48, 0xB8};
     static constexpr uint8_t kB1[] = {0xCC, 0xE8, 0x11, 0x22, 0x33, 0x00, 0x48, 0x81};
     static constexpr uint8_t kB2[] = {0x0F, 0x0B, 0x81, 0xEC, 0x88, 0x13, 0x00, 0x00, 0x0F, 0x85};
@@ -47,23 +47,23 @@ static obfuscator::instruction_t make_inter_chain_barrier(int fid, int bid, cons
     };
 
     const auto& b = kBarriers[rng() % 4u];
-    obfuscator::instruction_t ni{};
-    ni.inst_id = obfuscator::alloc_inst_id();
-    ni.func_id = fid;
+    Ent8Engine::CodeInsn ni{};
+    ni.op_id = Ent8Engine::alloc_op_id();
+    ni.unit_id = fid;
     ni.block_id = bid;
-    ni.raw_bytes.assign(b.data, b.data + b.len);
-    ni.zyinstr = obfuscator::alloc_decoded();
-    ni.zyinstr->info = {};
-    ni.zyinstr->info.length = b.len;
-    ni.zyinstr->info.mnemonic = ZYDIS_MNEMONIC_NOP;
-    ni.runtime_address = 0;
-    ni.has_relative = false;
-    ni.isjmpcall = false;
-    ni.relative.target_inst_id = -1;
+    ni.bytes.assign(b.data, b.data + b.len);
+    ni.decoded = Ent8Engine::alloc_decoded();
+    ni.decoded->info = {};
+    ni.decoded->info.length = b.len;
+    ni.decoded->info.mnemonic = ZYDIS_MNEMONIC_NOP;
+    ni.orig_va = 0;
+    ni.has_reloc = false;
+    ni.is_ctrl_xfer = false;
+    ni.relative.target_op_id = -1;
     return ni;
 }
 
-bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& func_iter, const FuncAnalysis* fa) {
+bool Ent8Engine::shuffle_basic_blocks(vector<Ent8Engine::CodeUnit>::iterator& func_iter, const FuncAnalysis* fa) {
     if (!fa || fa->blocks.size() < 3 || func_iter->instructions.empty())
         return false;
 
@@ -71,14 +71,14 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
     const int n_blocks = (int)fa->blocks.size();
 
     // Verify all instructions map cleanly to contiguous per-block runs using
-    // preserved instruction_t::block_id tags so mutated block heads are never split.
+    // preserved CodeInsn::block_id tags so mutated block heads are never split.
     vector<int> instr_block(func_iter->instructions.size(), -1);
     int last_bid = 0;
     for (size_t i = 0; i < func_iter->instructions.size(); ++i) {
         const auto& ins = func_iter->instructions[i];
         int bid = ins.block_id;
-        if (bid < 0 && ins.runtime_address > 0) {
-            const InstrInfo* ii = fa->get(ins.runtime_address - buf_base);
+        if (bid < 0 && ins.orig_va > 0) {
+            const InstrInfo* ii = fa->get(ins.orig_va - buf_base);
             if (ii && ii->block_id >= 0 && ii->block_id < n_blocks)
                 bid = ii->block_id;
         }
@@ -200,7 +200,7 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
     if (chains.size() <= 1)
         return false;
 
-    vector<instruction_t> new_instrs;
+    vector<CodeInsn> new_instrs;
     new_instrs.reserve(old_instrs.size() + chains.size());
     for (size_t ci = 0; ci < chains.size(); ++ci) {
         int tail_bid = chains[ci].back();
@@ -212,7 +212,7 @@ bool obfuscator::shuffle_basic_blocks(vector<obfuscator::function_t>::iterator& 
                 new_instrs.push_back(move(old_instrs[p]));
         }
         if (ci + 1 < chains.size() && !new_instrs.empty() && never_falls_through(new_instrs.back())) {
-            new_instrs.push_back(make_inter_chain_barrier(func_iter->func_id, tail_bid, rng));
+            new_instrs.push_back(make_inter_chain_barrier(func_iter->unit_id, tail_bid, rng));
         }
     }
     old_instrs = move(new_instrs);

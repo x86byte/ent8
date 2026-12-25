@@ -127,8 +127,8 @@ namespace ent8_vm {
             const uint8_t key0_masked = (uint8_t)(key0 ^ cookie_byte);
             seal_lea_offs.push_back(ch.textSection()->buffer().size());
             a.lea(x86::r15, x86::qword_ptr(x86::rip, 0));
-            a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(obfuscator::Ent8SealHeader, tamper_cookie)));
-            a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(obfuscator::Ent8SealHeader, session_salt)));
+            a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8Engine::Ent8SealHeader, tamper_cookie)));
+            a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8Engine::Ent8SealHeader, session_salt)));
             a.mov(x86::edx, x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)));
             a.dec(x86::edx);
             a.or_(x86::edx, x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));

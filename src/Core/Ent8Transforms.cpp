@@ -28,22 +28,22 @@
 
 using namespace std;
 
-uint32_t obfuscator::get_added_size() {
+uint32_t Ent8Engine::emitted_code_bytes() {
     return total_size_used;
 }
 
-vector<obfuscator::instruction_t> obfuscator::disassemble_blob(const uint8_t* buf, uint32_t len) {
-    vector<instruction_t> out;
+vector<Ent8Engine::CodeInsn> Ent8Engine::disassemble_blob(const uint8_t* buf, uint32_t len) {
+    vector<CodeInsn> out;
     if (len == 0)
         return out;
     out.reserve(len / 3u + 4u);
     uint32_t off = 0;
     DecodedInsn* z = alloc_decoded();
-    while (off < len && obfuscator::fast_decode(buf + off, len - off, (uint64_t)(buf + off), *z)) {
-        instruction_t ins;
+    while (off < len && Ent8Engine::fast_decode(buf + off, len - off, (uint64_t)(buf + off), *z)) {
+        CodeInsn ins;
         ins.load_owned(-1, z, (uint64_t)(buf + off));
         out.push_back(move(ins));
-        off += out.back().zyinstr->info.length;
+        off += out.back().decoded->info.length;
         if (off < len)
             z = alloc_decoded();
     }
@@ -56,24 +56,24 @@ static bool is_branch_or_call(ZydisDecodedInstruction instr) {
            m == ZYDIS_MNEMONIC_JMP || m == ZYDIS_MNEMONIC_CALL;
 }
 
-void obfuscator::instruction_t::parse_reloc_field() {
-    if (!zyinstr || !(zyinstr->info.attributes & ZYDIS_ATTRIB_IS_RELATIVE)) {
-        has_relative = false;
+void Ent8Engine::CodeInsn::parse_reloc_field() {
+    if (!decoded || !(decoded->info.attributes & ZYDIS_ATTRIB_IS_RELATIVE)) {
+        has_reloc = false;
         relative.offset = 0;
         relative.size = 0;
         return;
     }
-    has_relative = true;
-    isjmpcall = is_branch_or_call(zyinstr->info);
+    has_reloc = true;
+    is_ctrl_xfer = is_branch_or_call(decoded->info);
     ZydisInstructionSegments segs{};
-    ZydisGetInstructionSegments(&zyinstr->info, &segs);
-    for (uint8_t o = 0; o < zyinstr->info.operand_count; ++o) {
-        const auto& op = zyinstr->operands[o];
+    ZydisGetInstructionSegments(&decoded->info, &segs);
+    for (uint8_t o = 0; o < decoded->info.operand_count; ++o) {
+        const auto& op = decoded->operands[o];
         if (op.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && op.imm.is_relative) {
             for (uint8_t s = 0; s < segs.count; ++s) {
                 if (segs.segments[s].type == ZYDIS_INSTR_SEGMENT_IMMEDIATE) {
-                    relative.offset = zyinstr->info.raw.imm->offset;
-                    relative.size = zyinstr->info.raw.imm->size;
+                    relative.offset = decoded->info.raw.imm->offset;
+                    relative.size = decoded->info.raw.imm->size;
                     return;
                 }
             }
@@ -81,8 +81,8 @@ void obfuscator::instruction_t::parse_reloc_field() {
         if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base == ZYDIS_REGISTER_RIP) {
             for (uint8_t s = 0; s < segs.count; ++s) {
                 if (segs.segments[s].type == ZYDIS_INSTR_SEGMENT_DISPLACEMENT) {
-                    relative.offset = zyinstr->info.raw.disp.offset;
-                    relative.size = zyinstr->info.raw.disp.size;
+                    relative.offset = decoded->info.raw.disp.offset;
+                    relative.size = decoded->info.raw.disp.size;
                     return;
                 }
             }
@@ -90,61 +90,61 @@ void obfuscator::instruction_t::parse_reloc_field() {
     }
 }
 
-void obfuscator::instruction_t::load(int fid, const vector<uint8_t>& data) {
+void Ent8Engine::CodeInsn::load(int fid, const vector<uint8_t>& data) {
     load(fid, data.data(), data.size());
 }
 
-void obfuscator::instruction_t::load(int fid, initializer_list<uint8_t> data) {
+void Ent8Engine::CodeInsn::load(int fid, initializer_list<uint8_t> data) {
     load(fid, data.begin(), data.size());
 }
 
-void obfuscator::instruction_t::load(int fid, const uint8_t* ptr, size_t len) {
-    inst_id = alloc_inst_id();
-    func_id = fid;
-    raw_bytes.assign(ptr, len);
-    if (!zyinstr)
-        zyinstr = alloc_decoded();
-    obfuscator::fast_decode(raw_bytes.data(), raw_bytes.size(), (uint64_t)raw_bytes.data(), *zyinstr);
+void Ent8Engine::CodeInsn::load(int fid, const uint8_t* ptr, size_t len) {
+    op_id = alloc_op_id();
+    unit_id = fid;
+    bytes.assign(ptr, len);
+    if (!decoded)
+        decoded = alloc_decoded();
+    Ent8Engine::fast_decode(bytes.data(), bytes.size(), (uint64_t)bytes.data(), *decoded);
     parse_reloc_field();
 }
 
-void obfuscator::instruction_t::load(int fid, const DecodedInsn& z, uint64_t va) {
-    inst_id = alloc_inst_id();
-    func_id = fid;
-    if (!zyinstr)
-        zyinstr = alloc_decoded();
-    *zyinstr = z;
-    raw_bytes.resize(zyinstr->info.length);
-    memcpy(raw_bytes.data(), (const void*)va, zyinstr->info.length);
+void Ent8Engine::CodeInsn::load(int fid, const DecodedInsn& z, uint64_t va) {
+    op_id = alloc_op_id();
+    unit_id = fid;
+    if (!decoded)
+        decoded = alloc_decoded();
+    *decoded = z;
+    bytes.resize(decoded->info.length);
+    memcpy(bytes.data(), (const void*)va, decoded->info.length);
     parse_reloc_field();
 }
 
-void obfuscator::instruction_t::load_owned(int fid, DecodedInsn* z, uint64_t va) {
-    inst_id = alloc_inst_id();
-    func_id = fid;
-    zyinstr = z;
-    raw_bytes.resize(zyinstr->info.length);
-    memcpy(raw_bytes.data(), (const void*)va, zyinstr->info.length);
+void Ent8Engine::CodeInsn::load_owned(int fid, DecodedInsn* z, uint64_t va) {
+    op_id = alloc_op_id();
+    unit_id = fid;
+    decoded = z;
+    bytes.resize(decoded->info.length);
+    memcpy(bytes.data(), (const void*)va, decoded->info.length);
     parse_reloc_field();
 }
 
-void obfuscator::instruction_t::reload() {
-    if (!zyinstr)
-        zyinstr = alloc_decoded();
-    obfuscator::fast_decode(raw_bytes.data(), raw_bytes.size(), (uint64_t)raw_bytes.data(), *zyinstr);
+void Ent8Engine::CodeInsn::redecode() {
+    if (!decoded)
+        decoded = alloc_decoded();
+    Ent8Engine::fast_decode(bytes.data(), bytes.size(), (uint64_t)bytes.data(), *decoded);
     parse_reloc_field();
 }
 
-bool obfuscator::transform_to_cmov(vector<obfuscator::function_t>::iterator& func_iter,
-                                   vector<obfuscator::instruction_t>::iterator& instr_iter) {
-    auto mn = instr_iter->zyinstr->info.mnemonic;
-    if (mn == ZYDIS_MNEMONIC_RET || mn == ZYDIS_MNEMONIC_CALL || mn == ZYDIS_MNEMONIC_JMP || instr_iter->isjmpcall)
+bool Ent8Engine::transform_to_cmov(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                   vector<Ent8Engine::CodeInsn>::iterator& instr_iter) {
+    auto mn = instr_iter->decoded->info.mnemonic;
+    if (mn == ZYDIS_MNEMONIC_RET || mn == ZYDIS_MNEMONIC_CALL || mn == ZYDIS_MNEMONIC_JMP || instr_iter->is_ctrl_xfer)
         return false;
     if (!OBF_GATE(10))
         return false;
     bool instr_uses_r11 = false;
-    for (uint32_t i = 0; i < instr_iter->zyinstr->info.operand_count; ++i) {
-        auto& op = instr_iter->zyinstr->operands[i];
+    for (uint32_t i = 0; i < instr_iter->decoded->info.operand_count; ++i) {
+        auto& op = instr_iter->decoded->operands[i];
         if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
             auto big = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, op.reg.value);
             if (big == ZYDIS_REGISTER_R11)
@@ -200,8 +200,8 @@ bool obfuscator::transform_to_cmov(vector<obfuscator::function_t>::iterator& fun
     return true;
 }
 
-bool obfuscator::insert_fake_induction(vector<obfuscator::function_t>::iterator& func_iter,
-                                       vector<obfuscator::instruction_t>::iterator& instr_iter, const InstrInfo& info) {
+bool Ent8Engine::insert_fake_induction(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                       vector<Ent8Engine::CodeInsn>::iterator& instr_iter, const InstrInfo& info) {
     if (!info.is_loop_body)
         return false;
     auto dead_list = info.dead_in.all64(true);
@@ -251,8 +251,8 @@ bool obfuscator::insert_fake_induction(vector<obfuscator::function_t>::iterator&
     return true;
 }
 
-bool obfuscator::inject_fake_control_dependence(vector<obfuscator::function_t>::iterator& func_iter,
-                                                vector<obfuscator::instruction_t>::iterator& instr_iter,
+bool Ent8Engine::inject_fake_control_dependence(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                                vector<Ent8Engine::CodeInsn>::iterator& instr_iter,
                                                 const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.empty())
@@ -293,8 +293,8 @@ bool obfuscator::inject_fake_control_dependence(vector<obfuscator::function_t>::
     return true;
 }
 
-bool obfuscator::manipulate_register_pressure(vector<obfuscator::function_t>::iterator& func_iter,
-                                              vector<obfuscator::instruction_t>::iterator& instr_iter,
+bool Ent8Engine::manipulate_register_pressure(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                              vector<Ent8Engine::CodeInsn>::iterator& instr_iter,
                                               const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.empty())
@@ -341,20 +341,20 @@ bool obfuscator::manipulate_register_pressure(vector<obfuscator::function_t>::it
     return true;
 }
 
-bool obfuscator::insert_memory_fence(vector<obfuscator::function_t>::iterator& func_iter,
-                                     vector<obfuscator::instruction_t>::iterator& instr_iter) {
+bool Ent8Engine::insert_memory_fence(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                     vector<Ent8Engine::CodeInsn>::iterator& instr_iter) {
     static const uint8_t fence_table[][3] = {{0x0F, 0xAE, 0xF0}, {0x0F, 0xAE, 0xE8}, {0x0F, 0xAE, 0xF8}};
     const size_t count =
         (config_.profile == ProtectionProfile::Max) ? (1u + static_cast<size_t>(ent8_rand32() % 2u)) : 1u;
     int bid = instr_iter->block_id;
-    vector<instruction_t> batch;
+    vector<CodeInsn> batch;
     batch.reserve(count);
     for (size_t i = 0; i < count; ++i) {
         const auto& fb = fence_table[ent8_rand32() % 3u];
-        instruction_t fence_ins;
-        fence_ins.load(func_iter->func_id, fb, 3u);
+        CodeInsn fence_ins;
+        fence_ins.load(func_iter->unit_id, fb, 3u);
         fence_ins.block_id = bid;
-        fence_ins.runtime_address = 0;
+        fence_ins.orig_va = 0;
         batch.push_back(move(fence_ins));
     }
     instr_iter =
@@ -363,9 +363,8 @@ bool obfuscator::insert_memory_fence(vector<obfuscator::function_t>::iterator& f
     return true;
 }
 
-bool obfuscator::inject_fake_dependency(vector<obfuscator::function_t>::iterator& func_iter,
-                                        vector<obfuscator::instruction_t>::iterator& instr_iter,
-                                        const InstrInfo& info) {
+bool Ent8Engine::inject_fake_dependency(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                        vector<Ent8Engine::CodeInsn>::iterator& instr_iter, const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.empty())
         return false;

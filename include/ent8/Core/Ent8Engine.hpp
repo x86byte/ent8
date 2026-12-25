@@ -195,7 +195,7 @@ static inline void emit_poly_frame_restore(x86::Assembler& a, const PolyFrameSta
     }
 }
 
-class obfuscator {
+class Ent8Engine {
   public:
     struct DecodedInsn {
         ZydisDecodedInstruction info{};
@@ -329,56 +329,56 @@ class obfuscator {
         const uint8_t& operator[](size_t i) const noexcept { return data()[i]; }
     };
 
-    struct instruction_t {
-        int inst_id = 0;
-        int func_id = 0;
+    struct CodeInsn {
+        int op_id = 0;
+        int unit_id = 0;
         int block_id = -1;
         bool is_first_instruction = false;
-        SmallBytes raw_bytes;
-        uint64_t runtime_address = 0;
-        uint64_t relocated_address = 0;
-        DecodedInsn* zyinstr = nullptr;
-        bool has_relative = false;
-        bool isjmpcall = false;
+        SmallBytes bytes;
+        uint64_t orig_va = 0;
+        uint64_t mapped_va = 0;
+        DecodedInsn* decoded = nullptr;
+        bool has_reloc = false;
+        bool is_ctrl_xfer = false;
 
         struct {
-            int target_inst_id = -1;
-            int target_func_id = -1;
+            int target_op_id = -1;
+            int target_unit_id = -1;
             uint32_t offset = 0;
             uint32_t size = 0;
         } relative;
 
-        uint64_t location_of_data = 0;
+        uint64_t data_target_va = 0;
         void load(int funcid, const vector<uint8_t>& raw_data);
         void load(int funcid, initializer_list<uint8_t> raw_data);
         void load(int funcid, const uint8_t* ptr, size_t len);
-        void load(int funcid, const DecodedInsn& zyinstruction, uint64_t runtime_address);
-        void load_owned(int funcid, DecodedInsn* zyinstruction, uint64_t runtime_address);
-        void reload();
+        void load(int funcid, const DecodedInsn& zyinstruction, uint64_t orig_va);
+        void load_owned(int funcid, DecodedInsn* zyinstruction, uint64_t orig_va);
+        void redecode();
         void parse_reloc_field();
 
-        bool operator==(const instruction_t& other) const {
-            return inst_id == other.inst_id && func_id == other.func_id && runtime_address == other.runtime_address;
+        bool operator==(const CodeInsn& other) const {
+            return op_id == other.op_id && unit_id == other.unit_id && orig_va == other.orig_va;
         }
     };
 
     struct pre_insn_t {
         uint32_t off_in_fn;
-        int32_t inst_id;
+        int32_t op_id;
 
         union {
-            uint64_t location_of_data; // valid when (flags & 8u) == 0
+            uint64_t data_target_va; // valid when (flags & 8u) == 0
 
             struct {
-                int32_t target_func_id;
-                int32_t target_inst_id;
+                int32_t target_unit_id;
+                int32_t target_op_id;
             } tgt; // valid when (flags & 8u) != 0
         };
 
         uint8_t len;
         uint8_t rel_off;
         uint8_t rel_size;
-        uint8_t flags; // bit0=is_first, bit1=has_relative, bit2=isjmpcall, bit3=has_target_id
+        uint8_t flags; // bit0=is_first, bit1=has_reloc, bit2=is_ctrl_xfer, bit3=has_target_id
     };
 
     struct compact_reloc_t {
@@ -386,23 +386,23 @@ class obfuscator {
         uint8_t len;
         uint8_t rel_off;
         uint8_t rel_size;
-        uint8_t flags; // bit0=isjmpcall, bit1=intra_resolved, bit2=tgt_is_first, bit3=has_target_id
+        uint8_t flags; // bit0=is_ctrl_xfer, bit1=intra_resolved, bit2=tgt_is_first, bit3=has_target_id
 
         union {
-            uint64_t addr;         // orig_runtime_address (bit0 && !bit3) or location_of_data (!bit0)
+            uint64_t addr;         // orig_runtime_address (bit0 && !bit3) or data_target_va (!bit0)
             uint32_t tgt_byte_off; // bit0 && bit1
 
             struct {
-                int32_t func_id;
-                int32_t inst_id;
+                int32_t unit_id;
+                int32_t op_id;
             } ext; // bit0 && !bit1 && bit3
         };
     };
 
-    struct function_t {
-        int func_id = 0;
+    struct CodeUnit {
+        int unit_id = 0;
         string name;
-        vector<instruction_t> instructions;
+        vector<CodeInsn> instructions;
         vector<pre_insn_t> pre_insns;
         vector<uint8_t> compacted_code;
         vector<compact_reloc_t> compacted_relocs;
@@ -412,17 +412,28 @@ class obfuscator {
         uint64_t first_runtime_va = 0;
         int32_t first_inst_id = -1;
         uint64_t reloc_base_va = 0;
-        function_t() = default;
+        CodeUnit() = default;
 
-        function_t(int func_id, string name, uint32_t offset, uint32_t size)
-            : func_id(func_id), name(name), offset(offset), size(size) {}
+        CodeUnit(int unit_id, string name, uint32_t offset, uint32_t size)
+            : unit_id(unit_id), name(name), offset(offset), size(size) {}
 
-        bool ctfflattening = true;
-        bool movobf = true;
-        bool mutateobf = true;
-        bool leaobf = true;
-        bool antidisassembly = true;
-        bool has_jumptables = false;
+        static constexpr uint32_t kPassFlatten = 1u << 0;
+        static constexpr uint32_t kPassImmEncode = 1u << 1;
+        static constexpr uint32_t kPassMutate = 1u << 2;
+        static constexpr uint32_t kPassAddrMask = 1u << 3;
+        static constexpr uint32_t kPassAntiDisasm = 1u << 4;
+        static constexpr uint32_t kSkipUnsafe = 1u << 5;
+        uint32_t pass_flags = kPassFlatten | kPassImmEncode | kPassMutate | kPassAddrMask | kPassAntiDisasm;
+
+        bool has_pass(uint32_t flag) const noexcept { return (pass_flags & flag) != 0u; }
+
+        void set_pass(uint32_t flag, bool on) noexcept {
+            if (on)
+                pass_flags |= flag;
+            else
+                pass_flags &= ~flag;
+        }
+
         bool is_virtualized = false;
         bool is_flattened = false;
         bool ends_terminating = false;
@@ -432,13 +443,13 @@ class obfuscator {
 
     struct va_entry_t {
         uint32_t rva;
-        int32_t func_id;
-        int32_t inst_id;
+        int32_t unit_id;
+        int32_t op_id;
         uint8_t is_first;
     };
 
     struct cross_target_t {
-        int32_t func_id;
+        int32_t unit_id;
         uint32_t byte_off;
         bool is_first;
     };
@@ -501,13 +512,15 @@ class obfuscator {
         bool is_rust = false;
     };
 
-    explicit obfuscator(PeFile* pe);
+    explicit Ent8Engine(PeFile* pe);
     void register_function_table(vector<PdbReader::FuncInfo> syms);
     void run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
              bool patch_ep);
     void run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
                  bool patch_ep);
-    uint32_t get_added_size();
+    uint32_t emitted_code_bytes();
+
+    uint32_t packed_code_raw_bytes() const { return packed_code_raw_sz_; }
 
     void set_config(const ProtectionConfig& cfg) { config_ = cfg; }
 
@@ -525,17 +538,17 @@ class obfuscator {
         decrypt_str_bytes(dst, src, len, mode, key0, key1);
     }
 
-    vector<instruction_t> disassemble_blob(const uint8_t* buf, uint32_t len);
-    static int alloc_inst_id();
+    vector<CodeInsn> disassemble_blob(const uint8_t* buf, uint32_t len);
+    static int alloc_op_id();
     static DecodedInsn* alloc_decoded();
     static void reset_decoded_arena();
     static bool fast_decode(const uint8_t* ptr, size_t len, uint64_t va, DecodedInsn& out);
-    static atomic<int> instruction_id;
-    static int function_iterator;
+    static atomic<int> next_op_id_;
+    static int next_unit_id_;
 
   private:
     PeFile* pe;
-    vector<function_t> functions;
+    vector<CodeUnit> functions;
     vector<va_entry_t> va_table;
     vector<int32_t> cross_target_iids;
     vector<pair<int32_t, cross_target_t>> cross_target_offs;
@@ -567,6 +580,7 @@ class obfuscator {
     };
 
     uint32_t total_size_used = 0;
+    uint32_t packed_code_raw_sz_ = 0;
     uint32_t last_enc_strings = 0;
     uint32_t last_lazy_strings = 0;
     uint32_t last_ephemeral_strings = 0;
@@ -626,18 +640,18 @@ class obfuscator {
     void keyed_mix32(uint32_t& h, uint32_t v) const;
     uint32_t seal_domain_mask(uint32_t salt, uint32_t domain) const;
     size_t find_func_idx(int fid) const;
-    static int32_t lookup_fast_slot(const function_t& fn, int iid);
+    static int32_t lookup_fast_slot(const CodeUnit& fn, int iid);
     void set_active_fa(const FuncAnalysis* fa, int fid);
     const FuncAnalysis* get_active_fa(int fid) const;
     asmjit::CodeHolder& acquire_code_holder();
-    void rebuild_fast_lookup(function_t& fn);
-    bool rehydrate_function(function_t& fn);
-    void compact_function(function_t& fn, vector<pair<int, cross_target_t>>& local_cross);
+    void rebuild_fast_lookup(CodeUnit& fn);
+    bool rehydrate_function(CodeUnit& fn);
+    void compact_function(CodeUnit& fn, vector<pair<int, cross_target_t>>& local_cross);
     void inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub);
     void prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_code, uint32_t& textx_consumed,
                               const vector<size_t>& work_indices);
-    bool rewrite_lazy_strings_in_func(vector<function_t>::iterator& func);
-    void rollback_lazy_strings_for_func(const function_t& fn);
+    bool rewrite_lazy_strings_in_func(vector<CodeUnit>::iterator& func);
+    void rollback_lazy_strings_for_func(const CodeUnit& fn);
     void encrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t len, uint8_t mode, uint32_t key0,
                            uint32_t key1) const;
     void decrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t len, uint8_t mode, uint32_t key0,
@@ -645,84 +659,84 @@ class obfuscator {
     void mark_dispatch_tables();
     bool index_reloc_refs();
     void assign_vmoffsets(PIMAGE_SECTION_HEADER sec);
-    bool widen_short_branches(function_t* fn);
+    bool widen_short_branches(CodeUnit* fn);
     bool fixup_all_branches();
     bool patch_vmcode(PIMAGE_SECTION_HEADER sec);
     void emit_trampolines(PIMAGE_SECTION_HEADER sec);
     void emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_pdata);
     void run_semantic_scan();
-    bool flatten_control_flow(vector<function_t>::iterator& func_iter);
-    bool mangle_lea(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool mangle_ff(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool add_junk(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool mangle_mov(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool mangle_add(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool mangle_sub(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool mangle_push(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool mangle_pop(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool mangle_xor(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool mangle_and(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool mangle_or(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool mba_mutate_xor(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-    bool mba_mutate_and(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-    bool mba_mutate_or(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-    bool mba_mutate_add(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-    bool mba_mutate_sub(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-    bool mba_mutate_imul(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins);
-    bool vm_virtualize_sequence(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins,
+    bool flatten_control_flow(vector<CodeUnit>::iterator& func_iter);
+    bool mangle_lea(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool mangle_ff(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool add_junk(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool mangle_mov(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool mangle_add(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool mangle_sub(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool mangle_push(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool mangle_pop(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool mangle_xor(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool mangle_and(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool mangle_or(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool mba_mutate_xor(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins);
+    bool mba_mutate_and(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins);
+    bool mba_mutate_or(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins);
+    bool mba_mutate_add(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins);
+    bool mba_mutate_sub(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins);
+    bool mba_mutate_imul(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins);
+    bool vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& ins,
                                 bool multiblock_only = false);
-    bool vm_virtualize_multiblock(vector<function_t>::iterator& func);
-    bool vm_virtualize_function(vector<function_t>::iterator& func);
-    bool inject_dead_code(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+    bool vm_virtualize_multiblock(vector<CodeUnit>::iterator& func);
+    bool vm_virtualize_function(vector<CodeUnit>::iterator& func);
+    bool inject_dead_code(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& instruction,
                           const InstrInfo& ii);
-    bool obfuscate_loop_instr(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+    bool obfuscate_loop_instr(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& instruction,
                               const InstrInfo& ii);
-    int obfuscate_loop_preheaders(vector<function_t>::iterator& func, const FuncAnalysis& fa, uint64_t buf_base,
+    int obfuscate_loop_preheaders(vector<CodeUnit>::iterator& func, const FuncAnalysis& fa, uint64_t buf_base,
                                   uint64_t fn_va_start, bool is_kernel, bool allow_tamper, int& out_opaque,
                                   int& out_integrity, int& out_anti_patch);
-    bool insert_opaque_predicate(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+    bool insert_opaque_predicate(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& instruction,
                                  const InstrInfo& ii);
-    bool insert_advanced_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+    bool insert_advanced_opaque(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& instruction,
                                 const InstrInfo& ii);
-    bool insert_polynomial_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+    bool insert_polynomial_opaque(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& instruction,
                                   const InstrInfo& ii);
-    bool insert_xor_chain_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+    bool insert_xor_chain_opaque(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& instruction,
                                  const InstrInfo& ii);
-    bool insert_division_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+    bool insert_division_opaque(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& instruction,
                                 const InstrInfo& ii);
-    bool insert_rotate_opaque(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction,
+    bool insert_rotate_opaque(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& instruction,
                               const InstrInfo& ii);
-    bool randomize_register_usage(vector<function_t>::iterator& func_iter, const FuncAnalysis* fa = nullptr);
-    bool shuffle_basic_blocks(vector<function_t>::iterator& func_iter, const FuncAnalysis* fa = nullptr);
-    bool interleave_instructions(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool widen_cf_noise(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction);
-    bool splice_junk(vector<function_t>::iterator& func, vector<instruction_t>::iterator& instruction);
-    bool transform_to_cmov(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool insert_fake_induction(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+    bool randomize_register_usage(vector<CodeUnit>::iterator& func_iter, const FuncAnalysis* fa = nullptr);
+    bool shuffle_basic_blocks(vector<CodeUnit>::iterator& func_iter, const FuncAnalysis* fa = nullptr);
+    bool interleave_instructions(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool widen_cf_noise(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& instruction);
+    bool splice_junk(vector<CodeUnit>::iterator& func, vector<CodeInsn>::iterator& instruction);
+    bool transform_to_cmov(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool insert_fake_induction(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
                                const InstrInfo& ii);
-    bool inject_fake_control_dependence(vector<function_t>::iterator& func_iter,
-                                        vector<instruction_t>::iterator& instr_iter, const InstrInfo& ii);
-    bool manipulate_register_pressure(vector<function_t>::iterator& func_iter,
-                                      vector<instruction_t>::iterator& instr_iter, const InstrInfo& ii);
-    bool insert_memory_fence(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool inject_fake_dependency(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+    bool inject_fake_control_dependence(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
+                                        const InstrInfo& ii);
+    bool manipulate_register_pressure(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
+                                      const InstrInfo& ii);
+    bool insert_memory_fence(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool inject_fake_dependency(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
                                 const InstrInfo& info);
-    bool polymorphic_instruction(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool inject_fake_call_graph(vector<function_t>::iterator& func_iter);
-    bool mangle_neg(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool mangle_incdec(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    bool inject_code_integrity_check(vector<function_t>::iterator& func_iter,
-                                     vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
+    bool polymorphic_instruction(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool inject_fake_call_graph(vector<CodeUnit>::iterator& func_iter);
+    bool mangle_neg(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool mangle_incdec(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    bool inject_code_integrity_check(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
+                                     const InstrInfo& info);
 
-    static bool flags_dead_from(const vector<instruction_t>& instrs, vector<instruction_t>::const_iterator it,
-                                int max_steps = 8, bool allow_call_ret = false, bool same_block = true) {
-        if (it == instrs.end() || !it->zyinstr)
+    static bool flags_dead_from(const vector<CodeInsn>& instrs, vector<CodeInsn>::const_iterator it, int max_steps = 8,
+                                bool allow_call_ret = false, bool same_block = true) {
+        if (it == instrs.end() || !it->decoded)
             return false;
         const int bid = it->block_id;
         for (int steps = 0; it != instrs.end() && steps < max_steps; ++it, ++steps) {
-            if (!it->zyinstr || (same_block && it->block_id != bid))
+            if (!it->decoded || (same_block && it->block_id != bid))
                 return false;
-            const auto m = it->zyinstr->info.mnemonic;
+            const auto m = it->decoded->info.mnemonic;
             if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD ||
                 m == ZYDIS_MNEMONIC_SUB || m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND ||
                 m == ZYDIS_MNEMONIC_OR || (allow_call_ret && (m == ZYDIS_MNEMONIC_CALL || m == ZYDIS_MNEMONIC_RET)))
@@ -736,29 +750,28 @@ class obfuscator {
         return false;
     }
 
-    bool insert_timing_check(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+    bool insert_timing_check(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
                              const InstrInfo& info, bool force = false);
-    bool insert_stack_canary(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+    bool insert_stack_canary(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
                              const InstrInfo& info);
-    bool insert_control_flow_guard(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+    bool insert_control_flow_guard(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
                                    const InstrInfo& info);
-    bool insert_anti_patch_trap(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+    bool insert_anti_patch_trap(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
                                 const InstrInfo& info);
-    bool insert_data_corruption_trap(vector<function_t>::iterator& func_iter,
-                                     vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-    bool insert_dead_code_anti_analysis(vector<function_t>::iterator& func_iter,
-                                        vector<instruction_t>::iterator& instr_iter, const InstrInfo& info,
-                                        bool force = false);
-    bool insert_branch_predictor_poison(vector<function_t>::iterator& func_iter,
-                                        vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
-    bool obfuscate_ff(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+    bool insert_data_corruption_trap(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
+                                     const InstrInfo& info);
+    bool insert_dead_code_anti_analysis(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
+                                        const InstrInfo& info, bool force = false);
+    bool insert_branch_predictor_poison(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
+                                        const InstrInfo& info);
+    bool obfuscate_ff(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
                       bool allow_ret_tramp = true);
-    bool mangle_not(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
-    FuncBlockView build_block_view(int func_id);
-    bool inject_garbage_junk(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+    bool mangle_not(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter);
+    FuncBlockView build_block_view(int unit_id);
+    bool inject_garbage_junk(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
                              const InstrInfo& info);
-    bool inject_register_confusion(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+    bool inject_register_confusion(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
                                    const InstrInfo& info);
-    bool inject_fake_control_flow(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
+    bool inject_fake_control_flow(vector<CodeUnit>::iterator& func_iter, vector<CodeInsn>::iterator& instr_iter,
                                   const InstrInfo& info);
 };

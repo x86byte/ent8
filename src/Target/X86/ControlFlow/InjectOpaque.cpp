@@ -20,26 +20,26 @@
 
 using namespace std;
 
-static void resolve_internal_branches(vector<obfuscator::instruction_t>& jit, int func_id) {
+static void resolve_internal_branches(vector<Ent8Engine::CodeInsn>& jit, int unit_id) {
     vector<uint32_t> offs(jit.size(), 0u);
     uint32_t cur_off = 0u;
     for (size_t i = 0; i < jit.size(); ++i) {
         offs[i] = cur_off;
-        cur_off += jit[i].zyinstr->info.length;
+        cur_off += jit[i].decoded->info.length;
     }
     for (size_t i = 0; i < jit.size(); ++i) {
-        if (!jit[i].isjmpcall || !jit[i].has_relative)
+        if (!jit[i].is_ctrl_xfer || !jit[i].has_reloc)
             continue;
         int64_t rel = 0;
         if (jit[i].relative.size == 8)
-            rel = *(int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
+            rel = *(int8_t*)(&jit[i].bytes[jit[i].relative.offset]);
         else if (jit[i].relative.size == 32)
-            rel = *(int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-        int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr->info.length + rel;
+            rel = *(int32_t*)(&jit[i].bytes[jit[i].relative.offset]);
+        int64_t target_off = (int64_t)offs[i] + jit[i].decoded->info.length + rel;
         for (size_t j = 0; j < jit.size(); ++j) {
             if ((int64_t)offs[j] == target_off) {
-                jit[i].relative.target_func_id = func_id;
-                jit[i].relative.target_inst_id = jit[j].inst_id;
+                jit[i].relative.target_unit_id = unit_id;
+                jit[i].relative.target_op_id = jit[j].op_id;
                 break;
             }
         }
@@ -53,9 +53,8 @@ static uint32_t modinv32_op(uint32_t m) {
     return inv;
 }
 
-bool obfuscator::insert_polynomial_opaque(vector<obfuscator::function_t>::iterator& func,
-                                          vector<obfuscator::instruction_t>::iterator& instruction,
-                                          const InstrInfo& info) {
+bool Ent8Engine::insert_polynomial_opaque(vector<Ent8Engine::CodeUnit>::iterator& func,
+                                          vector<Ent8Engine::CodeInsn>::iterator& instruction, const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.size() < 3)
         return false;
@@ -157,7 +156,7 @@ bool obfuscator::insert_polynomial_opaque(vector<obfuscator::function_t>::iterat
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    resolve_internal_branches(jit, func->func_id);
+    resolve_internal_branches(jit, func->unit_id);
     size_t jsz = jit.size();
     instruction =
         func->instructions.insert(instruction, make_move_iterator(jit.begin()), make_move_iterator(jit.end()));
@@ -165,9 +164,8 @@ bool obfuscator::insert_polynomial_opaque(vector<obfuscator::function_t>::iterat
     return true;
 }
 
-bool obfuscator::insert_xor_chain_opaque(vector<obfuscator::function_t>::iterator& func,
-                                         vector<obfuscator::instruction_t>::iterator& instruction,
-                                         const InstrInfo& info) {
+bool Ent8Engine::insert_xor_chain_opaque(vector<Ent8Engine::CodeUnit>::iterator& func,
+                                         vector<Ent8Engine::CodeInsn>::iterator& instruction, const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.size() < 3)
         return false;
@@ -207,7 +205,7 @@ bool obfuscator::insert_xor_chain_opaque(vector<obfuscator::function_t>::iterato
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    resolve_internal_branches(jit, func->func_id);
+    resolve_internal_branches(jit, func->unit_id);
     size_t jsz = jit.size();
     instruction =
         func->instructions.insert(instruction, make_move_iterator(jit.begin()), make_move_iterator(jit.end()));
@@ -215,9 +213,8 @@ bool obfuscator::insert_xor_chain_opaque(vector<obfuscator::function_t>::iterato
     return true;
 }
 
-bool obfuscator::insert_division_opaque(vector<obfuscator::function_t>::iterator& func,
-                                        vector<obfuscator::instruction_t>::iterator& instruction,
-                                        const InstrInfo& info) {
+bool Ent8Engine::insert_division_opaque(vector<Ent8Engine::CodeUnit>::iterator& func,
+                                        vector<Ent8Engine::CodeInsn>::iterator& instruction, const InstrInfo& info) {
     (void)info;
     // Save RAX, RDX, RCX, and RFLAGS explicitly because x86 IDIV always uses
     // EDX:EAX (or RDX:RAX) implicitly and overwrites both quotient and remainder.
@@ -248,7 +245,7 @@ bool obfuscator::insert_division_opaque(vector<obfuscator::function_t>::iterator
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    resolve_internal_branches(jit, func->func_id);
+    resolve_internal_branches(jit, func->unit_id);
     size_t jsz = jit.size();
     instruction =
         func->instructions.insert(instruction, make_move_iterator(jit.begin()), make_move_iterator(jit.end()));
@@ -256,8 +253,8 @@ bool obfuscator::insert_division_opaque(vector<obfuscator::function_t>::iterator
     return true;
 }
 
-bool obfuscator::insert_rotate_opaque(vector<obfuscator::function_t>::iterator& func,
-                                      vector<obfuscator::instruction_t>::iterator& instruction, const InstrInfo& info) {
+bool Ent8Engine::insert_rotate_opaque(vector<Ent8Engine::CodeUnit>::iterator& func,
+                                      vector<Ent8Engine::CodeInsn>::iterator& instruction, const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.size() < 2)
         return false;
@@ -294,7 +291,7 @@ bool obfuscator::insert_rotate_opaque(vector<obfuscator::function_t>::iterator& 
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    resolve_internal_branches(jit, func->func_id);
+    resolve_internal_branches(jit, func->unit_id);
     size_t jsz = jit.size();
     instruction =
         func->instructions.insert(instruction, make_move_iterator(jit.begin()), make_move_iterator(jit.end()));
@@ -302,9 +299,8 @@ bool obfuscator::insert_rotate_opaque(vector<obfuscator::function_t>::iterator& 
     return true;
 }
 
-bool obfuscator::insert_advanced_opaque(vector<obfuscator::function_t>::iterator& func,
-                                        vector<obfuscator::instruction_t>::iterator& instruction,
-                                        const InstrInfo& info) {
+bool Ent8Engine::insert_advanced_opaque(vector<Ent8Engine::CodeUnit>::iterator& func,
+                                        vector<Ent8Engine::CodeInsn>::iterator& instruction, const InstrInfo& info) {
     int choice = (int)(ent8_rand32() % 4u);
     switch (choice) {
     case 0:
@@ -318,9 +314,8 @@ bool obfuscator::insert_advanced_opaque(vector<obfuscator::function_t>::iterator
     return false;
 }
 
-bool obfuscator::insert_opaque_predicate(vector<obfuscator::function_t>::iterator& func,
-                                         vector<obfuscator::instruction_t>::iterator& instruction,
-                                         const InstrInfo& info) {
+bool Ent8Engine::insert_opaque_predicate(vector<Ent8Engine::CodeUnit>::iterator& func,
+                                         vector<Ent8Engine::CodeInsn>::iterator& instruction, const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.size() < 2)
         return false;
@@ -360,7 +355,7 @@ bool obfuscator::insert_opaque_predicate(vector<obfuscator::function_t>::iterato
     int bid = instruction->block_id;
     for (auto& ji : jit)
         ji.block_id = bid;
-    resolve_internal_branches(jit, func->func_id);
+    resolve_internal_branches(jit, func->unit_id);
     size_t jsz = jit.size();
     instruction =
         func->instructions.insert(instruction, make_move_iterator(jit.begin()), make_move_iterator(jit.end()));

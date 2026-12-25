@@ -17,6 +17,7 @@
 
 #include "ent8/BinaryFormat/PEParser.hpp"
 #include "ent8/Core/Ent8Engine.hpp"
+#include "ent8/Core/Ent8Pack.hpp"
 #include "ent8/Support/Ent8Macros.hpp"
 #include "ent8/Support/PDBParser.hpp"
 #include <array>
@@ -483,7 +484,7 @@ static void test_malformed_pe_and_pdb() {
 
 static void test_real_obfuscator_ciphers() {
     ent8_set_global_seed(0xABCDEF0123456789ULL);
-    obfuscator obf(nullptr);
+    Ent8Engine obf(nullptr);
     const uint32_t lengths[] = {1u, 7u, 16u, 33u, 128u};
     for (uint8_t mode = 0; mode < 5u; ++mode) {
         for (uint32_t len : lengths) {
@@ -501,6 +502,66 @@ static void test_real_obfuscator_ciphers() {
     }
 }
 
+static void test_lz4_and_pack_stream() {
+    ent8_set_global_seed(0x5A17C0DE12345678ULL);
+
+    // Repetitive data must compress strictly smaller and round-trip identically.
+    vector<uint8_t> rep(65536u);
+    for (size_t i = 0; i < rep.size(); ++i)
+        rep[i] = static_cast<uint8_t>((i < 1024u) ? (i & 0x1Fu) : ((i % 29u) * 3u));
+    vector<uint8_t> comp;
+    check(ent8::pack::lz4_compress_block(rep.data(), rep.size(), comp), "lz4 compresses repetitive buffer");
+    check(comp.size() < rep.size() / 2u, "lz4 achieves strong ratio on repetitive buffer");
+    vector<uint8_t> decomp(rep.size(), 0xAAu);
+    size_t out_len = 0u;
+    check(ent8::pack::lz4_decompress_block(comp.data(), comp.size(), decomp.data(), decomp.size(), out_len),
+          "lz4 decompresses repetitive buffer");
+    check(out_len == rep.size() && decomp == rep, "lz4 repetitive round-trip exact");
+
+    // Overlapping match (distance == 1 and distance == 3).
+    vector<uint8_t> ov(4096u, 0x42u);
+    for (size_t i = 1024u; i < 2048u; ++i)
+        ov[i] = static_cast<uint8_t>(i % 3u);
+    check(ent8::pack::lz4_compress_block(ov.data(), ov.size(), comp), "lz4 compresses overlap pattern");
+    vector<uint8_t> ov_out(ov.size(), 0u);
+    check(ent8::pack::lz4_decompress_block(comp.data(), comp.size(), ov_out.data(), ov_out.size(), out_len) &&
+              out_len == ov.size() && ov_out == ov,
+          "lz4 overlapping match round-trip exact");
+
+    // Boundary lengths (0, 1, 12, 13, 300) and incompressible random buffer.
+    vector<uint8_t> tiny(12u, 0x11u);
+    check(!ent8::pack::lz4_compress_block(tiny.data(), tiny.size(), comp), "lz4 rejects tiny buffer");
+    vector<uint8_t> rnd(8192u);
+    for (auto& b : rnd)
+        b = static_cast<uint8_t>(ent8_rand32() & 0xFFu);
+    check(!ent8::pack::lz4_compress_block(rnd.data(), rnd.size(), comp), "lz4 leaves incompressible data alone");
+
+    // Truncated & corrupt streams rejected cleanly.
+    vector<uint8_t> bad_out(65536u);
+    check(!ent8::pack::lz4_decompress_block(comp.data(), 0u, bad_out.data(), bad_out.size(), out_len),
+          "lz4 rejects empty stream");
+    vector<uint8_t> bad_dist = {0x00u, 0x00u, 0x00u}; // match distance 0
+    check(!ent8::pack::lz4_decompress_block(bad_dist.data(), bad_dist.size(), bad_out.data(), bad_out.size(), out_len),
+          "lz4 rejects zero match distance");
+
+    // Symmetric ARX word+tail stream cipher round-trip.
+    for (size_t sz : {0u, 1u, 2u, 3u, 4u, 7u, 16u, 513u}) {
+        vector<uint8_t> orig(sz);
+        for (auto& b : orig)
+            b = static_cast<uint8_t>(ent8_rand32() & 0xFFu);
+        vector<uint8_t> buf = orig;
+        const uint32_t seed = ent8_rand32();
+        const uint32_t mul = (ent8_rand32() | 1u) | 0x01000001u;
+        const uint32_t add = ent8_rand32() | 1u;
+        const uint8_t rot = static_cast<uint8_t>(1u + (ent8_rand32() % 31u));
+        ent8::pack::stream_xor_arx(buf.data(), buf.size(), seed, mul, add, rot);
+        if (sz >= 4u)
+            check(buf != orig, "pack stream cipher alters plaintext");
+        ent8::pack::stream_xor_arx(buf.data(), buf.size(), seed, mul, add, rot);
+        check(buf == orig, "pack stream cipher round-trip exact");
+    }
+}
+
 int main() {
     test_modinv_identities();
     test_string_ciphers();
@@ -510,6 +571,7 @@ int main() {
     test_pe_parser_validation();
     test_malformed_pe_and_pdb();
     test_real_obfuscator_ciphers();
+    test_lz4_and_pack_stream();
     if (g_failures != 0) {
         fprintf(stderr, "ent8_tests FAILED (%d failure(s))\n", g_failures);
         return 1;

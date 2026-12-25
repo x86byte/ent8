@@ -159,7 +159,8 @@ class PeFile {
     PIMAGE_SECTION_HEADER adjacent_section(const string& name, uint32_t size, uint32_t chars,
                                            PIMAGE_SECTION_HEADER sibling);
     static uint32_t align_up(uint32_t val, uint32_t align);
-    void save(const string& out_path, PIMAGE_SECTION_HEADER new_section, uint32_t actual_used);
+    void save(const string& out_path, PIMAGE_SECTION_HEADER new_section, uint32_t actual_used,
+              uint32_t raw_override = 0u);
 
   private:
     string path_;

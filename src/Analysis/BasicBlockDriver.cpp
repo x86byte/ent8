@@ -21,19 +21,19 @@
 
 using namespace std;
 
-FuncBlockView obfuscator::build_block_view(int func_id) {
+FuncBlockView Ent8Engine::build_block_view(int unit_id) {
     FuncBlockView view;
-    const function_t* fn_ptr = nullptr;
-    size_t fidx = find_func_idx(func_id);
+    const CodeUnit* fn_ptr = nullptr;
+    size_t fidx = find_func_idx(unit_id);
     if (fidx < functions.size())
         fn_ptr = &functions[fidx];
-    if (!fn_ptr || fn_ptr->has_jumptables)
+    if (!fn_ptr || fn_ptr->has_pass(CodeUnit::kSkipUnsafe))
         return view;
-    const function_t& fn = *fn_ptr;
+    const CodeUnit& fn = *fn_ptr;
     const int n = (int)fn.instructions.size();
     if (n == 0)
         return view;
-    const FuncAnalysis* fa_ptr = get_active_fa(func_id);
+    const FuncAnalysis* fa_ptr = get_active_fa(unit_id);
     if (!fa_ptr)
         return view;
     const FuncAnalysis& fa = *fa_ptr;
@@ -43,7 +43,7 @@ FuncBlockView obfuscator::build_block_view(int func_id) {
     unordered_map<uint64_t, int> ra_to_slot;
     ra_to_slot.reserve(n);
     for (int s = 0; s < n; ++s)
-        ra_to_slot[fn.instructions[s].runtime_address] = s;
+        ra_to_slot[fn.instructions[s].orig_va] = s;
     vector<pair<uint64_t, int>> sorted_starts;
     sorted_starts.reserve(fa.blocks.size());
     for (const auto& bb : fa.blocks) {

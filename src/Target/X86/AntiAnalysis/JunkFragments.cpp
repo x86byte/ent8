@@ -21,13 +21,13 @@
 
 using namespace std;
 
-static vector<ZydisRegister> get_function_dead_registers(vector<obfuscator::function_t>::iterator& func_iter,
+static vector<ZydisRegister> get_function_dead_registers(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
                                                          bool skip_rsp = true) {
     (void)skip_rsp;
     vector<ZydisRegister> result;
     RegSet used_regs;
     for (auto& instr : func_iter->instructions) {
-        auto& zy = *instr.zyinstr;
+        auto& zy = *instr.decoded;
         for (size_t i = 0; i < zy.info.operand_count; ++i) {
             auto& op = zy.operands[i];
             if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
@@ -70,7 +70,7 @@ static void emit_mix32_eax(x86::Assembler& a, const x86::Gp& reg32, uint32_t pri
 
 static void emit_tamper_fail(x86::Assembler& a, asmjit::Label fail_lbl, const x86::Gp& r_seal, bool is_kernel) {
     a.bind(fail_lbl);
-    a.mov(x86::dword_ptr(r_seal, (int32_t)offsetof(obfuscator::Ent8SealHeader, tamper_cookie)), 0);
+    a.mov(x86::dword_ptr(r_seal, (int32_t)offsetof(Ent8Engine::Ent8SealHeader, tamper_cookie)), 0);
     a.lock().inc(x86::dword_ptr(r_seal, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)));
     if (!is_kernel && (ent8_rand32() % 2u) == 0u) {
         a.mov(x86::ecx, 7);
@@ -89,8 +89,8 @@ static void emit_seal_cookie_check(x86::Assembler& a, const x86::Gp& r_seal, asm
     a.jne(fail_lbl);
     a.cmp(x86::dword_ptr(r_seal, (int32_t)(PE_NDATA_STRIKE_OFF - PE_NDATA_SEAL_OFFSET)), 0);
     a.jne(fail_lbl);
-    a.mov(x86::eax, x86::dword_ptr(r_seal, (int32_t)offsetof(obfuscator::Ent8SealHeader, tamper_cookie)));
-    a.xor_(x86::eax, x86::dword_ptr(r_seal, (int32_t)offsetof(obfuscator::Ent8SealHeader, session_salt)));
+    a.mov(x86::eax, x86::dword_ptr(r_seal, (int32_t)offsetof(Ent8Engine::Ent8SealHeader, tamper_cookie)));
+    a.xor_(x86::eax, x86::dword_ptr(r_seal, (int32_t)offsetof(Ent8Engine::Ent8SealHeader, session_salt)));
     a.cmp(x86::eax, (int32_t)cookie_ok);
     a.jne(fail_lbl);
 }
@@ -142,8 +142,8 @@ static void emit_sample_gate(x86::Assembler& a, const x86::Gp& r_seal, asmjit::L
 
 static void emit_stub_len_check(x86::Assembler& a, const x86::Gp& r_seal, asmjit::Label fail_lbl,
                                 uint32_t dom_stub_len) {
-    a.mov(x86::ecx, x86::dword_ptr(r_seal, (int32_t)offsetof(obfuscator::Ent8SealHeader, stub_len)));
-    a.xor_(x86::ecx, x86::dword_ptr(r_seal, (int32_t)offsetof(obfuscator::Ent8SealHeader, session_salt)));
+    a.mov(x86::ecx, x86::dword_ptr(r_seal, (int32_t)offsetof(Ent8Engine::Ent8SealHeader, stub_len)));
+    a.xor_(x86::ecx, x86::dword_ptr(r_seal, (int32_t)offsetof(Ent8Engine::Ent8SealHeader, session_salt)));
     a.xor_(x86::ecx, (int32_t)dom_stub_len);
     a.test(x86::ecx, x86::ecx);
     a.jz(fail_lbl);
@@ -156,9 +156,9 @@ static void emit_tamper_epilogue(x86::Assembler& a, asmjit::Label ok_lbl, const 
     emit_poly_frame_restore(a, pf);
 }
 
-static bool finalize_tamper_jit(obfuscator* self, asmjit::CodeHolder& ch,
-                                vector<obfuscator::function_t>::iterator& func_iter,
-                                vector<obfuscator::instruction_t>::iterator& instr_iter,
+static bool finalize_tamper_jit(Ent8Engine* self, asmjit::CodeHolder& ch,
+                                vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                vector<Ent8Engine::CodeInsn>::iterator& instr_iter,
                                 const vector<pair<uint32_t, uint64_t>>& rip_patches) {
     if (!ch.textSection())
         return false;
@@ -173,28 +173,28 @@ static bool finalize_tamper_jit(obfuscator* self, asmjit::CodeHolder& ch,
     uint32_t cur_off = 0u;
     for (size_t i = 0; i < jit.size(); ++i) {
         offs[i] = cur_off;
-        cur_off += jit[i].zyinstr->info.length;
+        cur_off += jit[i].decoded->info.length;
     }
 
     for (size_t i = 0; i < jit.size(); ++i) {
-        jit[i].runtime_address = 0;
+        jit[i].orig_va = 0;
         for (const auto& rp : rip_patches) {
-            if (offs[i] == rp.first && jit[i].zyinstr->info.mnemonic == ZYDIS_MNEMONIC_LEA && jit[i].has_relative) {
-                jit[i].isjmpcall = false;
-                jit[i].location_of_data = rp.second;
-                jit[i].runtime_address = rp.second;
+            if (offs[i] == rp.first && jit[i].decoded->info.mnemonic == ZYDIS_MNEMONIC_LEA && jit[i].has_reloc) {
+                jit[i].is_ctrl_xfer = false;
+                jit[i].data_target_va = rp.second;
+                jit[i].orig_va = rp.second;
                 break;
             }
         }
-        if (!jit[i].isjmpcall || !jit[i].has_relative)
+        if (!jit[i].is_ctrl_xfer || !jit[i].has_reloc)
             continue;
-        const int64_t rel = (jit[i].relative.size == 8) ? *(const int8_t*)(&jit[i].raw_bytes[jit[i].relative.offset])
-                                                        : *(const int32_t*)(&jit[i].raw_bytes[jit[i].relative.offset]);
-        const int64_t target_off = (int64_t)offs[i] + jit[i].zyinstr->info.length + rel;
+        const int64_t rel = (jit[i].relative.size == 8) ? *(const int8_t*)(&jit[i].bytes[jit[i].relative.offset])
+                                                        : *(const int32_t*)(&jit[i].bytes[jit[i].relative.offset]);
+        const int64_t target_off = (int64_t)offs[i] + jit[i].decoded->info.length + rel;
         for (size_t j = 0; j < jit.size(); ++j) {
             if ((int64_t)offs[j] == target_off) {
-                jit[i].relative.target_func_id = func_iter->func_id;
-                jit[i].relative.target_inst_id = jit[j].inst_id;
+                jit[i].relative.target_unit_id = func_iter->unit_id;
+                jit[i].relative.target_op_id = jit[j].op_id;
                 break;
             }
         }
@@ -210,8 +210,8 @@ static bool finalize_tamper_jit(obfuscator* self, asmjit::CodeHolder& ch,
     return true;
 }
 
-bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::iterator& func_iter,
-                                             vector<obfuscator::instruction_t>::iterator& instr_iter,
+bool Ent8Engine::inject_code_integrity_check(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                             vector<Ent8Engine::CodeInsn>::iterator& instr_iter,
                                              const InstrInfo& info) {
     if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
         return false;
@@ -543,8 +543,8 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
     return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
 
-bool obfuscator::insert_timing_check(vector<obfuscator::function_t>::iterator& func_iter,
-                                     vector<obfuscator::instruction_t>::iterator& instr_iter, const InstrInfo& info,
+bool Ent8Engine::insert_timing_check(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                     vector<Ent8Engine::CodeInsn>::iterator& instr_iter, const InstrInfo& info,
                                      bool force) {
     if (!force && (ent8_rand32() % 30u) != 0u)
         return false;
@@ -591,8 +591,8 @@ bool obfuscator::insert_timing_check(vector<obfuscator::function_t>::iterator& f
     return finalize_tamper_jit(this, ch, func_iter, instr_iter, no_rip);
 }
 
-bool obfuscator::insert_stack_canary(vector<obfuscator::function_t>::iterator& func_iter,
-                                     vector<obfuscator::instruction_t>::iterator& instr_iter, const InstrInfo& info) {
+bool Ent8Engine::insert_stack_canary(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                     vector<Ent8Engine::CodeInsn>::iterator& instr_iter, const InstrInfo& info) {
     if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
         return false;
     if (pe->entry_rva() == 0)
@@ -647,9 +647,8 @@ bool obfuscator::insert_stack_canary(vector<obfuscator::function_t>::iterator& f
     return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
 
-bool obfuscator::insert_control_flow_guard(vector<obfuscator::function_t>::iterator& func_iter,
-                                           vector<obfuscator::instruction_t>::iterator& instr_iter,
-                                           const InstrInfo& info) {
+bool Ent8Engine::insert_control_flow_guard(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                           vector<Ent8Engine::CodeInsn>::iterator& instr_iter, const InstrInfo& info) {
     if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
         return false;
     if (pe->entry_rva() == 0)
@@ -718,9 +717,8 @@ bool obfuscator::insert_control_flow_guard(vector<obfuscator::function_t>::itera
     return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
 
-bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator& func_iter,
-                                        vector<obfuscator::instruction_t>::iterator& instr_iter,
-                                        const InstrInfo& info) {
+bool Ent8Engine::insert_anti_patch_trap(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                        vector<Ent8Engine::CodeInsn>::iterator& instr_iter, const InstrInfo& info) {
     if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
         return false;
     if (pe->entry_rva() == 0)
@@ -847,8 +845,8 @@ bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator
     return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
 
-bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::iterator& func_iter,
-                                             vector<obfuscator::instruction_t>::iterator& instr_iter,
+bool Ent8Engine::insert_data_corruption_trap(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                             vector<Ent8Engine::CodeInsn>::iterator& instr_iter,
                                              const InstrInfo& info) {
     if (info.is_loop_body || ndata_seal_rva_ == 0 || !pe || !pe->buffer())
         return false;
@@ -1004,8 +1002,8 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
     return finalize_tamper_jit(this, ch, func_iter, instr_iter, rip_patches);
 }
 
-bool obfuscator::insert_dead_code_anti_analysis(vector<obfuscator::function_t>::iterator& func_iter,
-                                                vector<obfuscator::instruction_t>::iterator& instr_iter,
+bool Ent8Engine::insert_dead_code_anti_analysis(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                                vector<Ent8Engine::CodeInsn>::iterator& instr_iter,
                                                 const InstrInfo& info, bool force) {
     if (!force && (ent8_rand32() % 15u) != 0u)
         return false;
@@ -1060,8 +1058,8 @@ bool obfuscator::insert_dead_code_anti_analysis(vector<obfuscator::function_t>::
     return true;
 }
 
-bool obfuscator::insert_branch_predictor_poison(vector<obfuscator::function_t>::iterator& func_iter,
-                                                vector<obfuscator::instruction_t>::iterator& instr_iter,
+bool Ent8Engine::insert_branch_predictor_poison(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                                vector<Ent8Engine::CodeInsn>::iterator& instr_iter,
                                                 const InstrInfo& info) {
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.empty()) {

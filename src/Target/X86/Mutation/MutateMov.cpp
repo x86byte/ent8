@@ -19,175 +19,161 @@
 
 using namespace std;
 
-bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function,
-                            vector<obfuscator::instruction_t>::iterator& instruction) {
-    if (instruction->zyinstr->operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
-        instruction->zyinstr->operands[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-        auto x86_reg = resolve_reg(instruction->zyinstr->operands[0].reg.value);
-        if (x86_reg.isValid() && x86_reg.id() != x86::rsp.id()) {
-            int bit_of_value = instruction->zyinstr->info.raw.imm->size;
-            auto usingregister = x86_reg;
-            if (bit_of_value == 8 && !usingregister.isGpb())
-                return false;
-            if (bit_of_value == 16 && !usingregister.isGpw())
-                return false;
-            if (bit_of_value == 32 && !usingregister.isGpd())
-                return false;
-            if (bit_of_value == 64 && !usingregister.isGpq())
-                return false;
+namespace {
 
-            const size_t imm_off = instruction->zyinstr->info.raw.imm->offset;
-            uint8_t* imm_ptr = &instruction->raw_bytes.data()[imm_off];
-            const bool keep_flags = !flags_dead_from(function->instructions, next(instruction), 12, true, false);
-            if (keep_flags && config_.profile != ProtectionProfile::Max) {
-                const FuncAnalysis* fa = get_active_fa(function->func_id);
-                if (fa && instruction->block_id >= 0 && (size_t)instruction->block_id < fa->blocks.size() &&
-                    fa->blocks[instruction->block_id].loop_depth > 0)
-                    return false;
-            }
-            auto& ch = acquire_code_holder();
-            asmjit::x86::Assembler a(&ch);
-            PolyFrameState pf;
-            if (keep_flags)
-                pf = emit_poly_frame_save(a, {});
-
-            switch (bit_of_value) {
-            case 8: {
-                uint8_t orig = *imm_ptr;
-                uint8_t c = (uint8_t)(ent8_rand32() % 255u + 1u);
-                uint8_t m = (uint8_t)(ent8_rand32() % 255u + 1u);
-                if (!m)
-                    m = 0x5Du;
-                if ((ent8_rand32() & 1u) == 0u) {
-                    *reinterpret_cast<uint8_t*>(imm_ptr) = static_cast<uint8_t>((uint8_t)(orig + c) ^ m);
-                    a.xor_(usingregister, m);
-                    a.sub(usingregister, c);
-                } else {
-                    uint8_t s = (uint8_t)(1u + (ent8_rand32() % 7u));
-                    uint8_t x = (uint8_t)(orig ^ m);
-                    uint8_t r = (uint8_t)((x >> s) | (x << (8u - s)));
-                    *reinterpret_cast<uint8_t*>(imm_ptr) = static_cast<uint8_t>(r + c);
-                    a.sub(usingregister, c);
-                    a.rol(usingregister, s);
-                    a.xor_(usingregister, m);
-                }
-
-                break;
-            }
-            case 16: {
-                uint16_t orig = *reinterpret_cast<uint16_t*>(imm_ptr);
-                uint16_t c = (uint16_t)(ent8_rand32() & 0xFFFFu);
-                uint16_t m = (uint16_t)(ent8_rand32() & 0xFFFFu);
-                if (!m)
-                    m = 0x4B1Du;
-                if ((ent8_rand32() & 1u) == 0u) {
-                    *reinterpret_cast<uint16_t*>(imm_ptr) = static_cast<uint16_t>((uint16_t)(orig + c) ^ m);
-                    a.xor_(usingregister, m);
-                    a.sub(usingregister, c);
-                } else {
-                    uint8_t s = (uint8_t)(1u + (ent8_rand32() % 15u));
-                    uint16_t x = (uint16_t)(orig ^ m);
-                    uint16_t r = (uint16_t)((x >> s) | (x << (16u - s)));
-                    *reinterpret_cast<uint16_t*>(imm_ptr) = static_cast<uint16_t>(r + c);
-                    a.sub(usingregister, c);
-                    a.rol(usingregister, s);
-                    a.xor_(usingregister, m);
-                }
-
-                break;
-            }
-            case 32: {
-                uint32_t orig = *reinterpret_cast<uint32_t*>(imm_ptr);
-                uint32_t variant = ent8_rand32() % 3u;
-                if (variant == 0u) {
-                    uint32_t c = ent8_rand32();
-                    uint32_t m = ent8_rand32();
-                    if (!m)
-                        m = 0x9E3779B9u;
-                    if (!c)
-                        c = 0x85EBCA6Bu;
-                    *reinterpret_cast<uint32_t*>(imm_ptr) = (uint32_t)((orig + c) ^ m);
-                    a.xor_(usingregister, m);
-                    a.sub(usingregister, c);
-                } else if (variant == 1u) {
-                    uint32_t a_mul = ent8_rand32() | 1u;
-                    if (a_mul == 1u)
-                        a_mul = 0x9E3779B1u;
-                    uint32_t a_inv = 1u;
-                    for (int k = 0; k < 5; ++k)
-                        a_inv *= 2u - a_mul * a_inv;
-                    uint32_t b_add = ent8_rand32() | 1u;
-                    *reinterpret_cast<uint32_t*>(imm_ptr) = (uint32_t)(orig * a_mul + b_add);
-                    a.sub(usingregister, b_add);
-                    a.imul(usingregister.r32(), usingregister.r32(), (int32_t)a_inv);
-                } else {
-                    uint32_t m = ent8_rand32() | 1u;
-                    uint32_t c = ent8_rand32() | 1u;
-                    uint8_t s = (uint8_t)((ent8_rand32() % 31u) + 1u);
-                    uint32_t x = orig ^ m;
-                    uint32_t r = (x >> s) | (x << (32u - s));
-                    *reinterpret_cast<uint32_t*>(imm_ptr) = (uint32_t)(r + c);
-                    a.sub(usingregister, c);
-                    a.rol(usingregister.r32(), s);
-                    a.xor_(usingregister, m);
-                }
-
-                break;
-            }
-            case 64: {
-                int32_t c32 = (int32_t)(ent8_rand32() | 1u);
-                int32_t m32 = (int32_t)ent8_rand32();
-                if (!m32)
-                    m32 = 0x9E3779B9;
-                if (!c32)
-                    c32 = 0x85EBCA6B;
-                int64_t c = c32, m = m32; // sign-extended like `sub/xor r64, imm32`
-                uint64_t orig = *reinterpret_cast<uint64_t*>(imm_ptr);
-                uint32_t variant = ent8_rand32() % 3u;
-                if (variant == 0u) {
-                    *reinterpret_cast<uint64_t*>(imm_ptr) =
-                        (uint64_t)((orig + (uint64_t)(int64_t)c) ^ (uint64_t)(int64_t)m);
-                    a.xor_(usingregister, m);
-                    a.sub(usingregister, c);
-                } else if (variant == 1u) {
-                    *reinterpret_cast<uint64_t*>(imm_ptr) =
-                        (uint64_t)((orig ^ (uint64_t)(int64_t)m) + (uint64_t)(int64_t)c);
-                    a.sub(usingregister, c);
-                    a.xor_(usingregister, m);
-                } else {
-                    uint8_t s = (uint8_t)(1u + (ent8_rand32() % 63u));
-                    uint64_t v = (orig + (uint64_t)(int64_t)c) ^ (uint64_t)(int64_t)m;
-                    *reinterpret_cast<uint64_t*>(imm_ptr) = (v >> s) | (v << (64u - s));
-                    a.rol(usingregister, s);
-                    a.xor_(usingregister, m);
-                    a.sub(usingregister, c);
-                }
-
-                break;
-            }
-            }
-
-            if (keep_flags)
-                emit_poly_frame_restore(a, pf);
-
-            /* Emit the decode stub into pooled asmjit buffer, then decode
-               it into instruction records via Zydis for splicing. */
-            const uint8_t* sb = ch.textSection()->buffer().data();
-            const size_t ssz = ch.textSection()->buffer().size();
-            if (ssz == 0)
-                return false;
-            auto encode_stub = this->disassemble_blob(sb, (uint32_t)ssz);
-            if (encode_stub.empty())
-                return false;
-            int bid = instruction->block_id;
-            for (auto& ji : encode_stub)
-                ji.block_id = bid;
-            size_t esz = encode_stub.size();
-            instruction = function->instructions.insert(instruction + 1, make_move_iterator(encode_stub.begin()),
-                                                        make_move_iterator(encode_stub.end()));
-            instruction = instruction + (ptrdiff_t)esz - 1;
-            return true;
-        }
+    uint32_t invert_odd_u32(uint32_t odd_mul) {
+        uint32_t inv = 1u;
+        for (int step = 0; step < 5; ++step)
+            inv *= 2u - odd_mul * inv;
+        return inv;
     }
-    return false;
+
+    uint64_t ror_bits(uint64_t val, uint8_t shift, uint32_t width) {
+        const uint64_t mask = (width == 64u) ? ~0ULL : ((1ULL << width) - 1ULL);
+        val &= mask;
+        const uint32_t s = shift % width;
+        if (s == 0u)
+            return val;
+        return ((val >> s) | (val << (width - s))) & mask;
+    }
+
+    bool reg_matches_imm_width(const x86::Gp& dst, int imm_bits) {
+        if (imm_bits == 8)
+            return dst.isGpb();
+        if (imm_bits == 16)
+            return dst.isGpw();
+        if (imm_bits == 32)
+            return dst.isGpd();
+        if (imm_bits == 64)
+            return dst.isGpq();
+        return false;
+    }
+
+    uint64_t read_imm_le(const uint8_t* ptr, int width) {
+        uint64_t out = 0;
+        memcpy(&out, ptr, static_cast<size_t>(width / 8));
+        return out;
+    }
+
+    void write_imm_le(uint8_t* ptr, int width, uint64_t val) {
+        memcpy(ptr, &val, static_cast<size_t>(width / 8));
+    }
+
+    void synthesize_imm_decoder(x86::Assembler& emit, const x86::Gp& dst, uint8_t* imm_slot, int width) {
+        const uint64_t plain = read_imm_le(imm_slot, width);
+        const uint64_t mask = (width == 64) ? ~0ULL : ((1ULL << width) - 1ULL);
+        const uint32_t scheme = ent8_rand32() % 4u;
+
+        // 64-bit ALU immediate operands sign-extend imm32 to 64 bits.
+        auto pick_bias_xor = [&](uint64_t& bias_out, uint64_t& key_out, int64_t& bias_imm, int64_t& key_imm) {
+            if (width == 64) {
+                int32_t b32 = static_cast<int32_t>(ent8_rand32() | 1u);
+                int32_t k32 = static_cast<int32_t>(ent8_rand32());
+                if (k32 == 0)
+                    k32 = static_cast<int32_t>(0x9E3779B9u);
+                bias_imm = b32;
+                key_imm = k32;
+                bias_out = static_cast<uint64_t>(bias_imm);
+                key_out = static_cast<uint64_t>(key_imm);
+            } else {
+                uint64_t b = (ent8_rand64() | 1ULL) & mask;
+                uint64_t k = ent8_rand64() & mask;
+                if (k == 0ULL)
+                    k = 0x9E3779B9u & mask;
+                bias_out = b;
+                key_out = k;
+                bias_imm = static_cast<int64_t>(b);
+                key_imm = static_cast<int64_t>(k);
+            }
+        };
+
+        uint64_t bias = 0, key = 0;
+        int64_t bias_imm = 0, key_imm = 0;
+        pick_bias_xor(bias, key, bias_imm, key_imm);
+
+        uint64_t encoded = plain;
+        if (scheme == 0u) {
+            encoded = ((plain + bias) ^ key) & mask;
+            emit.xor_(dst, key_imm);
+            emit.sub(dst, bias_imm);
+        } else if (scheme == 1u) {
+            const uint8_t rot = static_cast<uint8_t>(1u + (ent8_rand32() % static_cast<uint32_t>(width - 1)));
+            encoded = (ror_bits(plain ^ key, rot, static_cast<uint32_t>(width)) + bias) & mask;
+            emit.sub(dst, bias_imm);
+            emit.rol(dst, rot);
+            emit.xor_(dst, key_imm);
+        } else if (scheme == 2u) {
+            encoded = ((~(plain + bias)) ^ key) & mask;
+            emit.xor_(dst, key_imm);
+            emit.not_(dst);
+            emit.sub(dst, bias_imm);
+        } else if (width == 32) {
+            uint32_t mul = ent8_rand32() | 1u;
+            if (mul == 1u)
+                mul = 0x9E3779B1u;
+            const uint32_t inv = invert_odd_u32(mul);
+            const uint32_t add_k = ent8_rand32() | 1u;
+            encoded = static_cast<uint32_t>(static_cast<uint32_t>(plain) * mul + add_k);
+            emit.sub(dst, static_cast<int32_t>(add_k));
+            emit.imul(dst.r32(), dst.r32(), static_cast<int32_t>(inv));
+        } else {
+            encoded = ((plain ^ key) - bias) & mask;
+            emit.add(dst, bias_imm);
+            emit.xor_(dst, key_imm);
+        }
+
+        write_imm_le(imm_slot, width, encoded);
+    }
+
+} // namespace
+
+bool Ent8Engine::mangle_mov(vector<Ent8Engine::CodeUnit>::iterator& unit,
+                            vector<Ent8Engine::CodeInsn>::iterator& insn) {
+    const auto& op0 = insn->decoded->operands[0];
+    const auto& op1 = insn->decoded->operands[1];
+    if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE)
+        return false;
+
+    const x86::Gp target_reg = resolve_reg(op0.reg.value);
+    if (!target_reg.isValid() || target_reg.id() == x86::rsp.id())
+        return false;
+
+    const int imm_width = insn->decoded->info.raw.imm->size;
+    if (!reg_matches_imm_width(target_reg, imm_width))
+        return false;
+
+    const bool preserve_flags = !flags_dead_from(unit->instructions, next(insn), 12, true, false);
+    if (preserve_flags && config_.profile != ProtectionProfile::Max) {
+        const FuncAnalysis* fa = get_active_fa(unit->unit_id);
+        if (fa && insn->block_id >= 0 && static_cast<size_t>(insn->block_id) < fa->blocks.size() &&
+            fa->blocks[insn->block_id].loop_depth > 0)
+            return false;
+    }
+
+    auto& holder = acquire_code_holder();
+    x86::Assembler emit(&holder);
+    PolyFrameState flags_frame;
+    if (preserve_flags)
+        flags_frame = emit_poly_frame_save(emit, {});
+
+    uint8_t* imm_slot = &insn->bytes.data()[insn->decoded->info.raw.imm->offset];
+    synthesize_imm_decoder(emit, target_reg, imm_slot, imm_width);
+
+    if (preserve_flags)
+        emit_poly_frame_restore(emit, flags_frame);
+
+    const auto& text_buf = holder.textSection()->buffer();
+    if (text_buf.empty())
+        return false;
+    auto tail = this->disassemble_blob(text_buf.data(), static_cast<uint32_t>(text_buf.size()));
+    if (tail.empty())
+        return false;
+
+    const int bid = insn->block_id;
+    for (auto& decoded_ins : tail)
+        decoded_ins.block_id = bid;
+    const size_t tail_count = tail.size();
+    insn = unit->instructions.insert(insn + 1, make_move_iterator(tail.begin()), make_move_iterator(tail.end()));
+    insn += static_cast<ptrdiff_t>(tail_count) - 1;
+    return true;
 }

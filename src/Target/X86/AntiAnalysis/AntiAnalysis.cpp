@@ -20,12 +20,12 @@
 
 using namespace std;
 
-static vector<ZydisRegister> get_function_dead_registers(vector<obfuscator::function_t>::iterator& func_iter,
+static vector<ZydisRegister> get_function_dead_registers(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
                                                          bool skip_rsp = true) {
     vector<ZydisRegister> result;
     RegSet used_regs;
     for (auto& instr : func_iter->instructions) {
-        auto& zy = *instr.zyinstr;
+        auto& zy = *instr.decoded;
         for (size_t i = 0; i < zy.info.operand_count; ++i) {
             auto& op = zy.operands[i];
             if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
@@ -61,8 +61,8 @@ static vector<ZydisRegister> get_function_dead_registers(vector<obfuscator::func
     return result;
 }
 
-bool obfuscator::polymorphic_instruction(vector<obfuscator::function_t>::iterator& func_iter,
-                                         vector<obfuscator::instruction_t>::iterator& instr_iter) {
+bool Ent8Engine::polymorphic_instruction(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                         vector<Ent8Engine::CodeInsn>::iterator& instr_iter) {
     static const ZydisRegister regs[] = {ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX, ZYDIS_REGISTER_R8,
                                          ZYDIS_REGISTER_R9,  ZYDIS_REGISTER_R10, ZYDIS_REGISTER_R11};
     int count = 1 + (int)(ent8_rand32() % 2u);
@@ -120,11 +120,11 @@ bool obfuscator::polymorphic_instruction(vector<obfuscator::function_t>::iterato
     return true;
 }
 
-bool obfuscator::inject_garbage_junk(vector<obfuscator::function_t>::iterator& func_iter,
-                                     vector<obfuscator::instruction_t>::iterator& instr_iter, const InstrInfo& info) {
-    if (instr_iter->isjmpcall)
+bool Ent8Engine::inject_garbage_junk(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                     vector<Ent8Engine::CodeInsn>::iterator& instr_iter, const InstrInfo& info) {
+    if (instr_iter->is_ctrl_xfer)
         return false;
-    if (instr_iter->zyinstr->info.mnemonic == ZYDIS_MNEMONIC_RET)
+    if (instr_iter->decoded->info.mnemonic == ZYDIS_MNEMONIC_RET)
         return false;
     static const ZydisRegister safe_regs[] = {ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_R10,
                                               ZYDIS_REGISTER_R11};
@@ -180,11 +180,11 @@ bool obfuscator::inject_garbage_junk(vector<obfuscator::function_t>::iterator& f
     return true;
 }
 
-bool obfuscator::inject_fake_call_graph(vector<obfuscator::function_t>::iterator& func_iter) {
+bool Ent8Engine::inject_fake_call_graph(vector<Ent8Engine::CodeUnit>::iterator& func_iter) {
     auto& instrs = func_iter->instructions;
     if (instrs.size() < 4)
         return false;
-    auto last_m = instrs.back().zyinstr->info.mnemonic;
+    auto last_m = instrs.back().decoded->info.mnemonic;
     if (last_m != ZYDIS_MNEMONIC_RET && last_m != ZYDIS_MNEMONIC_JMP && last_m != ZYDIS_MNEMONIC_UD2 &&
         last_m != ZYDIS_MNEMONIC_INT3)
         return false;
@@ -224,27 +224,26 @@ bool obfuscator::inject_fake_call_graph(vector<obfuscator::function_t>::iterator
     int tail_bid = instrs.back().block_id;
     for (auto& inst : jit) {
         inst.block_id = tail_bid;
-        if (inst.zyinstr->info.mnemonic == ZYDIS_MNEMONIC_CALL) {
-            inst.has_relative = false;
-            inst.isjmpcall = false;
+        if (inst.decoded->info.mnemonic == ZYDIS_MNEMONIC_CALL) {
+            inst.has_reloc = false;
+            inst.is_ctrl_xfer = false;
             int32_t mag = (int32_t)(0x40u + (ent8_rand32() % 0x3FF00u));
             uint32_t rel = (uint32_t)((ent8_rand32() & 1u) ? mag : -mag);
-            inst.raw_bytes[1] = (uint8_t)(rel & 0xFFu);
-            inst.raw_bytes[2] = (uint8_t)((rel >> 8) & 0xFFu);
-            inst.raw_bytes[3] = (uint8_t)((rel >> 16) & 0xFFu);
-            inst.raw_bytes[4] = (uint8_t)((rel >> 24) & 0xFFu);
+            inst.bytes[1] = (uint8_t)(rel & 0xFFu);
+            inst.bytes[2] = (uint8_t)((rel >> 8) & 0xFFu);
+            inst.bytes[3] = (uint8_t)((rel >> 16) & 0xFFu);
+            inst.bytes[4] = (uint8_t)((rel >> 24) & 0xFFu);
         } else {
-            inst.has_relative = false;
-            inst.isjmpcall = false;
+            inst.has_reloc = false;
+            inst.is_ctrl_xfer = false;
         }
     }
     instrs.insert(instrs.end(), make_move_iterator(jit.begin()), make_move_iterator(jit.end()));
     return true;
 }
 
-bool obfuscator::inject_register_confusion(vector<obfuscator::function_t>::iterator& func_iter,
-                                           vector<obfuscator::instruction_t>::iterator& instr_iter,
-                                           const InstrInfo& info) {
+bool Ent8Engine::inject_register_confusion(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                           vector<Ent8Engine::CodeInsn>::iterator& instr_iter, const InstrInfo& info) {
     static const ZydisRegister safe_regs[] = {ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX,
                                               ZYDIS_REGISTER_R8, ZYDIS_REGISTER_R9};
     uint32_t pick0 = ent8_rand32() % 5u;
@@ -284,9 +283,8 @@ bool obfuscator::inject_register_confusion(vector<obfuscator::function_t>::itera
     return true;
 }
 
-bool obfuscator::inject_fake_control_flow(vector<obfuscator::function_t>::iterator& func_iter,
-                                          vector<obfuscator::instruction_t>::iterator& instr_iter,
-                                          const InstrInfo& info) {
+bool Ent8Engine::inject_fake_control_flow(vector<Ent8Engine::CodeUnit>::iterator& func_iter,
+                                          vector<Ent8Engine::CodeInsn>::iterator& instr_iter, const InstrInfo& info) {
     static const ZydisRegister safe_regs[] = {ZYDIS_REGISTER_RAX, ZYDIS_REGISTER_RCX, ZYDIS_REGISTER_RDX,
                                               ZYDIS_REGISTER_R8, ZYDIS_REGISTER_R9};
     uint32_t pick0 = ent8_rand32() % 5u;

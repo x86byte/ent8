@@ -522,7 +522,7 @@ namespace ent8_stub {
     }
 
     StrCipherParams encrypt_rdata_strings(PeFile* pe, uint8_t* buf, PIMAGE_OPTIONAL_HEADER64 opt,
-                                          const vector<obfuscator::str_cand_t>& cached_str_cands, uint32_t max_str_cap,
+                                          const vector<Ent8Engine::str_cand_t>& cached_str_cands, uint32_t max_str_cap,
                                           const vector<pair<uint32_t, uint32_t>>& lazy_str_spans,
                                           vector<EncStrEntry>& enc_strings,
                                           vector<pair<uint32_t, uint32_t>>& ro_restore_ranges) {

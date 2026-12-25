@@ -258,16 +258,15 @@ namespace ent8_vm {
     uint64_t vm_modinv64(uint64_t m);
     void push_u32(vector<uint8_t>& bc, uint32_t v, const VmImmBlind& ib);
     void push_u64(vector<uint8_t>& bc, uint64_t v, const VmImmBlind& ib);
-    bool try_encode_superop(const obfuscator::instruction_t& i0, const obfuscator::instruction_t& i1,
+    bool try_encode_superop(const Ent8Engine::CodeInsn& i0, const Ent8Engine::CodeInsn& i1,
                             const array<uint8_t, VM_OP_COUNT>& op_map, const array<uint8_t, 16>& reg_perm,
                             const VmImmBlind& ib, vector<uint8_t>& bc, array<bool, VM_OP_COUNT>& used_ops);
-    bool encode_vm_insn(const obfuscator::instruction_t& ins, const array<uint8_t, VM_OP_COUNT>& op_map,
+    bool encode_vm_insn(const Ent8Engine::CodeInsn& ins, const array<uint8_t, VM_OP_COUNT>& op_map,
                         const array<uint8_t, 16>& reg_perm, const VmImmBlind& ib, vector<uint8_t>& bc,
                         array<bool, VM_OP_COUNT>& used_ops);
     uint32_t vm_rotl32(uint32_t x, uint8_t r);
     void init_vm_site_keys(VmSite& s, Ent8FastRng& rng);
-    bool encode_vm_slice(const vector<obfuscator::instruction_t>& insns, size_t lo, size_t hi, VmSite& s,
-                         Ent8FastRng& rng);
+    bool encode_vm_slice(const vector<Ent8Engine::CodeInsn>& insns, size_t lo, size_t hi, VmSite& s, Ent8FastRng& rng);
     void finalize_vm_site(VmSite& s, Ent8FastRng& rng);
     vector<uint8_t> make_vm_desync_gadget(Ent8FastRng& rng, bool unreachable_sp);
     void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, bool anti_dbg, x86::Assembler& a,

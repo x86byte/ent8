@@ -44,7 +44,7 @@
 using namespace std;
 using namespace ent8_x86;
 
-void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
+void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SECTION_HEADER sec_stub,
                          bool patch_ep) {
     auto* opt = pe->opt_hdr32();
     uint8_t* buf = pe->buffer()->data();
@@ -110,7 +110,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     const uint32_t ep_rva_x86 = pe->entry_rva();
     const bool ep_in_text_x86 = (ep_rva_x86 >= txt_start && ep_rva_x86 < txt_end);
     const uint32_t ep_text_off_x86 = ep_in_text_x86 ? (ep_rva_x86 - txt_start) : 0u;
-    auto is_fn_filtered_out = [&](const function_t& fn) -> bool {
+    auto is_fn_filtered_out = [&](const CodeUnit& fn) -> bool {
         const bool is_ep = ep_in_text_x86 && fn.offset <= ep_text_off_x86 && ep_text_off_x86 < (fn.offset + fn.size);
         if (is_ep)
             return false;

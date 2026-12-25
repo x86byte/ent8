@@ -16,7 +16,7 @@
  */
 
 #include "ent8/Core/Ent8Engine.hpp"
-#include "ent8/Core/OepVm.hpp"
+#include "ent8/Core/OEPVM.hpp"
 #include "ent8/Support/Ent8Macros.hpp"
 #include <algorithm>
 #include <cstring>

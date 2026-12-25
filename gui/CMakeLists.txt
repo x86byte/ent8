@@ -17,8 +17,8 @@ set(GUI_SOURCES
     src/MainWindow.cpp
     src/MainWindowInfo.hpp
     src/MainWindowInfo.cpp
-    src/PeInspector.hpp
-    src/PeInspector.cpp
+    src/PEInspector.hpp
+    src/PEInspector.cpp
     src/SplashScreen.hpp
     src/SplashScreen.cpp
     resources/ent8.qrc

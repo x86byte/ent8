@@ -63,7 +63,7 @@ set(SOURCES
     src/Target/Common/ControlFlow/BlockShuffle.cpp
     src/Target/Common/ControlFlow/CtrlFlatten.cpp
     src/Target/X86/X86Backend.cpp
-    src/Target/X86/X86Vm.cpp
+    src/Target/X86/X86VM.cpp
     src/Target/X86/AntiAnalysis/AntiAnalysis.cpp
     src/Target/X86/AntiAnalysis/AntiDisasm.cpp
     src/Target/X86/AntiAnalysis/AntiLinear.cpp
@@ -144,8 +144,8 @@ else()
             gui/src/MainWindow.cpp
             gui/src/MainWindowInfo.hpp
             gui/src/MainWindowInfo.cpp
-            gui/src/PeInspector.hpp
-            gui/src/PeInspector.cpp
+            gui/src/PEInspector.hpp
+            gui/src/PEInspector.cpp
             gui/src/SplashScreen.hpp
             gui/src/SplashScreen.cpp
             gui/resources/ent8.qrc

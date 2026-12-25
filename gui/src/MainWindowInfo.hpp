@@ -17,7 +17,7 @@
 
 #pragma once
 
-#include "PeInspector.hpp"
+#include "PEInspector.hpp"
 #include <QColor>
 #include <QString>
 #include <vector>

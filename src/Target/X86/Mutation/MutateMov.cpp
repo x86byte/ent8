@@ -19,25 +19,6 @@
 
 using namespace std;
 
-static bool mov_flags_may_be_live(const vector<obfuscator::instruction_t>& instrs,
-                                  vector<obfuscator::instruction_t>::const_iterator it) {
-    ++it;
-    for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
-        auto m = it->zyinstr->info.mnemonic;
-        if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
-            m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND || m == ZYDIS_MNEMONIC_OR || m == ZYDIS_MNEMONIC_CALL ||
-            m == ZYDIS_MNEMONIC_RET)
-            return false;
-        if (m == ZYDIS_MNEMONIC_NOP || m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVZX ||
-            m == ZYDIS_MNEMONIC_MOVSX || m == ZYDIS_MNEMONIC_MOVSXD || m == ZYDIS_MNEMONIC_LEA ||
-            m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
-            continue;
-        return true;
-    }
-
-    return true;
-}
-
 bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function,
                             vector<obfuscator::instruction_t>::iterator& instruction) {
     if (instruction->zyinstr->operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -57,7 +38,7 @@ bool obfuscator::mangle_mov(vector<obfuscator::function_t>::iterator& function,
 
             const size_t imm_off = instruction->zyinstr->info.raw.imm->offset;
             uint8_t* imm_ptr = &instruction->raw_bytes.data()[imm_off];
-            const bool keep_flags = mov_flags_may_be_live(function->instructions, instruction);
+            const bool keep_flags = !flags_dead_from(function->instructions, next(instruction), 12, true, false);
             if (keep_flags && config_.profile != ProtectionProfile::Max) {
                 const FuncAnalysis* fa = get_active_fa(function->func_id);
                 if (fa && instruction->block_id >= 0 && (size_t)instruction->block_id < fa->blocks.size() &&

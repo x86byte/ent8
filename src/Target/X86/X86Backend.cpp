@@ -305,15 +305,31 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         }
     }
 
+    // Hoist reusable asmjit CodeHolder and per-function scratch maps outside the function loop.
+    asmjit::Environment x86_env(asmjit::Arch::kX86);
+    asmjit::CodeHolder x86_ch;
+    auto reset_x86_ch = [&]() -> asmjit::CodeHolder& {
+        x86_ch.reset(asmjit::ResetPolicy::kSoft);
+        x86_ch.init(x86_env);
+        return x86_ch;
+    };
+    unordered_set<int32_t> br_targets;
+    unordered_map<int32_t, size_t> id_to_idx;
+    vector<bool> in_loop;
+    unordered_set<size_t> loop_preheaders;
+    vector<X86Insn> out_insns;
+    unordered_map<int32_t, uint32_t> id_to_off;
+    const bool do_loops = !config_.skip_hot_loops && config_.profile != ProtectionProfile::Light;
+    const bool max_loops = (config_.profile == ProtectionProfile::Max);
+
     for (size_t fi = 0; fi < xfuncs.size(); ++fi) {
         auto& xf = xfuncs[fi];
         if (xf.skip || xf.insns.empty())
             continue;
 
         // Collect internal branch targets so we never split a target instruction mid-sequence.
-        unordered_set<int32_t> br_targets;
-        unordered_map<int32_t, size_t> id_to_idx;
-        id_to_idx.reserve(xf.insns.size());
+        br_targets.clear();
+        id_to_idx.clear();
         for (size_t idx = 0; idx < xf.insns.size(); ++idx) {
             const auto& xi = xf.insns[idx];
             if (xi.id != -1)
@@ -323,10 +339,8 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         }
 
         // Detect back-edge loops for tiered flag-safe loop noise and O(1) preheader hoisting.
-        const bool do_loops = !config_.skip_hot_loops && config_.profile != ProtectionProfile::Light;
-        const bool max_loops = (config_.profile == ProtectionProfile::Max);
-        vector<bool> in_loop(xf.insns.size(), false);
-        unordered_set<size_t> loop_preheaders;
+        in_loop.assign(xf.insns.size(), false);
+        loop_preheaders.clear();
         if (do_loops) {
             for (size_t idx = 0; idx < xf.insns.size(); ++idx) {
                 const auto& bi = xf.insns[idx];
@@ -346,7 +360,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             }
         }
 
-        vector<X86Insn> out_insns;
+        out_insns.clear();
         out_insns.reserve(xf.insns.size() * 2u);
         size_t vm_sites = 0;
         size_t loop_sites = 0;
@@ -358,9 +372,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
 
             // Hoist one flag/register-neutral check into each loop preheader outside the hot path.
             if (do_loops && !is_tgt && !in_loop[i] && !xi.is_branch && loop_preheaders.count(i) != 0u) {
-                asmjit::Environment env(asmjit::Arch::kX86);
-                asmjit::CodeHolder ch;
-                ch.init(env);
+                auto& ch = reset_x86_ch();
                 asmjit::x86::Assembler a(&ch);
                 asmjit::Label ok_l = a.newLabel();
                 asmjit::Label bad_l = a.newLabel();
@@ -401,9 +413,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 (rng() % (max_loops ? 2u : 3u)) == 0u) {
                 static const int kSafeRegs[7] = {0, 1, 2, 3, 5, 6, 7};
                 const auto r = x86_gp32(kSafeRegs[rng() % 7u]);
-                asmjit::Environment env(asmjit::Arch::kX86);
-                asmjit::CodeHolder ch;
-                ch.init(env);
+                auto& ch = reset_x86_ch();
                 asmjit::x86::Assembler a(&ch);
                 const uint32_t k_add = static_cast<int32_t>(rng() | 1u);
                 const uint32_t pat = rng() % 3u;
@@ -474,9 +484,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
 
             // Flag/register-neutral x86-32 quadratic opaque predicate (hoisted out of loops in Balanced).
             if (!is_tgt && !xi.is_branch && (!in_loop[i] || max_loops) && (rng() % 14u) == 0u) {
-                asmjit::Environment env(asmjit::Arch::kX86);
-                asmjit::CodeHolder ch;
-                ch.init(env);
+                auto& ch = reset_x86_ch();
                 asmjit::x86::Assembler a(&ch);
                 asmjit::Label ok_l = a.newLabel();
                 asmjit::Label bad_l = a.newLabel();
@@ -514,9 +522,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             // Inline post-init x86 anti-debug (PEB.BeingDebugged, NtGlobalFlag, pushfd TF); hoisted in Balanced.
             if (!is_tgt && !xi.is_branch && (!in_loop[i] || max_loops) && pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE &&
                 (rng() % 24u) == 0u) {
-                asmjit::Environment env(asmjit::Arch::kX86);
-                asmjit::CodeHolder ch;
-                ch.init(env);
+                auto& ch = reset_x86_ch();
                 asmjit::x86::Assembler a(&ch);
                 asmjit::Label ok_l = a.newLabel(), bad_l = a.newLabel();
                 asmjit::x86::Mem peb_m = asmjit::x86::dword_ptr(0x30);
@@ -552,9 +558,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                     uint32_t imm = (uint32_t)xi.ops[1].imm.value.u;
                     uint32_t delta = rng() | 1u;
                     uint32_t base_imm = imm - delta;
-                    asmjit::Environment env(asmjit::Arch::kX86);
-                    asmjit::CodeHolder ch;
-                    ch.init(env);
+                    auto& ch = reset_x86_ch();
                     asmjit::x86::Assembler a(&ch);
                     a.mov(x86_gp32(r0), base_imm);
                     a.lea(x86_gp32(r0), asmjit::x86::ptr(x86_gp32(r0), (int32_t)delta));
@@ -591,7 +595,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
 
         // Compute function layout in sec_code.
         uint32_t fn_bytes = 0;
-        unordered_map<int32_t, uint32_t> id_to_off;
+        id_to_off.clear();
         for (auto& oi : out_insns) {
             oi.new_off = fn_bytes;
             if (oi.id != -1)

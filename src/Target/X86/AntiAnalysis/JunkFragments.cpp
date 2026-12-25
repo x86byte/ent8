@@ -99,27 +99,6 @@ static PolyFrameState emit_tamper_prologue(x86::Assembler& a) {
     return emit_poly_frame_save(a, {x86::rax, x86::rcx, x86::rdx, x86::r8, x86::r9, x86::r10, x86::r11});
 }
 
-static bool tamper_flags_dead(const vector<obfuscator::instruction_t>& instrs,
-                              vector<obfuscator::instruction_t>::const_iterator it) {
-    if (it == instrs.end() || !it->zyinstr)
-        return false;
-    const int bid = it->block_id;
-    for (int steps = 0; it != instrs.end() && steps < 8; ++it, ++steps) {
-        if (!it->zyinstr || it->block_id != bid)
-            return false;
-        const auto m = it->zyinstr->info.mnemonic;
-        if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
-            m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND || m == ZYDIS_MNEMONIC_OR)
-            return true;
-        if (m == ZYDIS_MNEMONIC_NOP || m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVZX ||
-            m == ZYDIS_MNEMONIC_MOVSX || m == ZYDIS_MNEMONIC_MOVSXD || m == ZYDIS_MNEMONIC_LEA ||
-            m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
-            continue;
-        return false;
-    }
-    return false;
-}
-
 static PolyFrameState emit_tamper_fast_prologue(x86::Assembler& a, bool save_flags) {
     return emit_poly_frame_save(a, {x86::rax, x86::r10}, save_flags);
 }
@@ -141,8 +120,19 @@ static void emit_tamper_cold_pop(x86::Assembler& a) {
 }
 
 static void emit_sample_gate(x86::Assembler& a, const x86::Gp& r_seal, asmjit::Label run_lbl, asmjit::Label skip_lbl) {
-    a.mov(x86::eax, x86::dword_ptr(r_seal, (int32_t)(PE_NDATA_CHK_CTR_OFF - PE_NDATA_SEAL_OFFSET)));
-    a.inc(x86::dword_ptr(r_seal, (int32_t)(PE_NDATA_CHK_CTR_OFF - PE_NDATA_SEAL_OFFSET)));
+    // Atomic lock xadd strictly for the first 16 startup calls; lock-free steady-state sampling after.
+    asmjit::Label fast_cnt = a.newLabel();
+    asmjit::Label gate_chk = a.newLabel();
+    const int32_t ctr_off = (int32_t)(PE_NDATA_CHK_CTR_OFF - PE_NDATA_SEAL_OFFSET);
+    a.mov(x86::eax, x86::dword_ptr(r_seal, ctr_off));
+    a.cmp(x86::eax, 16);
+    a.jae(fast_cnt);
+    a.mov(x86::eax, 1);
+    a.lock().xadd(x86::dword_ptr(r_seal, ctr_off), x86::eax);
+    a.jmp(gate_chk);
+    a.bind(fast_cnt);
+    a.inc(x86::dword_ptr(r_seal, ctr_off));
+    a.bind(gate_chk);
     a.cmp(x86::eax, 16);
     a.jb(run_lbl);
     a.test(x86::eax, 0x3FF);
@@ -239,7 +229,7 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
     asmjit::Label cold_done = a.newLabel();
     asmjit::Label fail_lbl = a.newLabel();
 
-    PolyFrameState pf = emit_tamper_fast_prologue(a, !tamper_flags_dead(func_iter->instructions, instr_iter));
+    PolyFrameState pf = emit_tamper_fast_prologue(a, !flags_dead_from(func_iter->instructions, instr_iter));
     emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
 
     // Cookie/strike/init check runs on every call using only rax and r10.
@@ -508,15 +498,17 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
 }
 
 bool obfuscator::insert_timing_check(vector<obfuscator::function_t>::iterator& func_iter,
-                                     vector<obfuscator::instruction_t>::iterator& instr_iter, const InstrInfo& info) {
-    if ((ent8_rand32() % 30u) != 0u)
+                                     vector<obfuscator::instruction_t>::iterator& instr_iter, const InstrInfo& info,
+                                     bool force) {
+    if (!force && (ent8_rand32() % 30u) != 0u)
         return false;
     (void)info;
     const bool is_kernel = (pe && pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
-    PolyFrameState pf = emit_poly_frame_save(a, {x86::rax, x86::rcx, x86::rdx});
+    PolyFrameState pf =
+        emit_poly_frame_save(a, {x86::rax, x86::rcx, x86::rdx}, !flags_dead_from(func_iter->instructions, instr_iter));
     if (!is_kernel) {
         x86::Mem peb_m = x86::qword_ptr(0x60);
         peb_m.setSegment(x86::gs);
@@ -699,7 +691,7 @@ bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator
     asmjit::Label cold_done = a.newLabel();
     asmjit::Label fail_lbl = a.newLabel();
 
-    PolyFrameState pf = emit_tamper_fast_prologue(a, !tamper_flags_dead(func_iter->instructions, instr_iter));
+    PolyFrameState pf = emit_tamper_fast_prologue(a, !flags_dead_from(func_iter->instructions, instr_iter));
     emit_lea_rip_patch(a, ch, x86::r10, rip_patches, fb + ndata_seal_rva_);
 
     // Cookie/strike/init check runs on every call using only rax and r10.
@@ -953,8 +945,8 @@ bool obfuscator::insert_data_corruption_trap(vector<obfuscator::function_t>::ite
 
 bool obfuscator::insert_dead_code_anti_analysis(vector<obfuscator::function_t>::iterator& func_iter,
                                                 vector<obfuscator::instruction_t>::iterator& instr_iter,
-                                                const InstrInfo& info) {
-    if ((ent8_rand32() % 15u) != 0u)
+                                                const InstrInfo& info, bool force) {
+    if (!force && (ent8_rand32() % 15u) != 0u)
         return false;
     auto dead_list = info.dead_in.all64(true);
     if (dead_list.empty())
@@ -980,7 +972,8 @@ bool obfuscator::insert_dead_code_anti_analysis(vector<obfuscator::function_t>::
     uint8_t rot = (uint8_t)(ent8_rand32() % 62u + 1u);
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    PolyFrameState pf = emit_poly_frame_save(a, {asmrd1, asmrd2});
+    PolyFrameState pf =
+        emit_poly_frame_save(a, {asmrd1, asmrd2}, !flags_dead_from(func_iter->instructions, instr_iter));
     a.mov(asmrd1, asms);
     a.mov(asmrd2, asms);
     a.add(asmrd1, (int64_t)k1);

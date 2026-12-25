@@ -1321,8 +1321,7 @@ bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func
             }
         }
 
-        asmjit::CodeHolder ch;
-        ch.init(rt.environment());
+        auto& ch = acquire_code_holder();
         asmjit::x86::Assembler a(&ch);
         a.pushfq();
         for (int k = 0; k < 10; ++k)

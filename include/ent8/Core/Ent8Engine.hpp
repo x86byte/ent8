@@ -612,6 +612,7 @@ class obfuscator {
     uint32_t cookie_poison_ = 0;
     uint8_t seal_hash_rot_ = 7;
     bool is_rust = false;
+    vector<uint8_t> fn_hot_;
     static constexpr uint32_t kSealDomStub = 0x11A3u;
     static constexpr uint32_t kSealDomHead = 0x22B7u;
     static constexpr uint32_t kSealDomHdr = 0x33C9u;
@@ -710,8 +711,31 @@ class obfuscator {
     bool mangle_incdec(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter);
     bool inject_code_integrity_check(vector<function_t>::iterator& func_iter,
                                      vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
+
+    static bool flags_dead_from(const vector<instruction_t>& instrs, vector<instruction_t>::const_iterator it,
+                                int max_steps = 8, bool allow_call_ret = false, bool same_block = true) {
+        if (it == instrs.end() || !it->zyinstr)
+            return false;
+        const int bid = it->block_id;
+        for (int steps = 0; it != instrs.end() && steps < max_steps; ++it, ++steps) {
+            if (!it->zyinstr || (same_block && it->block_id != bid))
+                return false;
+            const auto m = it->zyinstr->info.mnemonic;
+            if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD ||
+                m == ZYDIS_MNEMONIC_SUB || m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND ||
+                m == ZYDIS_MNEMONIC_OR || (allow_call_ret && (m == ZYDIS_MNEMONIC_CALL || m == ZYDIS_MNEMONIC_RET)))
+                return true;
+            if (m == ZYDIS_MNEMONIC_NOP || m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVZX ||
+                m == ZYDIS_MNEMONIC_MOVSX || m == ZYDIS_MNEMONIC_MOVSXD || m == ZYDIS_MNEMONIC_LEA ||
+                m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
+                continue;
+            return false;
+        }
+        return false;
+    }
+
     bool insert_timing_check(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
-                             const InstrInfo& info);
+                             const InstrInfo& info, bool force = false);
     bool insert_stack_canary(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
                              const InstrInfo& info);
     bool insert_control_flow_guard(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,
@@ -721,7 +745,8 @@ class obfuscator {
     bool insert_data_corruption_trap(vector<function_t>::iterator& func_iter,
                                      vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
     bool insert_dead_code_anti_analysis(vector<function_t>::iterator& func_iter,
-                                        vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
+                                        vector<instruction_t>::iterator& instr_iter, const InstrInfo& info,
+                                        bool force = false);
     bool insert_branch_predictor_poison(vector<function_t>::iterator& func_iter,
                                         vector<instruction_t>::iterator& instr_iter, const InstrInfo& info);
     bool obfuscate_ff(vector<function_t>::iterator& func_iter, vector<instruction_t>::iterator& instr_iter,

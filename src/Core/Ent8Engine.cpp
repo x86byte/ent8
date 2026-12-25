@@ -1619,7 +1619,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     sec_keys_ = sec_keys;
     sec_code_ = sec_code;
     sec_stub_ = sec_stub;
-    stub_entry_off_ = sec_stub ? ((4u + (ent8_rand32() % 56u)) * 16u) : 0u;
+    stub_entry_off_ = sec_stub ? ((4u + (ent8_rand32() % 40u)) * 16u) : 0u;
     stub_prologue_mode_ = (uint8_t)(ent8_rand32() % 4u);
     stub_prologue_bytes_.clear();
     if (sec_stub) {

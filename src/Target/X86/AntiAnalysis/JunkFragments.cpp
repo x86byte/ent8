@@ -163,7 +163,7 @@ static bool finalize_tamper_jit(obfuscator* self, asmjit::CodeHolder& ch,
     if (!ch.textSection())
         return false;
     const size_t sz = ch.textSection()->buffer().size();
-    if (sz == 0 || sz > 896u)
+    if (sz == 0 || sz > 1408u)
         return false;
     auto jit = self->disassemble_blob(ch.textSection()->buffer().data(), (uint32_t)sz);
     if (jit.empty())
@@ -317,6 +317,13 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
         a.mov(x86::r11, x86::rcx);
         a.shl(x86::r11, 4);
         a.mov(x86::edx, x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows) + 4));
+        a.mov(x86::eax, x86::ecx);
+        a.shl(x86::eax, 2);
+        a.add(x86::eax, (int32_t)(kSealDomWinMeta + 1u));
+        a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.imul(x86::eax, x86::eax, (int32_t)seal_mask_mul_);
+        a.rol(x86::eax, seal_hash_rot_);
+        a.xor_(x86::edx, x86::eax);
         a.cmp(x86::edx, 16);
         a.jb(fail_lbl);
         a.cmp(x86::edx, 16384);
@@ -329,6 +336,13 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
         a.jnz(w_next);
         a.bind(w_small);
         a.mov(x86::r9d, x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows)));
+        a.mov(x86::eax, x86::ecx);
+        a.shl(x86::eax, 2);
+        a.add(x86::eax, (int32_t)kSealDomWinMeta);
+        a.xor_(x86::eax, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+        a.imul(x86::eax, x86::eax, (int32_t)seal_mask_mul_);
+        a.rol(x86::eax, seal_hash_rot_);
+        a.xor_(x86::r9d, x86::eax);
         a.add(x86::r9, x86::r8);
         a.lea(x86::r11, x86::qword_ptr(x86::r9, x86::rdx));
         a.mov(x86::eax, (int32_t)seal_hash_basis_);
@@ -383,9 +397,17 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
         a.jz(cold_done);
         a.cmp(x86::ecx, ENT8_EXT_SEAL_MAX_WINS);
         a.ja(fail_lbl);
+        auto emit_ext_mask = [&](const x86::Gp& dst32, const x86::Gp& idx32, uint32_t field_id) {
+            a.mov(dst32, idx32);
+            a.shl(dst32, 2);
+            a.add(dst32, static_cast<int32_t>(kSealDomWinMeta + 16u * 4u + field_id));
+            a.xor_(dst32, x86::dword_ptr(x86::r10, static_cast<int32_t>(offsetof(Ent8SealHeader, session_salt))));
+            a.imul(dst32, dst32, static_cast<int32_t>(seal_mask_mul_));
+            a.rol(dst32, seal_hash_rot_);
+        };
         a.push(x86::rax); // [rsp] = counter snapshot
         {
-            asmjit::Label f6_go = a.newLabel(), f6_lp = a.newLabel(), f6_next = a.newLabel();
+            asmjit::Label f6_go = a.newLabel(), f6_lp = a.newLabel(), f6_do = a.newLabel(), f6_next = a.newLabel();
             asmjit::Label f6_done = a.newLabel(), f6_skip = a.newLabel(), f6_hash = a.newLabel();
             a.bind(f6_go);
             a.push(x86::rcx); // [rsp] = ext_win_count, [rsp+8] = counter snapshot
@@ -395,15 +417,26 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
             a.jae(f6_done);
             a.mov(x86::r11, x86::rdx);
             a.shl(x86::r11, 4);
-            a.cmp(x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 12), 6);
+            // Deterministically verify flags == 6 (.pdata/.xdata/rebuilt .pdata) and flags == 7 (live .rdata).
+            a.mov(x86::eax, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 12));
+            emit_ext_mask(x86::ecx, x86::edx, 2u);
+            a.xor_(x86::eax, x86::ecx);
+            a.cmp(x86::eax, 6);
+            a.je(f6_do);
+            a.cmp(x86::eax, 7);
             a.jne(f6_next);
+            a.bind(f6_do);
             a.mov(x86::ecx, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 4));
+            emit_ext_mask(x86::eax, x86::edx, 1u);
+            a.xor_(x86::ecx, x86::eax);
             a.cmp(x86::ecx, 16);
             a.jb(fail_lbl);
             a.cmp(x86::ecx, 16384);
             a.ja(f6_next);
             a.push(x86::rdx);
             a.mov(x86::r9d, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8));
+            emit_ext_mask(x86::eax, x86::edx, 0u);
+            a.xor_(x86::r9d, x86::eax);
             a.add(x86::r9, x86::r8);
             a.lea(x86::r11, x86::qword_ptr(x86::r9, x86::rcx));
             a.mov(x86::eax, (int32_t)seal_hash_basis_);
@@ -447,13 +480,23 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
         a.jae(cold_done);
         a.mov(x86::r11, x86::rcx);
         a.shl(x86::r11, 4);
-        a.cmp(x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 12), 5);
+        a.push(x86::rax);
+        a.mov(x86::eax, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 12));
+        emit_ext_mask(x86::edx, x86::ecx, 2u);
+        a.xor_(x86::eax, x86::edx);
+        a.cmp(x86::eax, 5);
         a.je(rot_nxt);
-        a.cmp(x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 12), 6);
+        a.cmp(x86::eax, 6);
         a.je(rot_nxt);
-        a.cmp(x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 4), 16384);
+        a.cmp(x86::eax, 7);
+        a.je(rot_nxt);
+        a.mov(x86::eax, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 4));
+        emit_ext_mask(x86::edx, x86::ecx, 1u);
+        a.xor_(x86::eax, x86::edx);
+        a.cmp(x86::eax, 16384);
         a.jbe(rot_go);
         a.bind(rot_nxt);
+        a.pop(x86::rax);
         a.inc(x86::eax);
         a.inc(x86::ecx);
         a.cmp(x86::ecx, x86::r9d);
@@ -461,10 +504,13 @@ bool obfuscator::inject_code_integrity_check(vector<obfuscator::function_t>::ite
         a.xor_(x86::ecx, x86::ecx);
         a.jmp(rot_lp);
         a.bind(rot_go);
-        a.mov(x86::edx, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8 + 4));
+        a.mov(x86::edx, x86::eax); // edx = unmasked len
+        a.pop(x86::rax);
         a.cmp(x86::edx, 16);
         a.jb(fail_lbl);
         a.mov(x86::r9d, x86::dword_ptr(x86::r10, x86::r11, 0, ext_rel + 8));
+        emit_ext_mask(x86::eax, x86::ecx, 0u);
+        a.xor_(x86::r9d, x86::eax);
         a.add(x86::r9, x86::r8);
         a.lea(x86::r11, x86::qword_ptr(x86::r9, x86::rdx));
         a.mov(x86::eax, (int32_t)seal_hash_basis_);
@@ -752,9 +798,24 @@ bool obfuscator::insert_anti_patch_trap(vector<obfuscator::function_t>::iterator
     a.dec(x86::ecx);
     a.mov(x86::r11, x86::rcx);
     a.shl(x86::r11, 4);
-    a.test(x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows) + 12), 2);
+    a.mov(x86::eax, x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows) + 12));
+    a.mov(x86::edx, x86::ecx);
+    a.shl(x86::edx, 2);
+    a.add(x86::edx, (int32_t)(kSealDomWinMeta + 2u));
+    a.xor_(x86::edx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
+    a.rol(x86::edx, seal_hash_rot_);
+    a.xor_(x86::eax, x86::edx);
+    a.test(x86::eax, 2);
     a.jz(t_next);
     a.mov(x86::r9d, x86::dword_ptr(x86::r10, x86::r11, 0, (int32_t)offsetof(Ent8SealHeader, windows)));
+    a.mov(x86::edx, x86::ecx);
+    a.shl(x86::edx, 2);
+    a.add(x86::edx, (int32_t)kSealDomWinMeta);
+    a.xor_(x86::edx, x86::dword_ptr(x86::r10, (int32_t)offsetof(Ent8SealHeader, session_salt)));
+    a.imul(x86::edx, x86::edx, (int32_t)seal_mask_mul_);
+    a.rol(x86::edx, seal_hash_rot_);
+    a.xor_(x86::r9d, x86::edx);
     a.add(x86::r9, x86::r8);
     asmjit::Label jmp_ok = a.newLabel();
     a.movzx(x86::eax, x86::byte_ptr(x86::r9));

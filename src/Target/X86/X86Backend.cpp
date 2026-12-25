@@ -1076,7 +1076,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             for (uint32_t rva : hl_ptr_targets) {
                 if (enc_strings.size() >= max_caps)
                     break;
-                if (rva < rd_s || rva >= rd_e || !seen.insert(rva).second)
+                if (rva < rd_s || rva >= rd_e || seen.count(rva))
                     continue;
                 uint32_t len = 0;
                 int alpha = 0;
@@ -1106,6 +1106,7 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 }
                 if (clash)
                     continue;
+                seen.insert(rva);
                 chosen.push_back({rva, rva + blen});
                 const uint8_t cmode = (uint8_t)(enc_strings.size() % 5u);
                 const uint32_t k0 = ent8_rand32() | 0x01010101u;

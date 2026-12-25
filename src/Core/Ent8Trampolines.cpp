@@ -94,11 +94,11 @@ void obfuscator::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                                 memcpy(&meta, buf + tbl_rva + ei * stride + 4, min<uint32_t>(extra, 8u));
                             entries.emplace_back(erva, meta);
                         }
+                        const uint64_t buf_base = reinterpret_cast<uint64_t>(buf);
                         for (const auto& fn : functions) {
                             if (fn.has_jumptables || fn.reloc_base_va == 0)
                                 continue;
-                            uint64_t frva = (fn.reloc_base_va >= img_base) ? (fn.reloc_base_va - img_base)
-                                                                           : static_cast<uint64_t>(fn.reloc_base_va);
+                            uint64_t frva = (fn.reloc_base_va >= buf_base) ? (fn.reloc_base_va - buf_base) : 0ULL;
                             if (frva > 0 && frva < bsz)
                                 entries.emplace_back(static_cast<uint32_t>(frva), 0ULL);
                         }

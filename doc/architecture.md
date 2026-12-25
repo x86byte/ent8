@@ -4,7 +4,11 @@ ent8 operates as a multi-stage Bin2Bin Windows PE (x64 and x86) rewriting pipeli
 
 ## Pipeline Stages
 
-https://github.com/user-attachments/assets/19ba902c-07cb-4b6e-a31c-3c2d9025b3e8
+
+https://github.com/user-attachments/assets/e4cdabd9-3464-4b1a-bb50-ba91d8b67093
+
+
+
 
 1. PE parsing (`src/BinaryFormat/PEParser.cpp`): maps headers, sections, imports, load config, TLS, and `.pdata` directories into an image buffer, validates bounds, rejects non-x86/x64 targets, and refuses double-protection.
 2. Function discovery (`src/Support/PDBParser.cpp`): resolves `.text` functions from a matching `.pdb` file when present. Without a `.pdb`, falls back to `.pdata` (`RUNTIME_FUNCTION` plus call-discovered leaves) on x64, or prologue/call-target discovery on x86.

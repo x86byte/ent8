@@ -104,11 +104,37 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     if (!ZYAN_SUCCESS(ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32)))
         throw runtime_error("x86: failed to initialize Zydis 32-bit decoder");
 
+    vector<uint32_t> sorted_hl_targets(hl_ptr_targets.begin(), hl_ptr_targets.end());
+    sort(sorted_hl_targets.begin(), sorted_hl_targets.end());
+
+    const uint32_t ep_rva_x86 = pe->entry_rva();
+    const bool ep_in_text_x86 = (ep_rva_x86 >= txt_start && ep_rva_x86 < txt_end);
+    const uint32_t ep_text_off_x86 = ep_in_text_x86 ? (ep_rva_x86 - txt_start) : 0u;
+    auto is_fn_filtered_out = [&](const function_t& fn) -> bool {
+        const bool is_ep = ep_in_text_x86 && fn.offset <= ep_text_off_x86 && ep_text_off_x86 < (fn.offset + fn.size);
+        if (is_ep)
+            return false;
+        for (const auto& pat : config_.exclude_functions) {
+            if (!pat.empty() && fn.name.find(pat) != string::npos)
+                return true;
+        }
+        if (!config_.include_functions.empty()) {
+            for (const auto& pat : config_.include_functions) {
+                if (!pat.empty() && fn.name.find(pat) != string::npos)
+                    return false;
+            }
+            return true;
+        }
+        return false;
+    };
+
     vector<X86Func> xfuncs;
     xfuncs.reserve(functions.size());
     int next_id = 1;
     for (const auto& f : functions) {
         if (f.size < 5u || (uint64_t)txt_start + f.offset + f.size > txt_end)
+            continue;
+        if (is_fn_filtered_out(f))
             continue;
         X86Func xf{};
         xf.name = f.name;
@@ -117,13 +143,9 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         xf.orig_rva = txt_start + f.offset;
 
         // Disallow moving functions with interior HIGHLOW code pointers (e.g. switch tables).
-        for (uint32_t tgt : hl_ptr_targets) {
-            if (tgt > xf.orig_rva && tgt < xf.orig_rva + xf.size) {
-                xf.skip = true;
-                break;
-            }
-        }
-        if (xf.skip) {
+        auto hl_it = upper_bound(sorted_hl_targets.begin(), sorted_hl_targets.end(), xf.orig_rva);
+        if (hl_it != sorted_hl_targets.end() && *hl_it < xf.orig_rva + xf.size) {
+            xf.skip = true;
             xfuncs.push_back(move(xf));
             continue;
         }
@@ -168,6 +190,11 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                             break;
                         }
                         xi.target_rva = (uint32_t)tgt;
+                        // Self-relative call $+5 (GetPC thunk) breaks if relocated because pushed EIP shifts.
+                        if (mn == ZYDIS_MNEMONIC_CALL && xi.target_rva == xi.orig_rva + xi.info.length) {
+                            xf.skip = true;
+                            break;
+                        }
                         break;
                     }
                 }
@@ -184,6 +211,14 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             xf.insns.push_back(move(xi));
         }
 
+        if (!xf.skip && !xf.insns.empty()) {
+            const auto last_mn = xf.insns.back().info.mnemonic;
+            const bool ends_term = last_mn == ZYDIS_MNEMONIC_RET || last_mn == ZYDIS_MNEMONIC_JMP ||
+                                   last_mn == ZYDIS_MNEMONIC_IRET || last_mn == ZYDIS_MNEMONIC_IRETD ||
+                                   last_mn == ZYDIS_MNEMONIC_UD2 || last_mn == ZYDIS_MNEMONIC_HLT;
+            if (!ends_term)
+                xf.skip = true;
+        }
         if (!xf.skip && !xf.insns.empty()) {
             for (auto& xi : xf.insns) {
                 if (!xi.is_branch)
@@ -203,24 +238,23 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     }
 
     // Disqualify any function whose interior bytes are targeted by another function's branch.
-    unordered_set<uint32_t> all_ext_targets;
+    vector<uint32_t> sorted_ext_targets;
     for (const auto& xf : xfuncs) {
         if (xf.skip)
             continue;
         for (const auto& xi : xf.insns) {
             if (xi.is_branch && !xi.is_internal_branch)
-                all_ext_targets.insert(xi.target_rva);
+                sorted_ext_targets.push_back(xi.target_rva);
         }
     }
+    sort(sorted_ext_targets.begin(), sorted_ext_targets.end());
+    sorted_ext_targets.erase(unique(sorted_ext_targets.begin(), sorted_ext_targets.end()), sorted_ext_targets.end());
     for (auto& xf : xfuncs) {
         if (xf.skip)
             continue;
-        for (uint32_t t : all_ext_targets) {
-            if (t > xf.orig_rva && t < xf.orig_rva + xf.size) {
-                xf.skip = true;
-                break;
-            }
-        }
+        auto et_it = upper_bound(sorted_ext_targets.begin(), sorted_ext_targets.end(), xf.orig_rva);
+        if (et_it != sorted_ext_targets.end() && *et_it < xf.orig_rva + xf.size)
+            xf.skip = true;
     }
 
     // 3. Apply x86-32 obfuscation passes (mutation, opaque predicates, anti-disasm, compact VM).
@@ -763,12 +797,13 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             memcpy(reloc_blob.data() + base, &hdr, sizeof(hdr));
             memcpy(reloc_blob.data() + base + sizeof(hdr), ents.data(), ents.size() * sizeof(uint16_t));
         }
-        if (kRelocOutOff + reloc_blob.size() <= sec_stub->SizeOfRawData &&
-            (uint64_t)sec_stub->VirtualAddress + kRelocOutOff + reloc_blob.size() <= buf_sz) {
-            const uint32_t new_rel_rva = sec_stub->VirtualAddress + kRelocOutOff;
-            memcpy(buf + new_rel_rva, reloc_blob.data(), reloc_blob.size());
-            pe->set_data_dir(IMAGE_DIRECTORY_ENTRY_BASERELOC, new_rel_rva, (uint32_t)reloc_blob.size());
+        if (kRelocOutOff + reloc_blob.size() > sec_stub->SizeOfRawData ||
+            (uint64_t)sec_stub->VirtualAddress + kRelocOutOff + reloc_blob.size() > buf_sz) {
+            throw runtime_error("x86: stub section too small for rebuilt .reloc table");
         }
+        const uint32_t new_rel_rva = sec_stub->VirtualAddress + kRelocOutOff;
+        memcpy(buf + new_rel_rva, reloc_blob.data(), reloc_blob.size());
+        pe->set_data_dir(IMAGE_DIRECTORY_ENTRY_BASERELOC, new_rel_rva, (uint32_t)reloc_blob.size());
     }
 
     // 5. Flatten raw section offsets to match VirtualAddress layout.

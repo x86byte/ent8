@@ -350,8 +350,12 @@ int main(int argc, char* argv[]) {
         log_printf(MSG_INFO "Functions: %zu found (%s)\n\n", functions.size(), pdb.source_label().c_str());
         const uint64_t n_fns64 = functions.size();
         const uint64_t pdata_mul = pe.is_x86() ? 0u : ((pe.type() == PeType::SYS) ? 1u : 2u);
-        const uint64_t raw_rs64 =
-            pe.is_x86() ? 0xC000u : (PE_RSDATA_OVERHEAD + (n_fns64 * pdata_mul + 64u) * PE_RSDATA_ENTRY_SIZE);
+        const uint64_t orig_reloc_sz =
+            pe.is_x86() ? static_cast<uint64_t>(pe.data_dir(IMAGE_DIRECTORY_ENTRY_BASERELOC).Size) : 0u;
+        const uint64_t x86_reloc_headroom = pe.is_x86() ? (orig_reloc_sz * 2u + n_fns64 * 8u + 0x10000u) : 0u;
+        const uint64_t raw_rs64 = pe.is_x86()
+                                      ? (0xC000u + x86_reloc_headroom)
+                                      : (PE_RSDATA_OVERHEAD + (n_fns64 * pdata_mul + 64u) * PE_RSDATA_ENTRY_SIZE);
         const uint32_t rsdata_slack = (1u + (ent8_rand32() % 16u)) * 0x1000u;
         const uint64_t rs_base = min<uint64_t>(max<uint64_t>(raw_rs64, 0xC000u), (1u << 29) - rsdata_slack);
         const uint32_t rsdata_sz = PeFile::align_up(static_cast<uint32_t>(rs_base) + rsdata_slack, 0x1000u);

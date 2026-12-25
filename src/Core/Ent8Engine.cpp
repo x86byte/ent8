@@ -1371,13 +1371,28 @@ void obfuscator::run_semantic_scan() {
         int consts = 0;
     };
 
+    fn_hot_.assign(functions.size(), 0u);
+    vector<pair<uint32_t, size_t>> fn_by_rva;
+    fn_by_rva.reserve(functions.size());
+    for (size_t fi = 0; fi < functions.size(); ++fi)
+        fn_by_rva.emplace_back(sec->VirtualAddress + functions[fi].offset, fi);
+    sort(fn_by_rva.begin(), fn_by_rva.end());
+    auto resolve_fn_rva = [&](uint32_t rva) -> size_t {
+        auto it = lower_bound(fn_by_rva.begin(), fn_by_rva.end(), rva,
+                              [](const pair<uint32_t, size_t>& p, uint32_t v) { return p.first < v; });
+        return (it != fn_by_rva.end() && it->first == rva) ? it->second : SIZE_MAX;
+    };
+    vector<vector<size_t>> cg_edges(functions.size());
+    vector<size_t> hot_q;
+
     vector<FnStat> fn_stats;
     fn_stats.reserve(6);
     auto t_start = chrono::high_resolution_clock::now();
     int n_small_or_jt = 0;
     int n_invalid_cfg = 0;
     int n_bb_large = 0;
-    for (auto& fn : functions) {
+    for (size_t fi = 0; fi < functions.size(); ++fi) {
+        auto& fn = functions[fi];
         if (fn.size > FN_SIZE_SKIP_THRESHOLD) {
             ++n_skip;
             ++n_cfg_large;
@@ -1424,9 +1439,32 @@ void obfuscator::run_semantic_scan() {
         int callees = 0;
         for (const auto& pi : fn.pre_insns) {
             DecodedInsn z{};
-            if (fast_decode_insn(txt_base + fn.offset + pi.off_in_fn, pi.len, base_rva + pi.off_in_fn, z) &&
-                z.info.mnemonic == ZYDIS_MNEMONIC_CALL) {
+            const uint64_t ins_rva = base_rva + pi.off_in_fn;
+            if (!fast_decode_insn(txt_base + fn.offset + pi.off_in_fn, pi.len, ins_rva, z))
+                continue;
+            const auto mn = z.info.mnemonic;
+            const bool is_call = (mn == ZYDIS_MNEMONIC_CALL);
+            if (is_call)
                 ++callees;
+            int64_t trva = -1;
+            if (is_call && z.info.operand_count >= 1 && z.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                z.operands[0].imm.is_relative) {
+                trva = (int64_t)(ins_rva + z.info.length) + z.operands[0].imm.value.s;
+            } else if (mn == ZYDIS_MNEMONIC_LEA && z.info.operand_count >= 2 &&
+                       z.operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                       z.operands[1].mem.base == ZYDIS_REGISTER_RIP) {
+                trva = (int64_t)(ins_rva + z.info.length) + z.operands[1].mem.disp.value;
+            }
+            if (trva > 0 && trva < (int64_t)UINT32_MAX) {
+                const size_t tfi = resolve_fn_rva((uint32_t)trva);
+                if (tfi != SIZE_MAX && tfi != fi && functions[tfi].size <= 4096u) {
+                    cg_edges[fi].push_back(tfi);
+                    const InstrInfo* cii = fa.get(ins_rva);
+                    if (cii && (cii->is_loop_body || cii->loop_depth >= 1) && fn_hot_[tfi] < 2u) {
+                        fn_hot_[tfi] = 2u;
+                        hot_q.push_back(tfi);
+                    }
+                }
             }
         }
         total_callsites += callees;
@@ -1439,6 +1477,94 @@ void obfuscator::run_semantic_scan() {
                 fn_stats.pop_back();
         }
         ++n_ok;
+    }
+    // Also scan skipped/chained functions (e.g. MSVC /LTCG splits) so callers with
+    // has_jumptables still seed direct loop-body callees and callbacks into fn_hot_.
+    if (config_.profile == ProtectionProfile::Balanced && sec) {
+        const size_t txt_vsz = (size_t)sec->Misc.VirtualSize;
+        vector<pair<uint64_t, uint64_t>> raw_loops;
+
+        struct RawEdge {
+            uint64_t ins_rva;
+            size_t tfi;
+        };
+
+        vector<RawEdge> raw_edges;
+        for (size_t fi = 0; fi < functions.size(); ++fi) {
+            const auto& fn = functions[fi];
+            if (!fn.has_jumptables || fn.size < 8u || fn.size > FN_SIZE_SKIP_THRESHOLD || fn.offset >= txt_vsz)
+                continue;
+            const size_t limit = min((size_t)fn.size, txt_vsz - (size_t)fn.offset);
+            const uint64_t base_rva = (uint64_t)sec->VirtualAddress + fn.offset;
+            const uint64_t end_rva = base_rva + limit;
+            raw_loops.clear();
+            raw_edges.clear();
+            size_t off = 0u;
+            while (off < limit) {
+                DecodedInsn z{};
+                const uint64_t ins_rva = base_rva + off;
+                if (!fast_decode_insn(txt_base + fn.offset + off, limit - off, ins_rva, z) || z.info.length == 0u)
+                    break;
+                const auto mn = z.info.mnemonic;
+                const bool is_br = ((mn >= ZYDIS_MNEMONIC_JB && mn <= ZYDIS_MNEMONIC_JZ) || mn == ZYDIS_MNEMONIC_JMP);
+                if (is_br && z.info.operand_count >= 1 && z.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                    z.operands[0].imm.is_relative) {
+                    const int64_t tgt = (int64_t)(ins_rva + z.info.length) + z.operands[0].imm.value.s;
+                    if (tgt >= (int64_t)base_rva && tgt < (int64_t)ins_rva && tgt < (int64_t)end_rva)
+                        raw_loops.emplace_back((uint64_t)tgt, ins_rva);
+                } else if (mn == ZYDIS_MNEMONIC_CALL && z.info.operand_count >= 1 &&
+                           z.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && z.operands[0].imm.is_relative) {
+                    const int64_t trva = (int64_t)(ins_rva + z.info.length) + z.operands[0].imm.value.s;
+                    if (trva > 0 && trva < (int64_t)UINT32_MAX) {
+                        const size_t tfi = resolve_fn_rva((uint32_t)trva);
+                        if (tfi != SIZE_MAX && tfi != fi && functions[tfi].size <= 4096u) {
+                            cg_edges[fi].push_back(tfi);
+                            raw_edges.push_back({ins_rva, tfi});
+                        }
+                    }
+                } else if (mn == ZYDIS_MNEMONIC_LEA && z.info.operand_count >= 2 &&
+                           z.operands[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                           z.operands[1].mem.base == ZYDIS_REGISTER_RIP) {
+                    const int64_t trva = (int64_t)(ins_rva + z.info.length) + z.operands[1].mem.disp.value;
+                    if (trva > 0 && trva < (int64_t)UINT32_MAX) {
+                        const size_t tfi = resolve_fn_rva((uint32_t)trva);
+                        if (tfi != SIZE_MAX && tfi != fi && functions[tfi].size <= 4096u) {
+                            cg_edges[fi].push_back(tfi);
+                            raw_edges.push_back({ins_rva, tfi});
+                        }
+                    }
+                }
+                off += z.info.length;
+            }
+            if (!raw_loops.empty() && !raw_edges.empty()) {
+                for (const auto& re : raw_edges) {
+                    for (const auto& lp : raw_loops) {
+                        if (re.ins_rva >= lp.first && re.ins_rva <= lp.second) {
+                            if (fn_hot_[re.tfi] < 2u) {
+                                fn_hot_[re.tfi] = 2u;
+                                hot_q.push_back(re.tfi);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Propagate loop-callee hotness up to 3 call-graph hops for Balanced stall avoidance.
+    size_t hot_count = hot_q.size();
+    for (int hop = 0; hop < 3 && !hot_q.empty(); ++hop) {
+        vector<size_t> next_q;
+        for (size_t u : hot_q) {
+            for (size_t v : cg_edges[u]) {
+                if (fn_hot_[v] == 0u && functions[v].size <= 4096u) {
+                    fn_hot_[v] = 1u;
+                    ++hot_count;
+                    next_q.push_back(v);
+                }
+            }
+        }
+        hot_q = move(next_q);
     }
     auto t_end = chrono::high_resolution_clock::now();
     double ms = chrono::duration<double, milli>(t_end - t_start).count();
@@ -1459,6 +1585,8 @@ void obfuscator::run_semantic_scan() {
     println("  Crypto constants:       %d", total_consts);
     println("  Crypto functions:       %d", n_crypto);
     println("  Call sites:             %d", total_callsites);
+    if (hot_count > 0u)
+        println("  Hot callees (CG):       %zu", hot_count);
     println("  Total wall time:        %.2f ms\n", ms);
     println("Top 5 largest functions:");
     for (int i = 0; i < min(5, (int)fn_stats.size()); ++i) {
@@ -1669,6 +1797,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
         (sec_code && pe->buffer()) ? (pe->buffer()->data() + sec_code->VirtualAddress) : nullptr;
     prepare_lazy_strings(sec_keys, sec_code, textx_consumed, work_indices);
     approx_consumed.store(textx_consumed, memory_order_relaxed);
+    atomic<int> global_timing{0};
+    atomic<int> global_dead_aa{0};
     mutex commit_mtx;
 
     auto worker_main = [&]() {
@@ -1815,6 +1945,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                 }
 
                 const bool targeted_fn = is_ep_function || is_targeted_vm_fn(func->name);
+                const bool hot_fn = (config_.profile == ProtectionProfile::Balanced) && !targeted_fn &&
+                                    (fi < fn_hot_.size()) && (fn_hot_[fi] > 0u);
                 bool complex_fn =
                     (fa && (int)fa->blocks.size() > 60) || (!targeted_fn && func->instructions.size() > 1500u);
 
@@ -1829,8 +1961,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                 phase = "vm_multiblock";
                 bool did_vm_mb = false;
                 const bool skip_mb_loop = has_loop && (config_.profile != ProtectionProfile::Max) && !targeted_fn;
-                if (func->mutateobf && !budget_light && !complex_fn && !skip_heavy_loop_fn && !skip_mb_loop &&
-                    func->instructions.size() < mb_limit && (targeted_fn || OBF_GATE(3))) {
+                if (func->mutateobf && !budget_light && !hot_fn && !complex_fn && !skip_heavy_loop_fn &&
+                    !skip_mb_loop && func->instructions.size() < mb_limit && (targeted_fn || OBF_GATE(3))) {
                     did_vm_mb = vm_virtualize_multiblock(func);
                     if (did_vm_mb)
                         ++cnt_vm_ops;
@@ -1838,7 +1970,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
 
                 // 1b. Control-flow flattening runs while instruction slots match FuncAnalysis 1:1.
                 phase = "cff";
-                bool allow_cff = !did_vm_mb && func->ctfflattening && !budget_light && !skip_heavy_loop_fn &&
+                bool allow_cff = !did_vm_mb && !hot_fn && func->ctfflattening && !budget_light && !skip_heavy_loop_fn &&
                                  func->instructions.size() < cff_instr_limit &&
                                  (!fa || fa->blocks.size() <= cff_block_limit);
                 if (allow_cff) {
@@ -1877,8 +2009,9 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             if (ep_focus) {
                                 if (insert_opaque_predicate(func, ins, *ii))
                                     ++cnt_opaque;
-                            } else if (complex_fn ? OBF_GATE(18)
-                                                  : OBF_GATE(config_.profile == ProtectionProfile::Max ? 3 : 6)) {
+                            } else if ((complex_fn || hot_fn)
+                                           ? OBF_GATE(hot_fn ? 24 : 18)
+                                           : OBF_GATE(config_.profile == ProtectionProfile::Max ? 3 : 6)) {
                                 if (insert_opaque_predicate(func, ins, *ii))
                                     ++cnt_opaque;
                             }
@@ -1966,7 +2099,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                 ++cnt_poly_inst;
                                 inserted_before = true;
                             }
-                            if (!inserted_before && func->antidisassembly &&
+                            if (!inserted_before && !hot_fn && func->antidisassembly &&
                                 OBF_GATE(config_.profile == ProtectionProfile::Max ? 8 : 48) &&
                                 insert_memory_fence(func, ins)) {
                                 ++cnt_mem_fence;
@@ -2027,6 +2160,21 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                         }
                                     }
                                 }
+                                if (!inserted_before && !is_kernel && !budget_light && !hot_fn &&
+                                    func->antidisassembly && !ii->is_loop_body &&
+                                    global_timing.load(memory_order_relaxed) == 0 &&
+                                    insert_timing_check(func, ins, *ii, true)) {
+                                    ++cnt_timing;
+                                    global_timing.fetch_add(1, memory_order_relaxed);
+                                    inserted_before = true;
+                                }
+                                if (!inserted_before && !is_kernel && !budget_light && !hot_fn && func->mutateobf &&
+                                    !ii->is_loop_body && global_dead_aa.load(memory_order_relaxed) == 0 &&
+                                    insert_dead_code_anti_analysis(func, ins, *ii, true)) {
+                                    ++cnt_dead_aa;
+                                    global_dead_aa.fetch_add(1, memory_order_relaxed);
+                                    inserted_before = true;
+                                }
                                 if (!inserted_before && func->antidisassembly && OBF_GATE(8) &&
                                     inject_garbage_junk(func, ins, *ii)) {
                                     ++cnt_junk;
@@ -2045,9 +2193,10 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                 } else if (allow_tamper && g_int && inject_code_integrity_check(func, ins, *ii)) {
                                     ++cnt_integrity;
                                     inserted_before = true;
-                                } else if (func->antidisassembly && OBF_GATE(22) &&
+                                } else if (!hot_fn && func->antidisassembly && OBF_GATE(22) &&
                                            insert_timing_check(func, ins, *ii)) {
                                     ++cnt_timing;
+                                    global_timing.fetch_add(1, memory_order_relaxed);
                                     inserted_before = true;
                                 } else if (allow_tamper && g_can && insert_stack_canary(func, ins, *ii)) {
                                     ++cnt_canary;
@@ -2075,13 +2224,15 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                 } else if (func->mutateobf && OBF_GATE(22) &&
                                            insert_dead_code_anti_analysis(func, ins, *ii)) {
                                     ++cnt_dead_aa;
+                                    global_dead_aa.fetch_add(1, memory_order_relaxed);
                                     inserted_before = true;
-                                } else if (func->mutateobf &&
+                                } else if (!hot_fn && func->mutateobf &&
                                            OBF_GATE(config_.profile == ProtectionProfile::Max ? 25 : 64) &&
                                            insert_division_opaque(func, ins, *ii)) {
                                     ++cnt_division_opaque;
                                     inserted_before = true;
-                                } else if (func->mutateobf && OBF_GATE(28) && insert_advanced_opaque(func, ins, *ii)) {
+                                } else if (!hot_fn && func->mutateobf && OBF_GATE(28) &&
+                                           insert_advanced_opaque(func, ins, *ii)) {
                                     ++cnt_advanced_opaque;
                                     inserted_before = true;
                                 } else if (func->antidisassembly && OBF_GATE(32) &&
@@ -2097,7 +2248,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             ii && ((config_.profile == ProtectionProfile::Max)
                                        ? (ii->loop_depth == 1 && fn_loop_vm_sites < fn_loop_vm_cap)
                                        : (targeted_fn && ii->loop_depth == 1 && fn_loop_vm_sites < fn_loop_vm_cap));
-                        const bool allow_vm_site = !budget_light && !in_hot_loop && func->mutateobf &&
+                        const bool allow_vm_site = !budget_light && !hot_fn && !in_hot_loop && func->mutateobf &&
                                                    !func->is_virtualized && fn_vm_sites < fn_vm_cap &&
                                                    (!is_loop_ins || allow_vm_in_loop);
                         if (allow_vm_site && OBF_GATE(12)) {

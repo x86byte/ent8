@@ -2302,7 +2302,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.push(x86::rbx);
             a.mov(x86::rbx, x86::rsp);
             a.and_(x86::rsp, -16);
-            a.sub(x86::rsp, 0x48);
+            a.sub(x86::rsp, 0x50);
             a.mov(x86::ecx, (int32_t)h_nt_prot);
             a.call(nt_find);
             a.test(x86::rax, x86::rax);

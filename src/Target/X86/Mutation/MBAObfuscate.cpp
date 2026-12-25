@@ -138,27 +138,6 @@ namespace {
         }
     }
 
-    // Conservative RFLAGS liveness check: returns false ONLY if a subsequent
-    // instruction in the same straight-line block unconditionally overwrites
-    // CF/OF/SF/ZF/PF before any branch, call, or flag-reading instruction.
-    bool flags_may_be_read_after(const vector<obfuscator::instruction_t>& instrs,
-                                 vector<obfuscator::instruction_t>::const_iterator it) {
-        ++it;
-        for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
-            auto m = it->zyinstr->info.mnemonic;
-            if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD ||
-                m == ZYDIS_MNEMONIC_SUB || m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND ||
-                m == ZYDIS_MNEMONIC_OR || m == ZYDIS_MNEMONIC_CALL || m == ZYDIS_MNEMONIC_RET)
-                return false;
-            if (m == ZYDIS_MNEMONIC_NOP || m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVZX ||
-                m == ZYDIS_MNEMONIC_MOVSX || m == ZYDIS_MNEMONIC_MOVSXD || m == ZYDIS_MNEMONIC_LEA ||
-                m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
-                continue;
-            return true;
-        }
-        return true;
-    }
-
     x86::Gp pick_scratch_gp64(const x86::Gp& a, const x86::Gp& b, const x86::Gp& c = x86::rsp) {
         static const x86::Gp pool[] = {x86::r10, x86::r11, x86::r9, x86::r8, x86::rcx, x86::rdx, x86::rax};
         const uint32_t ida = a.id();
@@ -229,7 +208,7 @@ namespace {
 //   v1: x + y = (x | y) + (x & y)
 //   v2: x + y = ((x ^ y) + 2*(x & y) + K) - K
 bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+    if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
         return false;
     x86::Gp x, y;
     bool is64 = false;
@@ -302,7 +281,7 @@ bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instr
 //   v0: x - y = (x ^ y) - 2*(~x & y)
 //   v1: x - y = (x & ~y) - (~x & y)
 bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+    if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
         return false;
     x86::Gp x, y;
     bool is64 = false;
@@ -360,7 +339,7 @@ bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instr
 //   v0: x ^ y = (x | y) - (x & y)
 //   v1: x ^ y = (x + y) - 2*(x & y)
 bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+    if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
         return false;
     x86::Gp x, y;
     bool is64 = false;
@@ -426,7 +405,7 @@ bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instr
 //   v0: x & y = (x + y) - (x | y)
 //   v1: x & y = ~(~x | ~y)
 bool obfuscator::mba_mutate_and(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+    if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
         return false;
     x86::Gp x, y;
     bool is64 = false;
@@ -471,7 +450,7 @@ bool obfuscator::mba_mutate_and(vector<function_t>::iterator& func, vector<instr
 //   v0: x | y = (x + y) - (x & y)
 //   v1: x | y = ~(~x & ~y)
 bool obfuscator::mba_mutate_or(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+    if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
         return false;
     x86::Gp x, y;
     bool is64 = false;
@@ -516,7 +495,7 @@ bool obfuscator::mba_mutate_or(vector<function_t>::iterator& func, vector<instru
 //   v0: x * y = ((x + k) * y) - (k * y)
 //   v1: x * y = ((x ^ k) + 2*(x & k)) * y - (k * y)
 bool obfuscator::mba_mutate_imul(vector<function_t>::iterator& func, vector<instruction_t>::iterator& ins) {
-    if (ins->is_first_instruction || flags_may_be_read_after(func->instructions, ins))
+    if (ins->is_first_instruction || !flags_dead_from(func->instructions, next(ins), 12, true, false))
         return false;
     if (ins->zyinstr->info.operand_count_visible != 2)
         return false;

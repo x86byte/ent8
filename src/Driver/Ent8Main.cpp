@@ -18,6 +18,7 @@
 #include "ent8/BinaryFormat/PEParser.hpp"
 #include "ent8/Support/PDBParser.hpp"
 #include "ent8/Core/Ent8Engine.hpp"
+#include <algorithm>
 #include <fstream>
 #include <vector>
 #include <filesystem>
@@ -42,11 +43,33 @@ static constexpr const char* kEnt8Version = "1.0.0";
 
 extern FILE* g_logfile;
 
+static void prune_old_logs(const fs::path& dir, size_t keep_count) {
+    error_code ec;
+    vector<pair<fs::file_time_type, fs::path>> logs;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (ec || !entry.is_regular_file(ec))
+            continue;
+        if (entry.path().extension() != ".log")
+            continue;
+        const auto mtime = entry.last_write_time(ec);
+        if (!ec)
+            logs.emplace_back(mtime, entry.path());
+    }
+    if (logs.size() <= keep_count)
+        return;
+    sort(logs.begin(), logs.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    for (size_t i = keep_count; i < logs.size(); ++i) {
+        ec.clear();
+        fs::remove(logs[i].second, ec);
+    }
+}
+
 static void log_open(const fs::path& target_path) {
     error_code ec;
     fs::create_directory("LOGS", ec);
     if (ec)
         return;
+    prune_old_logs("LOGS", 20u);
     auto now = chrono::system_clock::now();
     auto tt = chrono::system_clock::to_time_t(now);
     struct tm tm_buf{};

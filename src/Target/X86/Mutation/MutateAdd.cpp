@@ -19,29 +19,11 @@
 
 using namespace std;
 
-static bool flags_may_be_read_after(const vector<obfuscator::instruction_t>& instrs,
-                                    vector<obfuscator::instruction_t>::const_iterator it) {
-    ++it;
-    for (int steps = 0; it != instrs.end() && steps < 12; ++it, ++steps) {
-        auto m = it->zyinstr->info.mnemonic;
-        if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
-            m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND || m == ZYDIS_MNEMONIC_OR || m == ZYDIS_MNEMONIC_CALL ||
-            m == ZYDIS_MNEMONIC_RET)
-            return false;
-        if (m == ZYDIS_MNEMONIC_NOP || m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVZX ||
-            m == ZYDIS_MNEMONIC_MOVSX || m == ZYDIS_MNEMONIC_MOVSXD || m == ZYDIS_MNEMONIC_LEA ||
-            m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
-            continue;
-        return true;
-    }
-    return true;
-}
-
 bool obfuscator::mangle_add(vector<obfuscator::function_t>::iterator& function,
                             vector<obfuscator::instruction_t>::iterator& instruction) {
     if (instruction->is_first_instruction || instruction->has_relative)
         return false;
-    if (flags_may_be_read_after(function->instructions, instruction))
+    if (!flags_dead_from(function->instructions, next(instruction), 12, true, false))
         return false;
 
     const auto& op0 = instruction->zyinstr->operands[0];

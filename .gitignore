@@ -4,6 +4,7 @@ bin/
 
 # Generated obfuscated files
 *.ent8.exe
+!tests/Crackmes/challenges/*.ent8.exe
 *.ent8.dll
 *.ent8.sys
 *.ent.exe

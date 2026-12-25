@@ -1302,7 +1302,7 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     asmjit::Label nt_find = a.newLabel();
     const bool has_nt_find = (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE);
     packed_code_raw_sz_ = 0u;
-    bool pack_eligible = (has_nt_find && sec_code_ && fh->NumberOfSections > 0u &&
+    bool pack_eligible = (!config_.no_pack && has_nt_find && sec_code_ && fh->NumberOfSections > 0u &&
                           &IMAGE_FIRST_SECTION(nt)[fh->NumberOfSections - 1u] == sec_code_ &&
                           sec_code_->PointerToRawData == sec_code_->VirtualAddress && total_size_used >= 256u &&
                           (uint64_t)sec_stub->VirtualAddress + kPackMetaOff + 4096u <= buf_sz64 &&

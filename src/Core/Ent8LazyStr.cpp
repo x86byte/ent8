@@ -1539,17 +1539,47 @@ void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
 
     // Byte-level soundness scan over entire .text section so unanalyzed functions never see ciphertext.
     // On x64, RIP-relative addressing requires ModRM (mod == 00 && rm == 101), i.e., (modrm & 0xC7) == 0x05.
+    // Also catch MSVC ImageBase-indexed accesses such as [r14 + idx + disp32] where disp32 is a .rdata RVA.
+    bool has_imgbase_ref = false;
     for (uint32_t pos = txt_start + 1u; pos + 4u <= txt_end; ++pos) {
         if ((buf[pos - 1u] & 0xC7u) != 0x05u)
             continue;
         int32_t disp = 0;
         memcpy(&disp, buf + pos, sizeof(disp));
         int64_t trva64 = (int64_t)(pos + 4u) + (int64_t)disp;
+        if (trva64 == 0) {
+            has_imgbase_ref = true;
+            continue;
+        }
         if (trva64 < (int64_t)rd_start || trva64 >= (int64_t)rd_end)
             continue;
         int ei = find_elig((uint32_t)trva64);
         if (ei >= 0 && !elig[(size_t)ei].bad) {
             if (!accounted_disp32_rvas.count(pos))
+                elig[(size_t)ei].bad = true;
+        }
+    }
+    if (has_imgbase_ref) {
+        // Conservatively disqualify any candidate whose RVA appears as a disp32 in [base(+idx)+disp32]
+        // (ModRM mod == 10, or SIB mod == 00 && base == 5).
+        for (uint32_t pos = txt_start + 1u; pos + 4u <= txt_end; ++pos) {
+            const uint8_t modrm = buf[pos - 1u];
+            uint32_t disp_off = 0u;
+            if ((modrm & 0xC0u) == 0x80u) {
+                disp_off = ((modrm & 0x07u) == 0x04u) ? (pos + 1u) : pos;
+            } else if ((modrm & 0xC7u) == 0x04u && (buf[pos] & 0x07u) == 0x05u) {
+                disp_off = pos + 1u;
+            } else {
+                continue;
+            }
+            if (disp_off + 4u > txt_end)
+                continue;
+            uint32_t raw_disp = 0u;
+            memcpy(&raw_disp, buf + disp_off, sizeof(raw_disp));
+            if (raw_disp < rd_start || raw_disp >= rd_end)
+                continue;
+            int ei = find_elig(raw_disp);
+            if (ei >= 0 && !elig[(size_t)ei].bad)
                 elig[(size_t)ei].bad = true;
         }
     }

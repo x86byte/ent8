@@ -46,6 +46,27 @@ static void resolve_internal_branches(vector<obfuscator::instruction_t>& jit, in
     }
 }
 
+static bool opaque_flags_dead(const vector<obfuscator::instruction_t>& instrs,
+                              vector<obfuscator::instruction_t>::const_iterator it) {
+    if (it == instrs.end() || !it->zyinstr)
+        return false;
+    const int bid = it->block_id;
+    for (int steps = 0; it != instrs.end() && steps < 8; ++it, ++steps) {
+        if (!it->zyinstr || it->block_id != bid)
+            return false;
+        const auto m = it->zyinstr->info.mnemonic;
+        if (m == ZYDIS_MNEMONIC_CMP || m == ZYDIS_MNEMONIC_TEST || m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB ||
+            m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_AND || m == ZYDIS_MNEMONIC_OR)
+            return true;
+        if (m == ZYDIS_MNEMONIC_NOP || m == ZYDIS_MNEMONIC_MOV || m == ZYDIS_MNEMONIC_MOVZX ||
+            m == ZYDIS_MNEMONIC_MOVSX || m == ZYDIS_MNEMONIC_MOVSXD || m == ZYDIS_MNEMONIC_LEA ||
+            m == ZYDIS_MNEMONIC_PUSH || m == ZYDIS_MNEMONIC_POP)
+            continue;
+        return false;
+    }
+    return false;
+}
+
 static uint32_t modinv32_op(uint32_t m) {
     uint32_t inv = 1u;
     for (int i = 0; i < 5; ++i)
@@ -79,7 +100,8 @@ bool obfuscator::insert_polynomial_opaque(vector<obfuscator::function_t>::iterat
     asmjit::Label ok_lbl = a.newLabel();
     const uint32_t variant = ent8_rand32() % 6u;
 
-    PolyFrameState pf = emit_poly_frame_save(a, {asmrd, asms, asmrl});
+    PolyFrameState pf =
+        emit_poly_frame_save(a, {asmrd, asms, asmrl}, !opaque_flags_dead(func->instructions, instruction));
     if (variant == 0u) {
         a.mov(asmrd, x86::rsp);
         a.lea(asms, x86::ptr(asmrd, 1));
@@ -182,7 +204,8 @@ bool obfuscator::insert_xor_chain_opaque(vector<obfuscator::function_t>::iterato
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
-    PolyFrameState pf = emit_poly_frame_save(a, {asmrd, asms, asmrt});
+    PolyFrameState pf =
+        emit_poly_frame_save(a, {asmrd, asms, asmrt}, !opaque_flags_dead(func->instructions, instruction));
     // Runtime RSP-seeded canceling XOR/ADD chain with real conditional branch
     a.mov(asmrd, x86::rsp);
     a.mov(asms, asmrd);
@@ -223,7 +246,8 @@ bool obfuscator::insert_division_opaque(vector<obfuscator::function_t>::iterator
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
-    PolyFrameState pf = emit_poly_frame_save(a, {x86::rax, x86::rdx, x86::rcx});
+    PolyFrameState pf =
+        emit_poly_frame_save(a, {x86::rax, x86::rdx, x86::rcx}, !opaque_flags_dead(func->instructions, instruction));
     a.mov(x86::eax, x86::esp);
     a.and_(x86::eax, 0xFFFF);
     a.add(x86::eax, 1);
@@ -269,7 +293,7 @@ bool obfuscator::insert_rotate_opaque(vector<obfuscator::function_t>::iterator& 
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
-    PolyFrameState pf = emit_poly_frame_save(a, {asmrd, asms});
+    PolyFrameState pf = emit_poly_frame_save(a, {asmrd, asms}, !opaque_flags_dead(func->instructions, instruction));
     // Runtime RSP-seeded mirrored rotate + XOR bijection
     a.mov(asmrd, x86::rsp);
     a.mov(asms, asmrd);
@@ -335,7 +359,7 @@ bool obfuscator::insert_opaque_predicate(vector<obfuscator::function_t>::iterato
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label ok_lbl = a.newLabel();
-    PolyFrameState pf = emit_poly_frame_save(a, {asmrd, asms});
+    PolyFrameState pf = emit_poly_frame_save(a, {asmrd, asms}, !opaque_flags_dead(func->instructions, instruction));
     // Runtime RSP-seeded 32-bit modular-inverse affine round-trip predicate
     a.mov(asmrd.r32(), x86::esp);
     a.mov(asms.r32(), asmrd.r32());

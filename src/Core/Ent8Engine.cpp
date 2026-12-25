@@ -1877,7 +1877,8 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             if (ep_focus) {
                                 if (insert_opaque_predicate(func, ins, *ii))
                                     ++cnt_opaque;
-                            } else if (complex_fn ? OBF_GATE(18) : OBF_GATE(3)) {
+                            } else if (complex_fn ? OBF_GATE(18)
+                                                  : OBF_GATE(config_.profile == ProtectionProfile::Max ? 3 : 6)) {
                                 if (insert_opaque_predicate(func, ins, *ii))
                                     ++cnt_opaque;
                             }
@@ -1930,8 +1931,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             if ((ent8_rand32() % loop_gate) == 0u && obfuscate_loop_instr(func, ins, *ii)) {
                                 ++cnt_loop_obf;
                                 inserted_before = true;
-                            } else if (!deep && config_.profile == ProtectionProfile::Max && OBF_GATE(10) &&
-                                       insert_fake_induction(func, ins, *ii)) {
+                            } else if (!deep && OBF_GATE(10) && insert_fake_induction(func, ins, *ii)) {
                                 ++cnt_fake_ind;
                                 inserted_before = true;
                             }
@@ -1967,7 +1967,7 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                 inserted_before = true;
                             }
                             if (!inserted_before && func->antidisassembly &&
-                                OBF_GATE(config_.profile == ProtectionProfile::Max ? 8 : 24) &&
+                                OBF_GATE(config_.profile == ProtectionProfile::Max ? 8 : 48) &&
                                 insert_memory_fence(func, ins)) {
                                 ++cnt_mem_fence;
                                 inserted_before = true;
@@ -2076,7 +2076,9 @@ void obfuscator::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                                            insert_dead_code_anti_analysis(func, ins, *ii)) {
                                     ++cnt_dead_aa;
                                     inserted_before = true;
-                                } else if (func->mutateobf && OBF_GATE(25) && insert_division_opaque(func, ins, *ii)) {
+                                } else if (func->mutateobf &&
+                                           OBF_GATE(config_.profile == ProtectionProfile::Max ? 25 : 64) &&
+                                           insert_division_opaque(func, ins, *ii)) {
                                     ++cnt_division_opaque;
                                     inserted_before = true;
                                 } else if (func->mutateobf && OBF_GATE(28) && insert_advanced_opaque(func, ins, *ii)) {

@@ -220,22 +220,20 @@ bool obfuscator::insert_fake_induction(vector<obfuscator::function_t>::iterator&
     if (!asmd.isGpq() || !asms.isGpq())
         return false;
     int32_t k1 = (int32_t)(ent8_rand32() % 0x400000u + 1u);
+    int32_t k2 = (int32_t)(ent8_rand32() | 1u);
     int32_t stride = (int32_t)((ent8_rand32() % 15u) + 1u);
     uint32_t fake_bound = (ent8_rand32() % 0x100000u) + 64u;
     auto& ch = acquire_code_holder();
     asmjit::x86::Assembler a(&ch);
-    a.pushfq();
     a.push(asmd);
     a.push(asms);
-    a.xor_(asmd, asmd);
-    a.mov(asms, asmd);
-    a.add(asms, (int64_t)stride);
-    a.xor_(asmd, (int64_t)k1);
-    a.cmp(asms, (int64_t)fake_bound);
-    a.xor_(asmd, (int64_t)k1);
+    a.mov(asmd.r32(), fake_bound);
+    a.lea(asms, asmjit::x86::ptr(asmd, stride));
+    a.lea(asmd, asmjit::x86::ptr(asmd, asms, 1, k1));
+    a.bswap(asms);
+    a.lea(asms, asmjit::x86::ptr(asms, asmd, 0, k2));
     a.pop(asms);
     a.pop(asmd);
-    a.popfq();
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
     if (ssz == 0 || ssz > 128u)
@@ -274,13 +272,10 @@ bool obfuscator::inject_fake_control_dependence(vector<obfuscator::function_t>::
     int32_t k1 = (int32_t)(ent8_rand32() % 0x10000u);
     auto& ch = acquire_code_holder();
     asmjit::x86::Assembler a(&ch);
-    a.pushfq();
     a.push(asmrd);
-    a.mov(asmrd, asms);
-    a.add(asmrd, (int64_t)k1);
-    a.test(asmrd, asmrd);
+    a.lea(asmrd, asmjit::x86::ptr(asms, k1));
+    a.bswap(asmrd);
     a.pop(asmrd);
-    a.popfq();
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
     if (ssz == 0)
@@ -321,17 +316,14 @@ bool obfuscator::manipulate_register_pressure(vector<obfuscator::function_t>::it
     int32_t k1 = (int32_t)(ent8_rand32() % 0x10000u);
     auto& ch = acquire_code_holder();
     asmjit::x86::Assembler a(&ch);
-    a.pushfq();
     a.push(asmrd1);
     a.push(asmrd2);
-    a.mov(asmrd1, asms);
-    a.mov(asmrd2, asms);
-    a.add(asmrd1, (int64_t)k1);
-    a.sub(asmrd2, (int64_t)k1);
-    a.xor_(asmrd1, asmrd2);
+    a.lea(asmrd1, asmjit::x86::ptr(asms, k1));
+    a.lea(asmrd2, asmjit::x86::ptr(asms, -k1));
+    a.lea(asmrd1, asmjit::x86::ptr(asmrd1, asmrd2, 1, 0));
+    a.bswap(asmrd1);
     a.pop(asmrd2);
     a.pop(asmrd1);
-    a.popfq();
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
     if (ssz == 0)
@@ -393,15 +385,11 @@ bool obfuscator::inject_fake_dependency(vector<obfuscator::function_t>::iterator
     int32_t k2 = (int32_t)(ent8_rand32() % 0x400000u);
     auto& ch = acquire_code_holder();
     asmjit::x86::Assembler a(&ch);
-    a.pushfq();
     a.push(asmrd);
-    a.mov(asmrd, asms);
-    a.add(asmrd, (int64_t)k1);
-    a.xor_(asmrd, (int64_t)k2);
-    a.sub(asmrd, (int64_t)k1);
-    a.or_(asmrd, (int64_t)k2);
+    a.lea(asmrd, asmjit::x86::ptr(asms, k1));
+    a.bswap(asmrd);
+    a.lea(asmrd, asmjit::x86::ptr(asmrd, asms, 0, -k2));
     a.pop(asmrd);
-    a.popfq();
     const uint8_t* sb = ch.textSection()->buffer().data();
     const size_t ssz = ch.textSection()->buffer().size();
     if (ssz == 0)

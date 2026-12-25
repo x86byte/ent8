@@ -363,13 +363,26 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 ch.init(env);
                 asmjit::x86::Assembler a(&ch);
                 asmjit::Label ok_l = a.newLabel();
+                asmjit::Label bad_l = a.newLabel();
                 a.pushfd();
                 a.push(asmjit::x86::eax);
                 a.push(asmjit::x86::edx);
+                if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
+                    asmjit::x86::Mem peb_m = asmjit::x86::dword_ptr(0x30);
+                    peb_m.setSegment(asmjit::x86::fs);
+                    a.mov(asmjit::x86::eax, peb_m);
+                    a.cmp(asmjit::x86::byte_ptr(asmjit::x86::eax, 2), 0);
+                    a.jne(bad_l);
+                    a.test(asmjit::x86::dword_ptr(asmjit::x86::eax, 0x68), 0x70);
+                    a.jnz(bad_l);
+                    a.test(asmjit::x86::dword_ptr(asmjit::x86::esp, 8), 0x100);
+                    a.jnz(bad_l);
+                }
                 a.lea(asmjit::x86::edx, asmjit::x86::ptr(asmjit::x86::eax, 1));
                 a.imul(asmjit::x86::eax, asmjit::x86::edx);
                 a.test(asmjit::x86::eax, 1);
                 a.jz(ok_l);
+                a.bind(bad_l);
                 a.ud2();
                 a.bind(ok_l);
                 a.pop(asmjit::x86::edx);
@@ -459,20 +472,33 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 ++stat_desync;
             }
 
-            // Flag/register-neutral x86-32 quadratic opaque predicate.
-            if (!is_tgt && !xi.is_branch && (rng() % 14u) == 0u) {
+            // Flag/register-neutral x86-32 quadratic opaque predicate (hoisted out of loops in Balanced).
+            if (!is_tgt && !xi.is_branch && (!in_loop[i] || max_loops) && (rng() % 14u) == 0u) {
                 asmjit::Environment env(asmjit::Arch::kX86);
                 asmjit::CodeHolder ch;
                 ch.init(env);
                 asmjit::x86::Assembler a(&ch);
                 asmjit::Label ok_l = a.newLabel();
+                asmjit::Label bad_l = a.newLabel();
                 a.pushfd();
                 a.push(asmjit::x86::eax);
                 a.push(asmjit::x86::edx);
+                if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
+                    asmjit::x86::Mem peb_m = asmjit::x86::dword_ptr(0x30);
+                    peb_m.setSegment(asmjit::x86::fs);
+                    a.mov(asmjit::x86::eax, peb_m);
+                    a.cmp(asmjit::x86::byte_ptr(asmjit::x86::eax, 2), 0);
+                    a.jne(bad_l);
+                    a.test(asmjit::x86::dword_ptr(asmjit::x86::eax, 0x68), 0x70);
+                    a.jnz(bad_l);
+                    a.test(asmjit::x86::dword_ptr(asmjit::x86::esp, 8), 0x100);
+                    a.jnz(bad_l);
+                }
                 a.lea(asmjit::x86::edx, asmjit::x86::ptr(asmjit::x86::eax, 1));
                 a.imul(asmjit::x86::eax, asmjit::x86::edx);
                 a.test(asmjit::x86::eax, 1);
                 a.jz(ok_l);
+                a.bind(bad_l);
                 a.ud2();
                 a.bind(ok_l);
                 a.pop(asmjit::x86::edx);
@@ -485,8 +511,9 @@ void obfuscator::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 ++stat_op;
             }
 
-            // Inline post-init x86 anti-debug (PEB.BeingDebugged, NtGlobalFlag, pushfd TF).
-            if (!is_tgt && !xi.is_branch && pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE && (rng() % 24u) == 0u) {
+            // Inline post-init x86 anti-debug (PEB.BeingDebugged, NtGlobalFlag, pushfd TF); hoisted in Balanced.
+            if (!is_tgt && !xi.is_branch && (!in_loop[i] || max_loops) && pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE &&
+                (rng() % 24u) == 0u) {
                 asmjit::Environment env(asmjit::Arch::kX86);
                 asmjit::CodeHolder ch;
                 ch.init(env);

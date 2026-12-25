@@ -76,6 +76,7 @@ static inline x86::Gp resolve_reg(ZydisRegister zy) {
 
 struct PolyFrameState {
     static constexpr size_t kMaxRegs = 16u;
+    bool save_flags = true;
     uint8_t mode = 0;
     uint8_t count = 0;
     int32_t flags_off = 0;
@@ -85,8 +86,10 @@ struct PolyFrameState {
     int32_t slot_offs[kMaxRegs]{};
 };
 
-static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer_list<x86::Gp> regs) {
+static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer_list<x86::Gp> regs,
+                                                  bool save_flags = true) {
     PolyFrameState st;
+    st.save_flags = save_flags;
     for (const auto& r : regs) {
         if (st.count >= PolyFrameState::kMaxRegs)
             break;
@@ -109,12 +112,17 @@ static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer
         swap(st.order[i - 1], st.order[j]);
     }
 
+    if (!save_flags) {
+        st.mode = 0;
+        for (uint8_t i = 0; i < n; ++i)
+            a.push(st.order[i]);
+        return st;
+    }
+
     if (n == 0) {
         st.mode = 0;
         st.flags_off = 0;
         a.pushfq();
-        a.push(x86::qword_ptr(x86::rsp));
-        a.popfq();
         return st;
     }
 
@@ -123,8 +131,6 @@ static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer
         for (uint8_t i = 0; i < n; ++i)
             a.push(st.order[i]);
         a.pushfq();
-        a.push(x86::qword_ptr(x86::rsp));
-        a.popfq();
         st.flags_off = 0;
     } else if (st.mode == 1u) {
         st.frame_bytes = (int32_t)((n + 1u) * 8u);
@@ -145,15 +151,11 @@ static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer
         a.pushfq();
         a.pop(st.order[0]);
         a.mov(x86::qword_ptr(x86::rsp, st.flags_off), st.order[0]);
-        a.push(st.order[0]);
-        a.popfq();
     } else {
         st.mid = (uint8_t)(1u + (ent8_rand32() % (uint32_t)(n - 1u)));
         for (uint8_t i = 0; i < st.mid; ++i)
             a.push(st.order[i]);
         a.pushfq();
-        a.push(x86::qword_ptr(x86::rsp));
-        a.popfq();
         for (uint8_t i = st.mid; i < n; ++i)
             a.push(st.order[i]);
         st.flags_off = (int32_t)((n - st.mid) * 8u);
@@ -164,6 +166,11 @@ static inline PolyFrameState emit_poly_frame_save(x86::Assembler& a, initializer
 
 static inline void emit_poly_frame_restore(x86::Assembler& a, const PolyFrameState& st) {
     const uint8_t n = st.count;
+    if (!st.save_flags) {
+        for (uint8_t i = n; i > 0; --i)
+            a.pop(st.order[i - 1]);
+        return;
+    }
     if (n == 0) {
         a.popfq();
         return;
@@ -174,8 +181,7 @@ static inline void emit_poly_frame_restore(x86::Assembler& a, const PolyFrameSta
         for (uint8_t i = n; i > 0; --i)
             a.pop(st.order[i - 1]);
     } else if (st.mode == 1u) {
-        a.mov(st.order[0], x86::qword_ptr(x86::rsp, st.flags_off));
-        a.push(st.order[0]);
+        a.push(x86::qword_ptr(x86::rsp, st.flags_off));
         a.popfq();
         for (uint8_t i = n; i > 0; --i)
             a.mov(st.order[i - 1], x86::qword_ptr(x86::rsp, st.slot_offs[i - 1]));

@@ -240,9 +240,13 @@ bool obfuscator::mba_mutate_add(vector<function_t>::iterator& func, vector<instr
         return false;
     x86::Gp t = as_width(t64, is64);
 
+    const FuncAnalysis* fa = get_active_fa(func->func_id);
+    const bool fast_loop = (config_.profile != ProtectionProfile::Max) && fa && ins->block_id >= 0 &&
+                           (size_t)ins->block_id < fa->blocks.size() && fa->blocks[ins->block_id].loop_depth > 0;
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng() % 6u;
+    static const uint32_t kFastAdd[4] = {0u, 1u, 2u, 4u};
+    const uint32_t variant = fast_loop ? kFastAdd[mba_rng() % 4u] : (mba_rng() % 6u);
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
@@ -309,9 +313,12 @@ bool obfuscator::mba_mutate_sub(vector<function_t>::iterator& func, vector<instr
         return false;
     x86::Gp t1 = as_width(t1_64, is64);
 
+    const FuncAnalysis* fa = get_active_fa(func->func_id);
+    const bool fast_loop = (config_.profile != ProtectionProfile::Max) && fa && ins->block_id >= 0 &&
+                           (size_t)ins->block_id < fa->blocks.size() && fa->blocks[ins->block_id].loop_depth > 0;
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng() % 3u;
+    const uint32_t variant = fast_loop ? (mba_rng() % 2u) : (mba_rng() % 3u);
     if (variant == 0u) {
         a.push(t1_64);
         a.mov(t1, x);
@@ -364,9 +371,14 @@ bool obfuscator::mba_mutate_xor(vector<function_t>::iterator& func, vector<instr
         return false;
     x86::Gp t = as_width(t64, is64);
 
+    const FuncAnalysis* fa = get_active_fa(func->func_id);
+    const bool fast_loop = (config_.profile != ProtectionProfile::Max) && fa && ins->block_id >= 0 &&
+                           (size_t)ins->block_id < fa->blocks.size() && fa->blocks[ins->block_id].loop_depth > 0;
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = is64 ? (mba_rng() % 5u) : (mba_rng() % 4u);
+    static const uint32_t kFastXor64[3] = {0u, 1u, 4u};
+    const uint32_t variant = fast_loop ? (is64 ? kFastXor64[mba_rng() % 3u] : (mba_rng() % 2u))
+                                       : (is64 ? (mba_rng() % 5u) : (mba_rng() % 4u));
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
@@ -425,9 +437,12 @@ bool obfuscator::mba_mutate_and(vector<function_t>::iterator& func, vector<instr
         return false;
     x86::Gp t = as_width(t64, is64);
 
+    const FuncAnalysis* fa = get_active_fa(func->func_id);
+    const bool fast_loop = (config_.profile != ProtectionProfile::Max) && fa && ins->block_id >= 0 &&
+                           (size_t)ins->block_id < fa->blocks.size() && fa->blocks[ins->block_id].loop_depth > 0;
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng() % 3u;
+    const uint32_t variant = fast_loop ? (mba_rng() % 2u) : (mba_rng() % 3u);
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
@@ -467,9 +482,12 @@ bool obfuscator::mba_mutate_or(vector<function_t>::iterator& func, vector<instru
         return false;
     x86::Gp t = as_width(t64, is64);
 
+    const FuncAnalysis* fa = get_active_fa(func->func_id);
+    const bool fast_loop = (config_.profile != ProtectionProfile::Max) && fa && ins->block_id >= 0 &&
+                           (size_t)ins->block_id < fa->blocks.size() && fa->blocks[ins->block_id].loop_depth > 0;
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
-    const uint32_t variant = mba_rng() % 3u;
+    const uint32_t variant = fast_loop ? (mba_rng() % 2u) : (mba_rng() % 3u);
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);

@@ -104,6 +104,162 @@ static vector<PdbReader::FuncInfo> enumerate_from_pdata(PeFile* pe) {
     return functions;
 }
 
+// Merge contiguous handler-free UNW_FLAG_CHAININFO .pdata fragments (e.g. MSVC /O2 shrink-wrapped routines)
+// back into their parent function so they are obfuscated instead of skipped as chained fall-throughs.
+static size_t merge_handlerless_chained_pdata(PeFile* pe, vector<PdbReader::FuncInfo>& functions) {
+    if (pe->is_x86() || functions.empty())
+        return 0u;
+    auto* txt = pe->section(".text");
+    auto* opt = &pe->nt()->OptionalHeader;
+    if (!txt || opt->NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_EXCEPTION)
+        return 0u;
+    const uint32_t pdata_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
+    const uint32_t pdata_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+    const size_t img_size = pe->buffer()->size();
+    if (!pdata_rva || !pdata_sz || static_cast<uint64_t>(pdata_rva) + pdata_sz > img_size)
+        return 0u;
+    const uint8_t* raw = pe->buffer()->data();
+    const uint32_t txt_start = txt->VirtualAddress;
+
+    struct PdataNode {
+        uint32_t begin_rva = 0u;
+        uint32_t end_rva = 0u;
+        uint8_t flags = 0u;
+        uint32_t chain_begin = 0u;
+        uint32_t chain_root = 0u;
+    };
+
+    const uint32_t n = pdata_sz / 12u;
+    vector<PdataNode> nodes;
+    nodes.reserve(n);
+    unordered_map<uint32_t, size_t> begin_to_idx;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto* e = reinterpret_cast<const uint32_t*>(raw + pdata_rva + static_cast<size_t>(i) * 12u);
+        const uint32_t b = e[0];
+        const uint32_t en = e[1];
+        const uint32_t uw = e[2] & ~1u;
+        if (b == 0u || en <= b)
+            continue;
+        PdataNode nd{};
+        nd.begin_rva = b;
+        nd.end_rva = en;
+        if (uw != 0u && static_cast<uint64_t>(uw) + 4u <= img_size) {
+            nd.flags = raw[uw] >> 3;
+            if ((nd.flags & UNW_FLAG_CHAININFO) != 0u) {
+                const uint8_t cnt = raw[uw + 2u];
+                const uint32_t ch_off = uw + 4u + (static_cast<uint32_t>((cnt + 1u) & ~1u) * 2u);
+                if (static_cast<uint64_t>(ch_off) + 12u <= img_size)
+                    memcpy(&nd.chain_begin, raw + ch_off, 4u);
+            }
+        } else {
+            nd.flags = UNW_FLAG_CHAININFO;
+        }
+        nodes.push_back(nd);
+    }
+    sort(nodes.begin(), nodes.end(), [](const PdataNode& a, const PdataNode& b) { return a.begin_rva < b.begin_rva; });
+    for (size_t i = 0; i < nodes.size(); ++i)
+        begin_to_idx[nodes[i].begin_rva] = i;
+
+    // Resolve transitive UNW_FLAG_CHAININFO chains back to their terminal handler-free root so multi-level
+    // shrink-wrapped functions (e.g. A <- B <- C) are never partially merged.
+    unordered_map<uint32_t, size_t> chain_ref_cnt;
+    unordered_set<uint32_t> bad_chain_targets;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if ((nodes[i].flags & UNW_FLAG_CHAININFO) == 0u)
+            continue;
+        uint32_t cur_tgt = nodes[i].chain_begin;
+        uint32_t resolved_root = 0u;
+        bool ok = (nodes[i].flags == UNW_FLAG_CHAININFO && cur_tgt != 0u);
+        for (int depth = 0; ok && depth < 32; ++depth) {
+            auto pit = begin_to_idx.find(cur_tgt);
+            if (pit == begin_to_idx.end()) {
+                ok = false;
+                break;
+            }
+            const auto& parent = nodes[pit->second];
+            if (parent.flags == 0u) {
+                resolved_root = parent.begin_rva;
+                break;
+            }
+            if (parent.flags != UNW_FLAG_CHAININFO || parent.chain_begin == 0u ||
+                parent.chain_begin == parent.begin_rva) {
+                ok = false;
+                break;
+            }
+            cur_tgt = parent.chain_begin;
+        }
+        if (ok && resolved_root != 0u) {
+            nodes[i].chain_root = resolved_root;
+            ++chain_ref_cnt[resolved_root];
+        } else {
+            if (nodes[i].chain_begin != 0u)
+                bad_chain_targets.insert(nodes[i].chain_begin);
+            bad_chain_targets.insert(nodes[i].begin_rva);
+        }
+    }
+
+    unordered_map<uint32_t, size_t> fn_off_to_idx;
+    fn_off_to_idx.reserve(functions.size());
+    for (size_t i = 0; i < functions.size(); ++i)
+        fn_off_to_idx[functions[i].offset] = i;
+
+    vector<bool> drop(functions.size(), false);
+    size_t merged_groups = 0u;
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const auto& root = nodes[i];
+        if (root.flags != 0u || root.begin_rva < txt_start || bad_chain_targets.count(root.begin_rva) != 0u)
+            continue;
+        auto ref_it = chain_ref_cnt.find(root.begin_rva);
+        if (ref_it == chain_ref_cnt.end() || ref_it->second == 0u)
+            continue;
+        auto fn_it = fn_off_to_idx.find(root.begin_rva - txt_start);
+        if (fn_it == fn_off_to_idx.end() || drop[fn_it->second])
+            continue;
+
+        uint32_t cur_end = root.end_rva;
+        size_t chained_seen = 0u;
+        vector<size_t> drop_list;
+        bool ok = true;
+        for (size_t j = i + 1u; j < nodes.size() && nodes[j].begin_rva == cur_end; ++j) {
+            const auto& child = nodes[j];
+            if (child.flags != UNW_FLAG_CHAININFO || child.chain_root != root.begin_rva ||
+                bad_chain_targets.count(child.begin_rva) != 0u) {
+                ok = false;
+                break;
+            }
+            if (child.begin_rva < txt_start) {
+                ok = false;
+                break;
+            }
+            auto cit = fn_off_to_idx.find(child.begin_rva - txt_start);
+            if (cit != fn_off_to_idx.end())
+                drop_list.push_back(cit->second);
+            cur_end = child.end_rva;
+            ++chained_seen;
+            if (chained_seen == ref_it->second)
+                break;
+        }
+        if (!ok || chained_seen != ref_it->second || cur_end <= root.end_rva)
+            continue;
+        functions[fn_it->second].code_size = cur_end - root.begin_rva;
+        for (size_t di : drop_list) {
+            if (di != fn_it->second)
+                drop[di] = true;
+        }
+        ++merged_groups;
+    }
+    if (merged_groups == 0u)
+        return 0u;
+    vector<PdbReader::FuncInfo> out;
+    out.reserve(functions.size());
+    for (size_t i = 0; i < functions.size(); ++i) {
+        if (!drop[i])
+            out.push_back(move(functions[i]));
+    }
+    functions.swap(out);
+    return merged_groups;
+}
+
 static size_t discover_pdbless_leaf_functions(PeFile* pe, vector<PdbReader::FuncInfo>& functions) {
     auto* opt = &pe->nt()->OptionalHeader;
     if (opt->Subsystem == IMAGE_SUBSYSTEM_NATIVE || functions.empty())
@@ -366,13 +522,43 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
         uint32_t cur = start;
         uint32_t max_br = start;
         bool clean_end = false;
+        bool prev_was_call = false;
         vector<uint32_t> local_calls;
+        vector<uint32_t> local_tail_jmps;
         const uint32_t limit = min<uint32_t>(txt_len, start + 16384u);
+        auto push_tail_jmps = [&]() {
+            for (uint32_t to : local_tail_jmps) {
+                const bool known_prolog =
+                    (to + 3u <= txt_len && code[to] == 0x55u && code[to + 1u] == 0x8Bu && code[to + 2u] == 0xECu) ||
+                    (to + 5u <= txt_len && code[to] == 0x8Bu && code[to + 1u] == 0xFFu && code[to + 2u] == 0x55u &&
+                     code[to + 3u] == 0x8Bu && code[to + 4u] == 0xECu) ||
+                    (to + 7u <= txt_len && code[to] == 0x6Au && code[to + 2u] == 0x68u);
+                if (is_pad_boundary(to) || known_prolog) {
+                    strong_starts.insert(to);
+                    if (visited.insert(to).second) {
+                        starts.insert(to);
+                        worklist.push_back(to);
+                    }
+                }
+            }
+        };
         while (cur < limit) {
             if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, code + cur, limit - cur, &ins, ops)))
                 break;
-            if (ins.mnemonic == ZYDIS_MNEMONIC_INT3)
+            if (ins.mnemonic == ZYDIS_MNEMONIC_INT3) {
+                if (prev_was_call && cur > start + 4u && strong_starts.count(start) != 0u) {
+                    for (uint32_t to : local_calls) {
+                        strong_starts.insert(to);
+                        if (visited.insert(to).second) {
+                            starts.insert(to);
+                            worklist.push_back(to);
+                        }
+                    }
+                    push_tail_jmps();
+                }
                 break;
+            }
+            prev_was_call = (ins.mnemonic == ZYDIS_MNEMONIC_CALL);
             if (ins.mnemonic == ZYDIS_MNEMONIC_CALL && ins.operand_count >= 1 &&
                 ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[0].imm.is_relative && ops[0].imm.value.s != 0) {
                 const int64_t tgt = (int64_t)cur + ins.length + ops[0].imm.value.s;
@@ -382,8 +568,12 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
                        ins.operand_count >= 1 && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
                        ops[0].imm.is_relative) {
                 const int64_t bt = (int64_t)cur + ins.length + ops[0].imm.value.s;
-                if (bt >= (int64_t)start && bt < (int64_t)limit && (uint32_t)bt > max_br)
-                    max_br = (uint32_t)bt;
+                if (bt >= (int64_t)start && bt < (int64_t)limit) {
+                    if ((uint32_t)bt > max_br)
+                        max_br = (uint32_t)bt;
+                } else if (ins.mnemonic == ZYDIS_MNEMONIC_JMP && bt >= 0 && bt < (int64_t)txt_len) {
+                    local_tail_jmps.push_back((uint32_t)bt);
+                }
             }
             cur += ins.length;
             if (ins.mnemonic == ZYDIS_MNEMONIC_RET || ins.mnemonic == ZYDIS_MNEMONIC_UD2 ||
@@ -403,6 +593,8 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
                     worklist.push_back(to);
                 }
             }
+            if (strong_starts.count(start) != 0u)
+                push_tail_jmps();
         }
     }
 
@@ -462,6 +654,7 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
     string pdb_path = find_pdb_path(pe_);
     if (pdb_path.empty()) {
         if (!pdata_fns.empty()) {
+            merge_handlerless_chained_pdata(pe_, pdata_fns);
             discover_pdbless_leaf_functions(pe_, pdata_fns);
             source_label_ = ".pdata fallback";
             return pdata_fns;
@@ -729,8 +922,10 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
     CloseHandle(hMap);
     CloseHandle(hFile);
 #endif
-    if (!pe_->is_x86() && !functions.empty())
+    if (!pe_->is_x86() && !functions.empty()) {
+        merge_handlerless_chained_pdata(pe_, functions);
         discover_pdbless_leaf_functions(pe_, functions);
+    }
     used_pdb_ = true;
     source_label_ = "PDB";
     return functions;

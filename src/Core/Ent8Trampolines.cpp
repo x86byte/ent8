@@ -762,18 +762,26 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
         uint32_t begin_rva, end_rva, unwind_rva;
     };
 
-    unordered_set<uint32_t> relocated_orig_rvas;
+    vector<pair<uint32_t, uint32_t>> relocated_orig_ranges;
     if (txt) {
-        relocated_orig_rvas.reserve(functions.size());
+        relocated_orig_ranges.reserve(functions.size());
         for (const auto& fn : functions) {
             if (fn.has_pass(CodeUnit::kSkipUnsafe) || fn.compacted_size == 0 || fn.reloc_base_va == 0 ||
                 fn.offset == (uint32_t)-1)
                 continue;
-            relocated_orig_rvas.insert(txt->VirtualAddress + fn.offset);
+            relocated_orig_ranges.emplace_back(txt->VirtualAddress + fn.offset,
+                                               txt->VirtualAddress + fn.offset + fn.size);
         }
+        sort(relocated_orig_ranges.begin(), relocated_orig_ranges.end());
     }
+    auto in_relocated_range = [&](uint32_t rva) -> bool {
+        auto it = upper_bound(relocated_orig_ranges.begin(), relocated_orig_ranges.end(), rva,
+                              [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+        return it != relocated_orig_ranges.begin() && rva < (it - 1)->second;
+    };
     vector<PdataEntry> entries;
     entries.reserve(functions.size() + 4096);
+    uint32_t textx_count = 0;
     {
         uint32_t old_rva = 0, old_sz = 0;
         if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
@@ -782,6 +790,7 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
         }
         // Preserve any relocated target referenced by an unrelocated UNW_FLAG_CHAININFO block.
         unordered_set<uint32_t> chained_keep;
+        unordered_set<uint32_t> merged_chain_roots;
         if (old_rva && old_sz && (uint64_t)old_rva < buf_size) {
             uint32_t n = min<uint32_t>(old_sz, buf_size - old_rva) / 12u;
             for (uint32_t i = 0; i < n; ++i) {
@@ -789,10 +798,11 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
                 if (ent_off + 12ULL > buf_size)
                     break;
                 auto* e = reinterpret_cast<const uint32_t*>(buf + ent_off);
-                if (e[0] == 0 || relocated_orig_rvas.count(e[0]))
+                if (e[0] == 0)
                     continue;
                 uint32_t u_rva = e[2];
-                for (int depth = 0; depth < 8 && u_rva != 0 && (uint64_t)u_rva + 4ULL <= buf_size; ++depth) {
+                const bool ent_reloc = in_relocated_range(e[0]);
+                for (int depth = 0; depth < 32 && u_rva != 0 && (uint64_t)u_rva + 4ULL <= buf_size; ++depth) {
                     const uint8_t flags = buf[u_rva] >> 3;
                     if ((flags & UNW_FLAG_CHAININFO) == 0)
                         break;
@@ -804,7 +814,10 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
                     uint32_t cb = 0, cu = 0;
                     memcpy(&cb, buf + ch_off, 4);
                     memcpy(&cu, buf + ch_off + 8, 4);
-                    chained_keep.insert(cb);
+                    if (ent_reloc)
+                        merged_chain_roots.insert(cb);
+                    else
+                        chained_keep.insert(cb);
                     u_rva = cu;
                 }
             }
@@ -820,7 +833,7 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
                 auto* e = reinterpret_cast<uint32_t*>(buf + ent_off);
                 if (e[0] == 0)
                     continue;
-                if (relocated_orig_rvas.count(e[0]) && !chained_keep.count(e[0])) {
+                if (in_relocated_range(e[0]) && !chained_keep.count(e[0])) {
                     ++scrubbed_count;
                     continue;
                 }
@@ -830,23 +843,25 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
         }
         dbg_log("[dbg] emit_textx_pdata: kept %u unrelocated, omitted %u relocated .text entries\n", orig_count,
                 scrubbed_count);
-    }
-    uint32_t textx_count = 0;
-    for (const auto& fn : functions) {
-        if (fn.has_pass(CodeUnit::kSkipUnsafe) || fn.compacted_size == 0 || fn.reloc_base_va == 0)
-            continue;
-        uint32_t begin_rva = (uint32_t)(fn.reloc_base_va - (uint64_t)buf);
-        uint32_t end_rva = begin_rva + fn.compacted_size;
-        if (begin_rva < sec_code->VirtualAddress || end_rva > sec_code->VirtualAddress + sec_code->SizeOfRawData)
-            continue;
-        uint32_t unwind_rva = null_unwind_rva;
-        if (txt) {
-            auto uit = orig_unwind.find(txt->VirtualAddress + fn.offset);
-            if (uit != orig_unwind.end() && uit->second != 0)
-                unwind_rva = uit->second;
+        for (const auto& fn : functions) {
+            if (fn.has_pass(CodeUnit::kSkipUnsafe) || fn.compacted_size == 0 || fn.reloc_base_va == 0)
+                continue;
+            uint32_t begin_rva = (uint32_t)(fn.reloc_base_va - (uint64_t)buf);
+            uint32_t end_rva = begin_rva + fn.compacted_size;
+            if (begin_rva < sec_code->VirtualAddress || end_rva > sec_code->VirtualAddress + sec_code->SizeOfRawData)
+                continue;
+            uint32_t unwind_rva = null_unwind_rva;
+            if (txt) {
+                const uint32_t orig_rva = txt->VirtualAddress + fn.offset;
+                if (!merged_chain_roots.count(orig_rva)) {
+                    auto uit = orig_unwind.find(orig_rva);
+                    if (uit != orig_unwind.end() && uit->second != 0)
+                        unwind_rva = uit->second;
+                }
+            }
+            entries.push_back({begin_rva, end_rva, unwind_rva});
+            ++textx_count;
         }
-        entries.push_back({begin_rva, end_rva, unwind_rva});
-        ++textx_count;
     }
     dbg_log("[dbg] emit_textx_pdata: added %u .textx entries (NULL UNWIND_INFO)\n", textx_count);
     // Emit standalone realistic decoy x64 functions at the tail of .textx and
@@ -938,7 +953,7 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
         const uint32_t txt_start = txt->VirtualAddress;
         const uint32_t txt_end =
             (uint32_t)min<uint64_t>(buf_size, (uint64_t)txt_start + max(txt->Misc.VirtualSize, txt->SizeOfRawData));
-        if (orig_ep_rva >= txt_start && orig_ep_rva < txt_end && !relocated_orig_rvas.count(orig_ep_rva)) {
+        if (orig_ep_rva >= txt_start && orig_ep_rva < txt_end && !in_relocated_range(orig_ep_rva)) {
             size_t ep_idx = SIZE_MAX;
             for (size_t ei = 0; ei < entries.size(); ++ei) {
                 if (entries[ei].begin_rva == orig_ep_rva) {

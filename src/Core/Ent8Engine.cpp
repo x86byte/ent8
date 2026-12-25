@@ -671,9 +671,13 @@ void Ent8Engine::mark_dispatch_tables() {
         uint32_t end_rva;
         uint8_t flags;
         uint8_t prolog_size;
+        uint32_t chain_begin;
+        uint32_t chain_root;
     };
 
     vector<RawPdataSpan> pdata_spans;
+    unordered_map<uint32_t, int> chain_ref_cnt;
+    unordered_set<uint32_t> bad_chain_targets;
     if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
         const uint32_t pdata_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
         const uint32_t pdata_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
@@ -693,16 +697,60 @@ void Ent8Engine::mark_dispatch_tables() {
                     continue;
                 uint8_t flags = 0;
                 uint8_t prolog = 0;
+                uint32_t chain_begin = 0u;
                 if (unwind_rva != 0 && (uint64_t)unwind_rva + 4u <= buf_size) {
                     flags = pe->buffer()->data()[unwind_rva] >> 3;
                     prolog = pe->buffer()->data()[unwind_rva + 1];
+                    if ((flags & UNW_FLAG_CHAININFO) != 0u) {
+                        const uint8_t cnt = pe->buffer()->data()[unwind_rva + 2];
+                        const uint32_t ch_off = unwind_rva + 4u + (static_cast<uint32_t>((cnt + 1u) & ~1u) * 2u);
+                        if (static_cast<uint64_t>(ch_off) + 12u <= buf_size)
+                            memcpy(&chain_begin, pe->buffer()->data() + ch_off, 4u);
+                    }
                 } else {
                     flags = UNW_FLAG_CHAININFO;
                 }
-                pdata_spans.push_back({begin_rva, end_rva, flags, prolog});
+                pdata_spans.push_back({begin_rva, end_rva, flags, prolog, chain_begin, 0u});
             }
             sort(pdata_spans.begin(), pdata_spans.end(),
                  [](const RawPdataSpan& a, const RawPdataSpan& b) { return a.begin_rva < b.begin_rva; });
+            unordered_map<uint32_t, size_t> begin_to_idx;
+            begin_to_idx.reserve(pdata_spans.size());
+            for (size_t i = 0; i < pdata_spans.size(); ++i)
+                begin_to_idx[pdata_spans[i].begin_rva] = i;
+            for (size_t i = 0; i < pdata_spans.size(); ++i) {
+                if ((pdata_spans[i].flags & UNW_FLAG_CHAININFO) == 0u)
+                    continue;
+                uint32_t cur_tgt = pdata_spans[i].chain_begin;
+                uint32_t resolved_root = 0u;
+                bool ok = (pdata_spans[i].flags == UNW_FLAG_CHAININFO && cur_tgt != 0u);
+                for (int depth = 0; ok && depth < 32; ++depth) {
+                    auto pit = begin_to_idx.find(cur_tgt);
+                    if (pit == begin_to_idx.end()) {
+                        ok = false;
+                        break;
+                    }
+                    const auto& parent = pdata_spans[pit->second];
+                    if (parent.flags == 0u) {
+                        resolved_root = parent.begin_rva;
+                        break;
+                    }
+                    if (parent.flags != UNW_FLAG_CHAININFO || parent.chain_begin == 0u ||
+                        parent.chain_begin == parent.begin_rva) {
+                        ok = false;
+                        break;
+                    }
+                    cur_tgt = parent.chain_begin;
+                }
+                if (ok && resolved_root != 0u) {
+                    pdata_spans[i].chain_root = resolved_root;
+                    ++chain_ref_cnt[resolved_root];
+                } else {
+                    if (pdata_spans[i].chain_begin != 0u)
+                        bad_chain_targets.insert(pdata_spans[i].chain_begin);
+                    bad_chain_targets.insert(pdata_spans[i].begin_rva);
+                }
+            }
         }
     }
 
@@ -725,26 +773,49 @@ void Ent8Engine::mark_dispatch_tables() {
             auto it = lower_bound(pdata_spans.begin(), pdata_spans.end(), fn_rva,
                                   [](const RawPdataSpan& s, uint32_t rva) { return s.end_rva <= rva; });
             int overlap_cnt = 0;
+            uint32_t prev_end = fn_rva;
             bool unsafe_unwind = false;
+            bool merged_chain = false;
+            uint32_t max_prolog = 0u;
             for (; it != pdata_spans.end() && it->begin_rva < fn_end; ++it) {
                 ++overlap_cnt;
-                // Functions with SEH/C++/Rust LSDA exception handlers or chained
-                // UNWIND_INFO encode RVA-relative try/state ranges inside .text.
-                if (it->flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER | UNW_FLAG_CHAININFO)) {
-                    unsafe_unwind = true;
-                    break;
+                if (overlap_cnt == 1) {
+                    if (it->begin_rva != fn_rva ||
+                        (it->flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER | UNW_FLAG_CHAININFO)) != 0u ||
+                        bad_chain_targets.count(it->begin_rva) != 0u) {
+                        unsafe_unwind = true;
+                        break;
+                    }
+                    prev_end = it->end_rva;
+                    max_prolog = it->prolog_size;
+                } else {
+                    // Allow contiguous handler-free UNW_FLAG_CHAININFO fragments tracing transitively to fn_rva.
+                    if (it->begin_rva != prev_end || it->flags != UNW_FLAG_CHAININFO || it->chain_root != fn_rva ||
+                        bad_chain_targets.count(it->begin_rva) != 0u) {
+                        unsafe_unwind = true;
+                        break;
+                    }
+                    merged_chain = true;
+                    prev_end = it->end_rva;
+                    if (it->prolog_size > 0u) {
+                        const uint32_t frag_prolog = (it->begin_rva - fn_rva) + it->prolog_size;
+                        if (frag_prolog > max_prolog)
+                            max_prolog = frag_prolog;
+                    }
                 }
-                if (it->begin_rva != fn_rva) {
-                    unsafe_unwind = true;
-                    break;
-                }
-                fn.prolog_size = it->prolog_size;
             }
-            if (unsafe_unwind || overlap_cnt > 1) {
+            if (merged_chain) {
+                auto rit = chain_ref_cnt.find(fn_rva);
+                if (prev_end != fn_end || rit == chain_ref_cnt.end() || (overlap_cnt - 1) != rit->second)
+                    unsafe_unwind = true;
+            }
+            if (unsafe_unwind) {
                 fn.set_pass(CodeUnit::kSkipUnsafe, true);
                 vector<pre_insn_t>().swap(fn.pre_insns);
                 continue;
             }
+            if (overlap_cnt >= 1)
+                fn.prolog_size = static_cast<uint8_t>(min<uint32_t>(255u, max_prolog));
         }
         if (fn.has_pass(CodeUnit::kSkipUnsafe))
             vector<pre_insn_t>().swap(fn.pre_insns);
@@ -780,7 +851,19 @@ bool Ent8Engine::index_reloc_refs() {
         const uint8_t op = raw[call_rva];
         if (op != 0xE8u && op != 0xE9u)
             return false;
-        if (raw[tgt_rva] != 0xE9u)
+        const bool is_e9_thunk = (raw[tgt_rva] == 0xE9u);
+        bool is_iat_jmp_thunk = false;
+        if (!pe->is_x86() && (uint64_t)tgt_rva + 6u <= buf_sz64 && raw[tgt_rva] == 0xFFu &&
+            raw[tgt_rva + 1u] == 0x25u) {
+            int32_t disp = 0;
+            memcpy(&disp, raw + tgt_rva + 2u, 4u);
+            const int64_t slot = static_cast<int64_t>(tgt_rva) + 6 + disp;
+            const int64_t t_beg = txt->VirtualAddress;
+            const int64_t t_end = t_beg + max<int64_t>(txt->Misc.VirtualSize, txt->SizeOfRawData);
+            if (slot >= 0 && static_cast<uint64_t>(slot) + 8u <= buf_sz64 && (slot < t_beg || slot >= t_end))
+                is_iat_jmp_thunk = true;
+        }
+        if (!is_e9_thunk && !is_iat_jmp_thunk)
             return false;
         const uint32_t tgt_off = tgt_rva - txt->VirtualAddress;
         auto it = upper_bound(fn_spans.begin(), fn_spans.end(), tgt_off,

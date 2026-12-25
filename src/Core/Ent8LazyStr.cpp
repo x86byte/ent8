@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <tuple>
 #ifdef _WIN32
 #include <intrin.h>
 #endif
@@ -56,6 +57,103 @@ namespace {
             ++s;
         }
         return out;
+    }
+
+    static bool is_unwind_eh_skip_sym(const string& n) {
+        static const char* const kPrefixes[] = {
+            "panic_unwind::",
+            "panic_abort::",
+            "gimli::",
+            "addr2line::",
+            "rustc_demangle::",
+            "rust_eh_personality",
+            "rust_begin_unwind",
+            "__rust_start_panic",
+            "__rust_drop_panic",
+            "__rust_foreign_exception",
+            "_ZN12panic_unwind",
+            "_ZN11panic_abort",
+            "_ZN5gimli",
+            "_ZN9addr2line",
+            "_ZN14rustc_demangle",
+            "__C_specific_handler",
+            "__CxxFrameHandler",
+            "__GSHandlerCheck",
+            "_CxxThrowException",
+            "_Unwind_",
+            "RtlVirtualUnwind",
+            "RtlUnwindEx",
+        };
+        for (const char* p : kPrefixes) {
+            if (n.find(p) != string::npos)
+                return true;
+        }
+        return false;
+    }
+
+    static bool is_lazy_printable_ascii(uint8_t c) {
+        return (c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t';
+    }
+
+    static int classify_lazy_str_priority(const uint8_t* buf, uint32_t rva, uint32_t blen) {
+        const char* p = reinterpret_cast<const char*>(buf + rva);
+        if (blen >= 7u && memcmp(p, "/rustc/", 7u) == 0)
+            return 1;
+        if (blen >= 8u && memcmp(p, "library\\", 8u) == 0)
+            return 1;
+        for (uint32_t k = 0; k + 6u <= blen; ++k) {
+            if (memcmp(p + k, ".rs", 3u) == 0 || memcmp(p + k, "cargo\\", 6u) == 0)
+                return 1;
+        }
+        return 0;
+    }
+
+    // Strict parser for rustc format_args v2 packed template bytecode in .rdata.
+    // Returns exact template length including the trailing 0x00 terminator, or 0 on unrecognized opcodes.
+    static uint32_t match_rust_fmt_template(const uint8_t* buf, uint32_t srva, uint32_t limit) {
+        if (srva + 6u > limit)
+            return 0u;
+        const uint8_t l0 = buf[srva];
+        if (l0 < 5u || l0 > 120u || srva + 1u + l0 >= limit)
+            return 0u;
+        if (l0 >= 3u && memcmp(buf + srva + 1u, ".?A", 3u) == 0)
+            return 0u;
+        int alpha = 0;
+        for (uint32_t k = 0; k < l0; ++k) {
+            const uint8_t c = buf[srva + 1u + k];
+            if (!is_lazy_printable_ascii(c))
+                return 0u;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                ++alpha;
+        }
+        if (alpha < 3 || buf[srva + 1u + l0] < 0xC0u)
+            return 0u;
+
+        uint32_t pos = srva;
+        while (pos < limit && (pos - srva) < 256u) {
+            const uint8_t tag = buf[pos++];
+            if (tag == 0u) {
+                const uint32_t tlen = pos - srva;
+                return (tlen >= 8u && tlen <= 256u) ? tlen : 0u;
+            }
+            if (tag < 0x80u) {
+                if (pos + tag > limit)
+                    return 0u;
+                for (uint32_t k = 0; k < tag; ++k) {
+                    if (!is_lazy_printable_ascii(buf[pos + k]))
+                        return 0u;
+                }
+                pos += tag;
+            } else if (tag >= 0xC0u && tag <= 0xDFu && (tag & 0x0Cu) == 0u) {
+                const uint32_t extra = ((tag & 1u) ? 4u : 0u) + ((tag & 2u) ? 2u : 0u) + ((tag & 0x10u) ? 1u : 0u);
+                if (pos + extra > limit)
+                    return 0u;
+                pos += extra;
+            } else {
+                return 0u;
+            }
+        }
+        return 0u;
     }
 
     static bool is_ephemeral_safe_api(const string& lower_name) {
@@ -946,18 +1044,70 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         }
     }
 
-    // Collect candidate null-terminated printable ASCII strings (priority 0, 6..256 bytes).
+    // Collect candidate strings: NUL-terminated ASCII, boundary-delimited un-NUL-terminated slices
+    // (Rust &str literals), and rustc format_args v2 packed templates (6..256 bytes).
+    struct EhLeaSite {
+        uint32_t lea_rva = 0;
+        ZydisRegister dst_reg = ZYDIS_REGISTER_NONE;
+    };
+
     struct CandInfo {
         uint32_t rva = 0;
         uint32_t blen = 0;
+        int priority = 0; // 0 = app string, 1 = compiler/stdlib path
         vector<LazyStrSite> sites;
+        vector<EhLeaSite> eh_sites;
         bool bad = false;
         bool all_ephemeral = true;
     };
 
-    auto is_printable_ascii = [](uint8_t c) -> bool {
-        return (c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t';
-    };
+    // Build .rdata boundary index (excluded spans, DIR64 targets, cached starts, .text LEA targets).
+    // Keep a separate fmt_bounds without cached_str_cands so interior rva+1 fmt sub-entries never cut
+    // rustc format_args v2 templates short during Pass 2/Pass 3 parsing.
+    vector<uint32_t> rd_bounds;
+    vector<uint32_t> fmt_bounds;
+    rd_bounds.reserve(merged_excl.size() * 2u + data_ptr_targets.size() + cached_str_cands.size() + 256u);
+    fmt_bounds.reserve(merged_excl.size() * 2u + data_ptr_targets.size() + 256u);
+    rd_bounds.push_back(rd_end);
+    fmt_bounds.push_back(rd_end);
+    for (const auto& iv : merged_excl) {
+        if (iv.first >= rd_start && iv.first <= rd_end) {
+            rd_bounds.push_back(iv.first);
+            fmt_bounds.push_back(iv.first);
+        }
+        if (iv.second >= rd_start && iv.second <= rd_end) {
+            rd_bounds.push_back(iv.second);
+            fmt_bounds.push_back(iv.second);
+        }
+    }
+    for (const auto& sc : cached_str_cands) {
+        if (sc.rva >= rd_start && sc.rva < rd_end)
+            rd_bounds.push_back(sc.rva);
+    }
+    for (uint32_t ptr_rva : data_ptr_targets) {
+        rd_bounds.push_back(ptr_rva);
+        fmt_bounds.push_back(ptr_rva);
+    }
+    vector<uint32_t> lea_rd_targets;
+    for (uint32_t pos = txt_start + 2u; pos + 4u <= txt_end; ++pos) {
+        if (buf[pos - 2u] != 0x8Du || (buf[pos - 1u] & 0xC7u) != 0x05u)
+            continue;
+        int32_t disp = 0;
+        memcpy(&disp, buf + pos, sizeof(disp));
+        const int64_t trva64 = (int64_t)(pos + 4u) + (int64_t)disp;
+        if (trva64 >= (int64_t)rd_start && trva64 < (int64_t)rd_end) {
+            const uint32_t trva = (uint32_t)trva64;
+            lea_rd_targets.push_back(trva);
+            rd_bounds.push_back(trva);
+            fmt_bounds.push_back(trva);
+        }
+    }
+    sort(rd_bounds.begin(), rd_bounds.end());
+    rd_bounds.erase(unique(rd_bounds.begin(), rd_bounds.end()), rd_bounds.end());
+    sort(fmt_bounds.begin(), fmt_bounds.end());
+    fmt_bounds.erase(unique(fmt_bounds.begin(), fmt_bounds.end()), fmt_bounds.end());
+    sort(lea_rd_targets.begin(), lea_rd_targets.end());
+    lea_rd_targets.erase(unique(lea_rd_targets.begin(), lea_rd_targets.end()), lea_rd_targets.end());
 
     vector<str_cand_t> sorted_cands = cached_str_cands;
     stable_sort(sorted_cands.begin(), sorted_cands.end(), [](const str_cand_t& a, const str_cand_t& b) {
@@ -970,6 +1120,15 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
 
     vector<CandInfo> elig;
     vector<pair<uint32_t, uint32_t>> elig_spans;
+    auto has_elig_clash = [&](uint32_t s, uint32_t e) -> bool {
+        for (const auto& sp : elig_spans) {
+            if (s < sp.second && e > sp.first)
+                return true;
+        }
+        return false;
+    };
+
+    // Pass 1: NUL-terminated printable ASCII strings (priority 0, 6..256 bytes).
     for (const auto& sc : sorted_cands) {
         if (sc.priority != 0 || sc.blen < 6u || sc.blen > 256u)
             continue;
@@ -981,26 +1140,75 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
             continue;
         bool ok = true;
         for (uint32_t k = 0; k + 1u < sc.blen; ++k) {
-            if (!is_printable_ascii(buf[sc.rva + k])) {
+            if (!is_lazy_printable_ascii(buf[sc.rva + k])) {
                 ok = false;
                 break;
             }
         }
-        if (!ok)
-            continue;
-        bool clash = false;
-        for (const auto& sp : elig_spans) {
-            if (sc.rva < sp.second && (sc.rva + sc.blen) > sp.first) {
-                clash = true;
-                break;
-            }
-        }
-        if (clash)
+        if (!ok || has_elig_clash(sc.rva, sc.rva + sc.blen))
             continue;
         elig_spans.push_back({sc.rva, sc.rva + sc.blen});
         CandInfo ci{};
         ci.rva = sc.rva;
         ci.blen = sc.blen;
+        ci.priority = classify_lazy_str_priority(buf, sc.rva, sc.blen);
+        elig.push_back(move(ci));
+    }
+
+    // Pass 2: Un-NUL-terminated boundary-delimited ASCII slices referenced by .text LEA [rip+disp32]
+    // (skipping addresses that parse as rustc format_args v2 templates so Pass 3 captures the full template).
+    for (uint32_t srva : lea_rd_targets) {
+        if (srva + 6u > rd_end)
+            continue;
+        if (srva + 3u <= rd_end && memcmp(buf + srva, ".?A", 3u) == 0)
+            continue;
+        auto bit = upper_bound(rd_bounds.begin(), rd_bounds.end(), srva);
+        const uint32_t next_b = (bit != rd_bounds.end()) ? *bit : rd_end;
+        const uint32_t limit = min<uint32_t>(min<uint32_t>(next_b, rd_end), srva + 256u);
+        auto fbit = upper_bound(fmt_bounds.begin(), fmt_bounds.end(), srva);
+        const uint32_t fmt_next_b = (fbit != fmt_bounds.end()) ? *fbit : rd_end;
+        if (match_rust_fmt_template(buf, srva, min<uint32_t>(fmt_next_b, rd_end)) > 0u)
+            continue;
+        if (!is_lazy_printable_ascii(buf[srva]))
+            continue;
+        uint32_t slen = 0u;
+        int alpha_cnt = 0;
+        while (srva + slen < limit) {
+            const uint8_t c = buf[srva + slen];
+            if (!is_lazy_printable_ascii(c))
+                break;
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                ++alpha_cnt;
+            ++slen;
+        }
+        // Require a real .rdata boundary (never split an ASCII prefix off a contiguous binary lookup table).
+        const bool clean_end = (srva + slen == next_b) || (srva + slen == rd_end);
+        if (!clean_end || slen < 6u || alpha_cnt < 4 || (uint32_t)alpha_cnt * 2u < slen)
+            continue;
+        if (overlaps_excluded(srva, srva + slen) || has_elig_clash(srva, srva + slen))
+            continue;
+        elig_spans.push_back({srva, srva + slen});
+        CandInfo ci{};
+        ci.rva = srva;
+        ci.blen = slen;
+        ci.priority = classify_lazy_str_priority(buf, srva, slen);
+        elig.push_back(move(ci));
+    }
+
+    // Pass 3: rustc format_args v2 packed bytecode templates referenced by .text LEA [rip+disp32].
+    for (uint32_t srva : lea_rd_targets) {
+        auto bit = upper_bound(fmt_bounds.begin(), fmt_bounds.end(), srva);
+        const uint32_t next_b = (bit != fmt_bounds.end()) ? *bit : rd_end;
+        const uint32_t tlen = match_rust_fmt_template(buf, srva, min<uint32_t>(next_b, rd_end));
+        if (tlen < 8u || tlen > 256u)
+            continue;
+        if (overlaps_excluded(srva, srva + tlen) || has_elig_clash(srva, srva + tlen))
+            continue;
+        elig_spans.push_back({srva, srva + tlen});
+        CandInfo ci{};
+        ci.rva = srva;
+        ci.blen = tlen;
+        ci.priority = classify_lazy_str_priority(buf, srva + 1u, tlen - 1u);
         elig.push_back(move(ci));
     }
     if (elig.empty())
@@ -1196,6 +1404,139 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         }
     }
 
+    // Scan skipped FH4/SEH/Rust-EH functions from .pdata for safe out-of-line LEA string-site rewriting.
+    // Unwind tables, stack frames, and EH state boundaries remain completely unmodified.
+    if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+        vector<pair<uint32_t, uint32_t>> active_spans;
+        active_spans.reserve(work_indices.size());
+        for (size_t fi : work_indices) {
+            const auto& fn = functions[fi];
+            if (!fn.has_jumptables && !fn.pre_insns.empty())
+                active_spans.push_back({txt_start + fn.offset, txt_start + fn.offset + fn.size});
+        }
+        sort(active_spans.begin(), active_spans.end());
+
+        vector<pair<uint32_t, uint32_t>> unwind_sym_spans;
+        for (const auto& fn : functions) {
+            if (is_unwind_eh_skip_sym(fn.name))
+                unwind_sym_spans.push_back({txt_start + fn.offset, txt_start + fn.offset + fn.size});
+        }
+        sort(unwind_sym_spans.begin(), unwind_sym_spans.end());
+
+        auto overlaps_any = [](const vector<pair<uint32_t, uint32_t>>& spans, uint32_t s, uint32_t e) -> bool {
+            auto it = upper_bound(spans.begin(), spans.end(), s,
+                                  [](uint32_t v, const pair<uint32_t, uint32_t>& iv) { return v < iv.first; });
+            if (it != spans.end() && it->first < e)
+                return true;
+            if (it != spans.begin() && (it - 1)->second > s)
+                return true;
+            return false;
+        };
+
+        const uint32_t p_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress;
+        const uint32_t p_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size;
+        if (p_rva && p_sz && (uint64_t)p_rva + p_sz <= buf_sz) {
+            const uint32_t np = p_sz / 12u;
+            for (uint32_t pi = 0; pi < np; ++pi) {
+                const auto* pe_ent = reinterpret_cast<const uint32_t*>(buf + p_rva + (size_t)pi * 12u);
+                const uint32_t b_rva = pe_ent[0];
+                const uint32_t e_rva = pe_ent[1];
+                const uint32_t uw = pe_ent[2];
+                if (b_rva < txt_start || e_rva <= b_rva || e_rva > txt_end || (e_rva - b_rva) > 32768u)
+                    continue;
+                if (uw == 0u || (uw & 1u) != 0u || (uint64_t)uw + 4u > buf_sz)
+                    continue;
+                const uint8_t uflags = buf[uw] >> 3;
+                if ((uflags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER)) == 0u || (uflags & UNW_FLAG_CHAININFO) != 0u)
+                    continue;
+                const uint8_t prolog_sz = buf[uw + 1u];
+                if (overlaps_any(active_spans, b_rva, e_rva) || overlaps_any(unwind_sym_spans, b_rva, e_rva))
+                    continue;
+
+                // Strictly decode [b_rva, e_rva) byte-for-byte; abort if any data table or invalid decode is hit.
+                unordered_set<uint32_t> inst_starts;
+                vector<uint32_t> int_targets;
+                vector<tuple<uint32_t, int, ZydisRegister, uint32_t>> cand_leas;
+                vector<int> bad_eidx;
+                bool fn_ok = true;
+                uint32_t pos = b_rva;
+                while (pos < e_rva) {
+                    DecodedInsn d{};
+                    if (!fast_decode(buf + pos, e_rva - pos, fb + pos, d) || d.info.length == 0 ||
+                        pos + d.info.length > e_rva) {
+                        fn_ok = false;
+                        break;
+                    }
+                    inst_starts.insert(pos);
+                    const uint32_t next_pos = pos + d.info.length;
+                    const auto mn = d.info.mnemonic;
+                    if (mn == ZYDIS_MNEMONIC_JMP && d.info.operand_count >= 1 &&
+                        d.operands[0].type == ZYDIS_OPERAND_TYPE_MEMORY &&
+                        d.operands[0].mem.index != ZYDIS_REGISTER_NONE) {
+                        fn_ok = false;
+                        break;
+                    }
+                    if ((d.info.meta.category == ZYDIS_CATEGORY_COND_BR ||
+                         d.info.meta.category == ZYDIS_CATEGORY_UNCOND_BR) &&
+                        d.info.operand_count >= 1 && d.operands[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                        d.operands[0].imm.is_relative) {
+                        const int64_t tgt64 = (int64_t)next_pos + d.operands[0].imm.value.s;
+                        if (tgt64 >= (int64_t)b_rva && tgt64 < (int64_t)e_rva)
+                            int_targets.push_back((uint32_t)tgt64);
+                    }
+                    if (d.info.raw.disp.size == 32 && d.info.raw.disp.offset > 0) {
+                        const uint32_t disp_rva = pos + d.info.raw.disp.offset;
+                        for (uint8_t oi = 0; oi < d.info.operand_count; ++oi) {
+                            const auto& op = d.operands[oi];
+                            if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.base == ZYDIS_REGISTER_RIP) {
+                                const int64_t trva64 = (int64_t)next_pos + op.mem.disp.value;
+                                if (trva64 >= (int64_t)rd_start && trva64 < (int64_t)rd_end) {
+                                    const int ei = find_elig((uint32_t)trva64);
+                                    if (ei >= 0) {
+                                        const bool exact_lea = (mn == ZYDIS_MNEMONIC_LEA && d.info.length == 7 &&
+                                                                pos >= b_rva + prolog_sz && d.info.operand_count >= 2 &&
+                                                                d.operands[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                                                                d.operands[0].reg.value >= ZYDIS_REGISTER_RAX &&
+                                                                d.operands[0].reg.value <= ZYDIS_REGISTER_R15 &&
+                                                                d.operands[0].reg.value != ZYDIS_REGISTER_RSP &&
+                                                                (uint32_t)trva64 == elig[(size_t)ei].rva);
+                                        if (exact_lea) {
+                                            cand_leas.emplace_back(pos, ei, d.operands[0].reg.value, disp_rva);
+                                        } else {
+                                            bad_eidx.push_back(ei);
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    pos = next_pos;
+                }
+                if (!fn_ok || pos != e_rva)
+                    continue;
+                bool tgt_ok = true;
+                for (uint32_t t : int_targets) {
+                    if (!inst_starts.count(t)) {
+                        tgt_ok = false;
+                        break;
+                    }
+                }
+                if (!tgt_ok)
+                    continue;
+                for (int ei : bad_eidx)
+                    elig[(size_t)ei].bad = true;
+                for (const auto& [lrva, ei, dreg, drva] : cand_leas) {
+                    if (elig[(size_t)ei].bad)
+                        continue;
+                    accounted_disp32_rvas.insert(drva);
+                    elig[(size_t)ei].all_ephemeral = false;
+                    elig[(size_t)ei].eh_sites.push_back({lrva, dreg});
+                }
+            }
+        }
+    }
+
     // Byte-level soundness scan over entire .text section so unanalyzed functions never see ciphertext.
     // On x64, RIP-relative addressing requires ModRM (mod == 00 && rm == 101), i.e., (modrm & 0xC7) == 0x05.
     for (uint32_t pos = txt_start + 1u; pos + 4u <= txt_end; ++pos) {
@@ -1225,9 +1566,39 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
     for (uint32_t off = (kLazyPoolReserve & ~3u); off < kLazyPoolReserve; ++off)
         buf[pool_rva + off] = static_cast<uint8_t>(ent8_rand32());
 
-    for (auto& ci : elig) {
-        if (ci.bad || ci.sites.empty())
-            continue;
+    vector<size_t> alloc_order;
+    alloc_order.reserve(elig.size());
+    for (size_t ei = 0; ei < elig.size(); ++ei) {
+        if (!elig[ei].bad && (!elig[ei].sites.empty() || !elig[ei].eh_sites.empty()))
+            alloc_order.push_back(ei);
+    }
+    stable_sort(alloc_order.begin(), alloc_order.end(), [&](size_t a, size_t b) {
+        if (elig[a].priority != elig[b].priority)
+            return elig[a].priority < elig[b].priority;
+        return elig[a].rva < elig[b].rva;
+    });
+
+    const uint32_t max_eh_thunks = min<uint32_t>(256u, (min<uint32_t>(32768u, sec_code->SizeOfRawData / 8u)) / 64u);
+    uint32_t eh_thunks_used = 0u;
+
+    struct PendingEhPatch {
+        uint32_t lea_rva = 0;
+        uint32_t desc_rva = 0;
+        uint32_t thunk_off = 0;
+        uint32_t lea_desc_off = 0;
+        uint32_t call_hlp_off = 0;
+        ZydisRegister dst_reg = ZYDIS_REGISTER_NONE;
+    };
+
+    vector<PendingEhPatch> pending_eh_patches;
+
+    for (size_t ei : alloc_order) {
+        auto& ci = elig[ei];
+        if (!ci.eh_sites.empty()) {
+            if (eh_thunks_used + (uint32_t)ci.eh_sites.size() > max_eh_thunks)
+                continue;
+            ci.all_ephemeral = false;
+        }
         const uint32_t desc_needed = (uint32_t)sizeof(LazyStrDesc);
         const uint32_t slot_needed = ci.all_ephemeral ? 0u : ((ci.blen + 7u) & ~7u);
         if (desc_cur + desc_needed + slot_needed > slot_cur)
@@ -1286,6 +1657,14 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
             const size_t sidx = lazy_sites_.size();
             lazy_site_by_lea_rva_[st.lea_rva] = sidx;
             lazy_sites_.push_back(st);
+        }
+        for (const auto& es : ci.eh_sites) {
+            PendingEhPatch p{};
+            p.lea_rva = es.lea_rva;
+            p.desc_rva = desc_rva;
+            p.dst_reg = es.dst_reg;
+            pending_eh_patches.push_back(p);
+            ++eh_thunks_used;
         }
         if (ci.all_ephemeral)
             ++last_ephemeral_strings;
@@ -1660,6 +2039,51 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         a.ret();
     }
 
+    // Emit out-of-line Tier 2 thunks for skipped FH4/EH LEA sites (stack-aligned, preserves all GPRs & RFLAGS).
+    static const x86::Gp kEhSaveRegs[10] = {x86::rax, x86::rcx, x86::rdx, x86::rbx, x86::rsi,
+                                            x86::rdi, x86::r8,  x86::r9,  x86::r10, x86::r11};
+    for (auto& ep : pending_eh_patches) {
+        const x86::Gp dst_gp = resolve_reg(ep.dst_reg);
+        if (!dst_gp.isValid() || !dst_gp.isGpq() || dst_gp.id() == x86::rsp.id())
+            continue;
+        int saved_slot = -1;
+        for (int k = 0; k < 10; ++k) {
+            if (dst_gp.id() == kEhSaveRegs[k].id()) {
+                saved_slot = 9 - k;
+                break;
+            }
+        }
+        ep.thunk_off = (uint32_t)ch.textSection()->buffer().size();
+        a.pushfq();
+        for (int k = 0; k < 10; ++k)
+            a.push(kEhSaveRegs[k]);
+        a.push(x86::rbp);
+        a.mov(x86::rbp, x86::rsp);
+        a.and_(x86::rsp, -16);
+        a.sub(x86::rsp, 0x20);
+        ep.lea_desc_off = (uint32_t)ch.textSection()->buffer().size();
+        {
+            const uint8_t lea_ph[7] = {0x48, 0x8D, 0x0D, 0, 0, 0, 0};
+            a.embed(lea_ph, sizeof(lea_ph));
+        }
+        ep.call_hlp_off = (uint32_t)ch.textSection()->buffer().size();
+        {
+            const uint8_t call_ph[5] = {0xE8, 0, 0, 0, 0};
+            a.embed(call_ph, sizeof(call_ph));
+        }
+        a.mov(x86::rsp, x86::rbp);
+        a.pop(x86::rbp);
+        if (saved_slot >= 0) {
+            a.mov(x86::qword_ptr(x86::rsp, saved_slot * 8), x86::rax);
+        } else {
+            a.mov(dst_gp, x86::rax);
+        }
+        for (int k = 9; k >= 0; --k)
+            a.pop(kEhSaveRegs[k]);
+        a.popfq();
+        a.ret();
+    }
+
     const uint8_t* hbytes = ch.textSection()->buffer().data();
     const size_t hsz = ch.textSection()->buffer().size();
     const uint32_t aligned_hsz = (uint32_t)((hsz + 15u) & ~15ull);
@@ -1688,8 +2112,34 @@ void obfuscator::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
     lazy_eph_helper_rva_ = helper_base_rva + eph_off;
     textx_consumed += aligned_hsz;
 
-    dbg_log("[dbg] prepare_lazy_strings: %u lazy (%u ephemeral call-scoped), helper_sz=%zu @ 0x%08X\n",
-            last_lazy_strings, last_ephemeral_strings, hsz, lazy_helper_rva_);
+    // Patch EH thunk RIP-relative displacements and replace each 7-byte LEA in .text with E8 rel32; 90; 90.
+    for (const auto& ep : pending_eh_patches) {
+        if (ep.call_hlp_off == 0u)
+            continue;
+        const uint32_t thunk_rva = helper_base_rva + ep.thunk_off;
+        const int64_t desc_disp64 = (int64_t)ep.desc_rva - (int64_t)(helper_base_rva + ep.lea_desc_off + 7u);
+        const int64_t hlp_disp64 = (int64_t)lazy_helper_rva_ - (int64_t)(helper_base_rva + ep.call_hlp_off + 5u);
+        const int64_t call_disp64 = (int64_t)thunk_rva - (int64_t)(ep.lea_rva + 5u);
+        if (desc_disp64 < INT32_MIN || desc_disp64 > INT32_MAX || hlp_disp64 < INT32_MIN || hlp_disp64 > INT32_MAX ||
+            call_disp64 < INT32_MIN || call_disp64 > INT32_MAX)
+            continue;
+        const int32_t desc_disp = (int32_t)desc_disp64;
+        const int32_t hlp_disp = (int32_t)hlp_disp64;
+        const int32_t call_disp = (int32_t)call_disp64;
+        memcpy(buf + helper_base_rva + ep.lea_desc_off + 3u, &desc_disp, sizeof(desc_disp));
+        memcpy(buf + helper_base_rva + ep.call_hlp_off + 1u, &hlp_disp, sizeof(hlp_disp));
+        uint8_t patch[7] = {0xE8,
+                            (uint8_t)call_disp,
+                            (uint8_t)(call_disp >> 8),
+                            (uint8_t)(call_disp >> 16),
+                            (uint8_t)(call_disp >> 24),
+                            0x90,
+                            0x90};
+        memcpy(buf + ep.lea_rva, patch, sizeof(patch));
+    }
+
+    dbg_log("[dbg] prepare_lazy_strings: %u lazy (%u ephemeral call-scoped, %zu EH sites), helper_sz=%zu @ 0x%08X\n",
+            last_lazy_strings, last_ephemeral_strings, pending_eh_patches.size(), hsz, lazy_helper_rva_);
 }
 
 bool obfuscator::rewrite_lazy_strings_in_func(vector<function_t>::iterator& func) {

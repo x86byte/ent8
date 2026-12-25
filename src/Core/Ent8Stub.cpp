@@ -1049,8 +1049,9 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         const uint32_t h_k32 = keyed_hash_cstr("kernel32.dll");
         const uint32_t h_kb = keyed_hash_cstr("kernelbase.dll");
         const uint32_t h_nt = keyed_hash_cstr("ntdll.dll");
+        const uint32_t h_ws2 = keyed_hash_cstr("ws2_32.dll");
         const vector<uint8_t> res_bytes =
-            emit_peb_export_resolver(rt, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_, h_k32, h_kb, h_nt);
+            emit_peb_export_resolver(rt, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_, h_k32, h_kb, h_nt, h_ws2);
         const uint8_t* rb = res_bytes.data();
         const size_t rsz = res_bytes.size();
         if (resolver_rva + rsz <= res_limit) {
@@ -3054,6 +3055,7 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         const uint32_t h_k32 = keyed_hash_cstr("kernel32.dll");
         const uint32_t h_kb = keyed_hash_cstr("kernelbase.dll");
         const uint32_t h_nt = keyed_hash_cstr("ntdll.dll");
+        const uint32_t h_ws2 = keyed_hash_cstr("ws2_32.dll");
         a.bind(resolver_lbl);
         a.push(x86::rbx);
         a.push(x86::r12);
@@ -3108,6 +3110,8 @@ void obfuscator::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.cmp(x86::eax, (int32_t)h_kb);
         a.je(m_match);
         a.cmp(x86::eax, (int32_t)h_nt);
+        a.je(m_match);
+        a.cmp(x86::eax, (int32_t)h_ws2);
         a.je(m_match);
         a.jmp(m_next);
 

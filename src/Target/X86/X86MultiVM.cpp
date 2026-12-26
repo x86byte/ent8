@@ -32,13 +32,14 @@ using namespace std;
 namespace ent8_x86 {
 
     // Shared 4-round ARX-Feistel keystream cipher (symmetric XOR stream for encrypt/decrypt).
-    void x86_arx_feistel_crypt(uint8_t* data, uint32_t len, uint32_t key, uint32_t mul, uint32_t add) {
-        uint32_t s0 = key ^ 0xA53C9E37u;
+    void x86_arx_feistel_crypt(uint8_t* data, uint32_t len, uint32_t key, uint32_t mul, uint32_t add, uint32_t seed0,
+                               uint32_t r_mul) {
+        uint32_t s0 = key ^ seed0;
         uint32_t s1 = _rotl(key, 11) + add;
         uint32_t off = 0u;
         while (off < len) {
             uint32_t l = s0 + off * mul;
-            uint32_t r = s1 ^ (off * 0x85EBCA6Bu);
+            uint32_t r = s1 ^ (off * r_mul);
             for (int rd = 0; rd < 4; ++rd) {
                 uint32_t f = _rotl(r * mul + add, 7) ^ (r >> 3);
                 uint32_t nl = r;

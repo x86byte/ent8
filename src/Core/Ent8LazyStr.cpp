@@ -729,7 +729,7 @@ void Ent8Engine::encrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
                                    uint32_t key1) const {
     if (mode == 0u) {
         for (uint32_t j = 0; j < len; ++j) {
-            uint32_t st = (key0 + (j * 0x9E3779B1u)) ^ key1;
+            uint32_t st = (key0 + (j * cipher_c_.m0)) ^ key1;
             st = _rotl(st, lazy_str_rot_) * lazy_str_mul_;
             st ^= (st >> 16);
             st ^= (st >> 8);
@@ -737,12 +737,12 @@ void Ent8Engine::encrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
         }
     } else if (mode == 1u) {
         for (uint32_t j = 0; j < len; ++j) {
-            uint32_t v0 = key0 ^ (j * 0x85EBCA6Bu);
-            uint32_t v1 = key1 + (j * 0xC2B2AE35u);
-            uint32_t sum = 0x9E3779B9u;
+            uint32_t v0 = key0 ^ (j * cipher_c_.m1);
+            uint32_t v1 = key1 + (j * cipher_c_.m2);
+            uint32_t sum = cipher_c_.m3;
             for (int r = 0; r < 3; ++r) {
                 v0 += ((((v1 << 4) ^ (v1 >> 5)) + v1) ^ (sum + key0));
-                sum += 0x9E3779B9u;
+                sum += cipher_c_.m3;
                 v1 += ((((v0 << 4) ^ (v0 >> 5)) + v0) ^ (sum + key1));
             }
             uint32_t fold = v0 ^ v1 ^ (v0 >> 16);
@@ -750,8 +750,8 @@ void Ent8Engine::encrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
         }
     } else if (mode == 2u) {
         for (uint32_t j = 0; j < len; ++j) {
-            uint32_t mix0 = key0 + (j * 0x27D4EB2Du);
-            uint32_t mix1 = key1 ^ (j * 0x165667B1u);
+            uint32_t mix0 = key0 + (j * cipher_c_.m4);
+            uint32_t mix1 = key1 ^ (j * cipher_c_.m5);
             uint8_t k_add = (uint8_t)(mix0 ^ (mix0 >> 16));
             uint8_t k_xor = (uint8_t)(mix1 ^ (mix1 >> 13));
             uint8_t p = src[j];
@@ -760,8 +760,8 @@ void Ent8Engine::encrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
     } else if (mode == 3u) {
         uint32_t state = key0 ^ _rotl(key1, 13);
         for (uint32_t j = 0; j < len; ++j) {
-            uint32_t mix = state + 0x85EBCA6Bu + j;
-            mix = _rotl(mix, 7) * 0xC2B2AE35u;
+            uint32_t mix = state + cipher_c_.m6 + j;
+            mix = _rotl(mix, 7) * cipher_c_.m2;
             uint8_t ks = (uint8_t)(mix ^ (mix >> 16));
             uint8_t s8 = (uint8_t)(state >> 8);
             uint8_t p = src[j];
@@ -771,13 +771,13 @@ void Ent8Engine::encrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
             state = _rotl(sc, 5) + key1;
         }
     } else {
-        uint32_t s0 = key0 ^ 0xA5A55A5Au;
-        uint32_t s1 = key1 + 0x3C6EF372u;
+        uint32_t s0 = key0 ^ cipher_c_.f0;
+        uint32_t s1 = key1 + cipher_c_.f1;
         for (uint32_t j = 0; j < len; ++j) {
-            uint32_t t0 = s0 + (j * 0x9E3779B1u);
-            uint32_t t1 = s1 ^ (j * 0x85EBCA6Bu);
+            uint32_t t0 = s0 + (j * cipher_c_.m0);
+            uint32_t t1 = s1 ^ (j * cipher_c_.m1);
             for (int r = 0; r < 4; ++r) {
-                uint32_t f = _rotl(t1, 7) * 0xC2B2AE35u;
+                uint32_t f = _rotl(t1, 7) * cipher_c_.m7;
                 uint32_t nxt = t0 ^ (f + t1);
                 t0 = t1;
                 t1 = nxt;
@@ -787,7 +787,7 @@ void Ent8Engine::encrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
             uint8_t c = (uint8_t)(((uint8_t)(p ^ ks)) * lazy_aff_mul_);
             dst[j] = c;
             s0 = _rotl(s0, 9) + (uint32_t)c;
-            s1 = _rotr(s1, 7) ^ (s0 * 0x27D4EB2Du);
+            s1 = _rotr(s1, 7) ^ (s0 * cipher_c_.m4);
         }
     }
 }
@@ -796,7 +796,7 @@ void Ent8Engine::decrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
                                    uint32_t key1) const {
     if (mode == 0u) {
         for (uint32_t j = 0; j < len; ++j) {
-            uint32_t st = (key0 + (j * 0x9E3779B1u)) ^ key1;
+            uint32_t st = (key0 + (j * cipher_c_.m0)) ^ key1;
             st = _rotl(st, lazy_str_rot_) * lazy_str_mul_;
             st ^= (st >> 16);
             st ^= (st >> 8);
@@ -804,12 +804,12 @@ void Ent8Engine::decrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
         }
     } else if (mode == 1u) {
         for (uint32_t j = 0; j < len; ++j) {
-            uint32_t v0 = key0 ^ (j * 0x85EBCA6Bu);
-            uint32_t v1 = key1 + (j * 0xC2B2AE35u);
-            uint32_t sum = 0x9E3779B9u;
+            uint32_t v0 = key0 ^ (j * cipher_c_.m1);
+            uint32_t v1 = key1 + (j * cipher_c_.m2);
+            uint32_t sum = cipher_c_.m3;
             for (int r = 0; r < 3; ++r) {
                 v0 += ((((v1 << 4) ^ (v1 >> 5)) + v1) ^ (sum + key0));
-                sum += 0x9E3779B9u;
+                sum += cipher_c_.m3;
                 v1 += ((((v0 << 4) ^ (v0 >> 5)) + v0) ^ (sum + key1));
             }
             uint32_t fold = v0 ^ v1 ^ (v0 >> 16);
@@ -817,8 +817,8 @@ void Ent8Engine::decrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
         }
     } else if (mode == 2u) {
         for (uint32_t j = 0; j < len; ++j) {
-            uint32_t mix0 = key0 + (j * 0x27D4EB2Du);
-            uint32_t mix1 = key1 ^ (j * 0x165667B1u);
+            uint32_t mix0 = key0 + (j * cipher_c_.m4);
+            uint32_t mix1 = key1 ^ (j * cipher_c_.m5);
             uint8_t k_add = (uint8_t)(mix0 ^ (mix0 >> 16));
             uint8_t k_xor = (uint8_t)(mix1 ^ (mix1 >> 13));
             uint8_t c = src[j];
@@ -827,8 +827,8 @@ void Ent8Engine::decrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
     } else if (mode == 3u) {
         uint32_t state = key0 ^ _rotl(key1, 13);
         for (uint32_t j = 0; j < len; ++j) {
-            uint32_t mix = state + 0x85EBCA6Bu + j;
-            mix = _rotl(mix, 7) * 0xC2B2AE35u;
+            uint32_t mix = state + cipher_c_.m6 + j;
+            mix = _rotl(mix, 7) * cipher_c_.m2;
             uint8_t ks = (uint8_t)(mix ^ (mix >> 16));
             uint8_t s8 = (uint8_t)(state >> 8);
             uint8_t c = src[j];
@@ -837,13 +837,13 @@ void Ent8Engine::decrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
             state = _rotl(sc, 5) + key1;
         }
     } else {
-        uint32_t s0 = key0 ^ 0xA5A55A5Au;
-        uint32_t s1 = key1 + 0x3C6EF372u;
+        uint32_t s0 = key0 ^ cipher_c_.f0;
+        uint32_t s1 = key1 + cipher_c_.f1;
         for (uint32_t j = 0; j < len; ++j) {
-            uint32_t t0 = s0 + (j * 0x9E3779B1u);
-            uint32_t t1 = s1 ^ (j * 0x85EBCA6Bu);
+            uint32_t t0 = s0 + (j * cipher_c_.m0);
+            uint32_t t1 = s1 ^ (j * cipher_c_.m1);
             for (int r = 0; r < 4; ++r) {
-                uint32_t f = _rotl(t1, 7) * 0xC2B2AE35u;
+                uint32_t f = _rotl(t1, 7) * cipher_c_.m7;
                 uint32_t nxt = t0 ^ (f + t1);
                 t0 = t1;
                 t1 = nxt;
@@ -852,7 +852,7 @@ void Ent8Engine::decrypt_str_bytes(uint8_t* dst, const uint8_t* src, uint32_t le
             uint8_t c = src[j];
             dst[j] = (uint8_t)(((uint8_t)(c * lazy_aff_inv_)) ^ ks);
             s0 = _rotl(s0, 9) + (uint32_t)c;
-            s1 = _rotr(s1, 7) ^ (s0 * 0x27D4EB2Du);
+            s1 = _rotr(s1, 7) ^ (s0 * cipher_c_.m4);
         }
     }
 }
@@ -1158,7 +1158,7 @@ void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
     // Pass 2: Un-NUL-terminated boundary-delimited ASCII slices referenced by .text LEA [rip+disp32]
     // (skipping addresses that parse as rustc format_args v2 templates so Pass 3 captures the full template).
     for (uint32_t srva : lea_rd_targets) {
-        if (srva + 6u > rd_end)
+        if (srva + 5u > rd_end)
             continue;
         if (srva + 3u <= rd_end && memcmp(buf + srva, ".?A", 3u) == 0)
             continue;
@@ -1181,9 +1181,11 @@ void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
                 ++alpha_cnt;
             ++slen;
         }
-        // Require a real .rdata boundary (never split an ASCII prefix off a contiguous binary lookup table).
-        const bool clean_end = (srva + slen == next_b) || (srva + slen == rd_end);
-        if (!clean_end || slen < 6u || alpha_cnt < 4 || (uint32_t)alpha_cnt * 2u < slen)
+        // Require a real .rdata boundary (or exact non-ASCII end for short 5-byte uppercase/alpha tokens).
+        const bool clean_end =
+            (srva + slen == next_b) || (srva + slen == rd_end) ||
+            (slen == 5u && alpha_cnt == 5 && srva + slen < rd_end && !is_lazy_printable_ascii(buf[srva + slen]));
+        if (!clean_end || slen < 5u || alpha_cnt < 4 || (uint32_t)alpha_cnt * 2u < slen)
             continue;
         if (overlaps_excluded(srva, srva + slen) || has_elig_clash(srva, srva + slen))
             continue;
@@ -1590,7 +1592,7 @@ void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
     uint32_t desc_cur = pool_off;
     uint32_t slot_cur = sec_keys->SizeOfRawData;
     for (uint32_t off = 0; off + 4u <= kLazyPoolReserve; off += 4u) {
-        const uint32_t rv = ent8_rand32() ^ (off * 0x9E3779B9u);
+        const uint32_t rv = ent8_rand32() ^ (off * cipher_c_.m0);
         memcpy(buf + pool_rva + off, &rv, sizeof(rv));
     }
     for (uint32_t off = (kLazyPoolReserve & ~3u); off < kLazyPoolReserve; ++off)
@@ -1901,7 +1903,7 @@ void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         a.bind(m0_loop);
         a.cmp(x86::r8d, x86::edx);
         a.jae(done);
-        a.imul(x86::eax, x86::r8d, (int32_t)0x9E3779B1u);
+        a.imul(x86::eax, x86::r8d, (int32_t)cipher_c_.m0);
         a.add(x86::eax, x86::ebx);
         a.xor_(x86::eax, x86::r9d);
         a.rol(x86::eax, lazy_str_rot_);
@@ -1923,11 +1925,11 @@ void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         a.bind(m1_loop);
         a.cmp(x86::r8d, x86::edx);
         a.jae(done);
-        a.imul(x86::eax, x86::r8d, (int32_t)0x85EBCA6Bu);
+        a.imul(x86::eax, x86::r8d, (int32_t)cipher_c_.m1);
         a.xor_(x86::eax, x86::ebx);
-        a.imul(x86::ecx, x86::r8d, (int32_t)0xC2B2AE35u);
+        a.imul(x86::ecx, x86::r8d, (int32_t)cipher_c_.m2);
         a.add(x86::ecx, x86::r9d);
-        a.mov(x86::r12d, (int32_t)0x9E3779B9u);
+        a.mov(x86::r12d, (int32_t)cipher_c_.m3);
         a.mov(x86::r15d, 3);
         a.bind(m1_rnd);
         a.mov(x86::r13d, x86::ecx);
@@ -1940,7 +1942,7 @@ void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         a.add(x86::r14d, x86::ebx);
         a.xor_(x86::r13d, x86::r14d);
         a.add(x86::eax, x86::r13d);
-        a.add(x86::r12d, (int32_t)0x9E3779B9u);
+        a.add(x86::r12d, (int32_t)cipher_c_.m3);
         a.mov(x86::r13d, x86::eax);
         a.shl(x86::r13d, 4);
         a.mov(x86::r14d, x86::eax);
@@ -1968,12 +1970,12 @@ void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         a.bind(m2_loop);
         a.cmp(x86::r8d, x86::edx);
         a.jae(done);
-        a.imul(x86::eax, x86::r8d, (int32_t)0x27D4EB2Du);
+        a.imul(x86::eax, x86::r8d, (int32_t)cipher_c_.m4);
         a.add(x86::eax, x86::ebx);
         a.mov(x86::ecx, x86::eax);
         a.shr(x86::ecx, 16);
         a.xor_(x86::ecx, x86::eax);
-        a.imul(x86::eax, x86::r8d, (int32_t)0x165667B1u);
+        a.imul(x86::eax, x86::r8d, (int32_t)cipher_c_.m5);
         a.xor_(x86::eax, x86::r9d);
         a.mov(x86::r13d, x86::eax);
         a.shr(x86::r13d, 13);
@@ -1997,9 +1999,9 @@ void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         a.jae(done);
         a.mov(x86::eax, x86::r12d);
         a.add(x86::eax, x86::r8d);
-        a.add(x86::eax, (int32_t)0x85EBCA6Bu);
+        a.add(x86::eax, (int32_t)cipher_c_.m6);
         a.rol(x86::eax, 7);
-        a.imul(x86::eax, x86::eax, (int32_t)0xC2B2AE35u);
+        a.imul(x86::eax, x86::eax, (int32_t)cipher_c_.m2);
         a.mov(x86::ecx, x86::eax);
         a.shr(x86::ecx, 16);
         a.xor_(x86::ecx, x86::eax);
@@ -2019,22 +2021,22 @@ void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         // Mode 4
         a.bind(m4_entry);
         a.mov(x86::r12d, x86::ebx);
-        a.xor_(x86::r12d, (int32_t)0xA5A55A5Au);
+        a.xor_(x86::r12d, (int32_t)cipher_c_.f0);
         a.mov(x86::r13d, x86::r9d);
-        a.add(x86::r13d, (int32_t)0x3C6EF372u);
+        a.add(x86::r13d, (int32_t)cipher_c_.f1);
         a.xor_(x86::r8d, x86::r8d);
         a.bind(m4_loop);
         a.cmp(x86::r8d, x86::edx);
         a.jae(done);
-        a.imul(x86::r14d, x86::r8d, (int32_t)0x9E3779B1u);
+        a.imul(x86::r14d, x86::r8d, (int32_t)cipher_c_.m0);
         a.add(x86::r14d, x86::r12d);
-        a.imul(x86::r15d, x86::r8d, (int32_t)0x85EBCA6Bu);
+        a.imul(x86::r15d, x86::r8d, (int32_t)cipher_c_.m1);
         a.xor_(x86::r15d, x86::r13d);
         a.mov(x86::ecx, 4);
         a.bind(m4_rnd);
         a.mov(x86::eax, x86::r15d);
         a.rol(x86::eax, 7);
-        a.imul(x86::eax, x86::eax, (int32_t)0xC2B2AE35u);
+        a.imul(x86::eax, x86::eax, (int32_t)cipher_c_.m7);
         a.add(x86::eax, x86::r15d);
         a.xor_(x86::r14d, x86::eax);
         a.xchg(x86::r14d, x86::r15d);
@@ -2054,7 +2056,7 @@ void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         a.pop(x86::rax);
         a.rol(x86::r12d, 9);
         a.add(x86::r12d, x86::eax);
-        a.imul(x86::eax, x86::r12d, (int32_t)0x27D4EB2Du);
+        a.imul(x86::eax, x86::r12d, (int32_t)cipher_c_.m4);
         a.ror(x86::r13d, 7);
         a.xor_(x86::r13d, x86::eax);
         a.inc(x86::r8d);

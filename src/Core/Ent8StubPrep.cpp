@@ -49,10 +49,232 @@ namespace ent8_stub {
         }
     }
 
+    const char* pick_unique_decoy_export(const char* dll_name, unordered_set<string>& used_lower) {
+        static const char* const kK32[] = {
+            "CompareFileTime",
+            "CompareStringA",
+            "CompareStringW",
+            "DecodePointer",
+            "EncodePointer",
+            "ExpandEnvironmentStringsA",
+            "ExpandEnvironmentStringsW",
+            "FileTimeToLocalFileTime",
+            "FileTimeToSystemTime",
+            "FormatMessageA",
+            "FormatMessageW",
+            "GetACP",
+            "GetActiveProcessorCount",
+            "GetCPInfo",
+            "GetCalendarInfoW",
+            "GetCommandLineA",
+            "GetCommandLineW",
+            "GetComputerNameA",
+            "GetComputerNameW",
+            "GetConsoleCP",
+            "GetConsoleCursorInfo",
+            "GetConsoleMode",
+            "GetConsoleOutputCP",
+            "GetConsoleScreenBufferInfo",
+            "GetConsoleTitleW",
+            "GetCurrencyFormatW",
+            "GetCurrentDirectoryA",
+            "GetCurrentDirectoryW",
+            "GetCurrentProcess",
+            "GetCurrentProcessId",
+            "GetCurrentProcessorNumber",
+            "GetCurrentThread",
+            "GetCurrentThreadId",
+            "GetDateFormatW",
+            "GetDiskFreeSpaceW",
+            "GetDriveTypeA",
+            "GetDriveTypeW",
+            "GetDynamicTimeZoneInformation",
+            "GetEnvironmentStringsW",
+            "GetEnvironmentVariableA",
+            "GetEnvironmentVariableW",
+            "GetFileAttributesA",
+            "GetFileAttributesW",
+            "GetFileSize",
+            "GetFileSizeEx",
+            "GetFileTime",
+            "GetFileType",
+            "GetFullPathNameA",
+            "GetFullPathNameW",
+            "GetGeoInfoW",
+            "GetLargestConsoleWindowSize",
+            "GetLastError",
+            "GetLocalTime",
+            "GetLocaleInfoA",
+            "GetLocaleInfoW",
+            "GetLogicalDrives",
+            "GetLogicalProcessorInformation",
+            "GetLongPathNameA",
+            "GetLongPathNameW",
+            "GetMaximumProcessorCount",
+            "GetModuleFileNameA",
+            "GetModuleFileNameW",
+            "GetModuleHandleA",
+            "GetModuleHandleW",
+            "GetNativeSystemInfo",
+            "GetNumberFormatW",
+            "GetNumberOfConsoleInputEvents",
+            "GetOEMCP",
+            "GetPrivateProfileIntW",
+            "GetProcessAffinityMask",
+            "GetProcessHandleCount",
+            "GetProcessHeap",
+            "GetProcessId",
+            "GetProcessIoCounters",
+            "GetProcessPriorityBoost",
+            "GetProcessTimes",
+            "GetProcessVersion",
+            "GetProcessWorkingSetSize",
+            "GetProductInfo",
+            "GetShortPathNameW",
+            "GetStartupInfoW",
+            "GetStdHandle",
+            "GetStringTypeA",
+            "GetStringTypeExW",
+            "GetStringTypeW",
+            "GetSystemDefaultLCID",
+            "GetSystemDefaultLangID",
+            "GetSystemDirectoryA",
+            "GetSystemDirectoryW",
+            "GetSystemInfo",
+            "GetSystemPowerStatus",
+            "GetSystemTime",
+            "GetSystemTimeAdjustment",
+            "GetSystemTimeAsFileTime",
+            "GetSystemTimes",
+            "GetSystemWindowsDirectoryA",
+            "GetSystemWindowsDirectoryW",
+            "GetTempFileNameW",
+            "GetTempPathA",
+            "GetTempPathW",
+            "GetThreadId",
+            "GetThreadLocale",
+            "GetThreadPriority",
+            "GetThreadTimes",
+            "GetTickCount",
+            "GetTickCount64",
+            "GetTimeFormatW",
+            "GetTimeZoneInformation",
+            "GetUserDefaultLCID",
+            "GetUserDefaultLangID",
+            "GetUserGeoID",
+            "GetVersion",
+            "GetVolumeInformationW",
+            "GetWindowsDirectoryA",
+            "GetWindowsDirectoryW",
+            "GlobalMemoryStatus",
+            "InitializeSListHead",
+            "IsDBCSLeadByte",
+            "IsDBCSLeadByteEx",
+            "IsProcessorFeaturePresent",
+            "IsValidCodePage",
+            "IsValidLocale",
+            "LocalFileTimeToFileTime",
+            "MulDiv",
+            "QueryDepthSList",
+            "QueryDosDeviceW",
+            "QueryPerformanceCounter",
+            "QueryPerformanceFrequency",
+            "SystemTimeToFileTime",
+            "VerifyVersionInfoW",
+            "lstrcmpA",
+            "lstrcmpW",
+            "lstrcmpiA",
+            "lstrcmpiW",
+            "lstrlenA",
+            "lstrlenW",
+        };
+        static const char* const kNtdll[] = {
+            "NtQuerySystemTime",
+            "RtlCharToInteger",
+            "RtlCompareMemory",
+            "RtlEqualString",
+            "RtlEqualUnicodeString",
+            "RtlGetCurrentPeb",
+            "RtlGetLastNtStatus",
+            "RtlGetLastWin32Error",
+            "RtlGetVersion",
+            "RtlHashUnicodeString",
+            "RtlInitAnsiString",
+            "RtlInitUnicodeString",
+            "RtlIsNameLegalDOS8Dot3",
+            "RtlNtStatusToDosError",
+            "RtlNtStatusToDosErrorNoTeb",
+            "RtlSecondsSince1970ToTime",
+            "RtlTimeFieldsToTime",
+            "RtlTimeToSecondsSince1970",
+            "RtlUnicodeStringToInteger",
+        };
+        static const char* const kWs2[] = {
+            "FreeAddrInfoW",
+            "GetAddrInfoW",
+            "GetHostNameW",
+            "GetNameInfoW",
+            "WSAAddressToStringW",
+            "WSACancelBlockingCall",
+            "WSACloseEvent",
+            "WSAGetLastError",
+            "WSAGetServiceClassInfoW",
+            "WSAHtonl",
+            "WSAHtons",
+            "WSAIsBlocking",
+            "WSALookupServiceEnd",
+            "WSANtohl",
+            "WSANtohs",
+            "WSAResetEvent",
+            "WSASetEvent",
+            "WSAStringToAddressW",
+            "__WSAFDIsSet",
+            "freeaddrinfo",
+            "getaddrinfo",
+            "gethostname",
+            "getnameinfo",
+            "getprotobyname",
+            "getprotobynumber",
+            "getservbyname",
+            "getservbyport",
+            "htonl",
+            "htons",
+            "inet_addr",
+            "inet_ntoa",
+            "ntohl",
+            "ntohs",
+        };
+        const char* const* list = nullptr;
+        size_t count = 0u;
+        if (_stricmp(dll_name, "KERNEL32.dll") == 0 || _stricmp(dll_name, "KERNELBASE.dll") == 0) {
+            list = kK32;
+            count = sizeof(kK32) / sizeof(kK32[0]);
+        } else if (_stricmp(dll_name, "ntdll.dll") == 0) {
+            list = kNtdll;
+            count = sizeof(kNtdll) / sizeof(kNtdll[0]);
+        } else if (_stricmp(dll_name, "WS2_32.dll") == 0) {
+            list = kWs2;
+            count = sizeof(kWs2) / sizeof(kWs2[0]);
+        } else {
+            return nullptr;
+        }
+        const size_t start = ent8_rand32() % count;
+        for (size_t k = 0; k < count; ++k) {
+            const char* cand = list[(start + k) % count];
+            string low;
+            for (const char* p = cand; *p; ++p)
+                low.push_back(static_cast<char>(tolower(static_cast<unsigned char>(*p))));
+            if (used_lower.insert(low).second)
+                return cand;
+        }
+        return nullptr;
+    }
+
     uint32_t hide_sensitive_imports(PeFile* pe, uint8_t* buf, uint64_t buf_sz64, PIMAGE_OPTIONAL_HEADER64 opt,
                                     const function<uint32_t(const char*)>& keyed_hash_cstr,
                                     vector<HiddenIatEntry>& hidden_iats,
-                                    vector<pair<uint32_t, uint32_t>>& ro_restore_ranges) {
+                                    vector<pair<uint32_t, uint32_t>>& ro_restore_ranges, uint32_t decoy_rva_start,
+                                    uint32_t decoy_rva_end, uint32_t* decoy_rva_used_out) {
         auto resolve_core_export_name = [](const char* dll_name, const char* api_name, string& resolved_out) -> bool {
 #ifdef _WIN32
             static const char* const kCoreMods[] = {"kernel32.dll", "kernelbase.dll", "ntdll.dll", "ws2_32.dll"};
@@ -453,6 +675,7 @@ namespace ent8_stub {
                 };
                 vector<uint64_t> dummy_pool;
                 unordered_set<uint64_t> dummy_set;
+                unordered_set<string> used_lower;
                 for (size_t i = 0; i < max_thunks && ilt[i] != 0; ++i) {
                     if (ilt[i] & IMAGE_ORDINAL_FLAG64)
                         continue;
@@ -463,6 +686,10 @@ namespace ent8_stub {
                     const size_t fn_max = (size_t)(buf_sz64 - (ibn_rva + 2));
                     if (strnlen(fn, fn_max) == fn_max)
                         continue;
+                    string low;
+                    for (const char* p = fn; *p; ++p)
+                        low.push_back(static_cast<char>(tolower(static_cast<unsigned char>(*p))));
+                    used_lower.insert(move(low));
                     if (!is_sensitive(fn) && dummy_set.insert(ilt[i]).second)
                         dummy_pool.push_back(ilt[i]);
                 }
@@ -487,7 +714,10 @@ namespace ent8_stub {
                         }
                     }
                 }
-                if (dummy_pool.empty())
+                uint32_t decoy_cur = decoy_rva_used_out ? *decoy_rva_used_out : decoy_rva_start;
+                if (decoy_cur < decoy_rva_start)
+                    decoy_cur = decoy_rva_start;
+                if (dummy_pool.empty() && decoy_rva_end <= decoy_rva_start)
                     continue;
                 for (size_t i = 0; i < max_thunks && ilt[i] != 0 && hidden_iats.size() < 256; ++i) {
                     if (ilt[i] & IMAGE_ORDINAL_FLAG64)
@@ -507,15 +737,36 @@ namespace ent8_stub {
                     string resolved_name;
                     if (!resolve_core_export_name(dll_name, fn, resolved_name))
                         continue;
+                    uint64_t replacement_thunk = 0u;
+                    if (decoy_rva_end > decoy_cur + 4u) {
+                        if (const char* dn = pick_unique_decoy_export(dll_name, used_lower)) {
+                            const size_t dlen = strlen(dn);
+                            const uint32_t rec_sz = static_cast<uint32_t>((2u + dlen + 1u + 1u) & ~1u);
+                            if (decoy_cur + rec_sz <= decoy_rva_end &&
+                                static_cast<uint64_t>(decoy_cur) + rec_sz <= buf_sz64) {
+                                memset(buf + decoy_cur, 0, rec_sz);
+                                memcpy(buf + decoy_cur + 2u, dn, dlen);
+                                replacement_thunk = static_cast<uint64_t>(decoy_cur);
+                                decoy_cur += rec_sz;
+                            }
+                        }
+                    }
+                    if (replacement_thunk == 0u) {
+                        if (dummy_pool.empty())
+                            continue;
+                        replacement_thunk = dummy_pool[ent8_rand32() % dummy_pool.size()];
+                    }
                     uint32_t h = keyed_hash_cstr(resolved_name.c_str());
                     uint32_t slot_rva = iat_rva + (uint32_t)(i * sizeof(uint64_t));
                     hidden_iats.push_back({slot_rva, h});
                     memset(buf + ibn_rva, 0, 2 + fn_len);
-                    ilt[i] = dummy_pool[ent8_rand32() % dummy_pool.size()];
+                    ilt[i] = replacement_thunk;
                     if (auto* sec_hdr = pe->section_at_rva(slot_rva)) {
                         mark_section_rw_for_init(sec_hdr, ro_restore_ranges);
                     }
                 }
+                if (decoy_rva_used_out)
+                    *decoy_rva_used_out = decoy_cur;
             }
         }
         return total_imp_count;
@@ -525,20 +776,34 @@ namespace ent8_stub {
                                           const vector<Ent8Engine::str_cand_t>& cached_str_cands, uint32_t max_str_cap,
                                           const vector<pair<uint32_t, uint32_t>>& lazy_str_spans,
                                           vector<EncStrEntry>& enc_strings,
-                                          vector<pair<uint32_t, uint32_t>>& ro_restore_ranges) {
+                                          vector<pair<uint32_t, uint32_t>>& ro_restore_ranges,
+                                          const StrCipherParams* preset) {
         StrCipherParams params{};
-        uint8_t str_rot = (uint8_t)(5 + (ent8_rand32() % 11));
-        uint32_t str_mul = (ent8_rand32() | 1u) | 0x01000001u;
-        uint8_t aff_mul = (uint8_t)((ent8_rand32() & 0xFEu) | 1u);
-        if (aff_mul == 1u)
-            aff_mul = 0xB5u;
-        uint8_t aff_inv = 1u;
-        for (int ni = 0; ni < 4; ++ni)
-            aff_inv = (uint8_t)(aff_inv * (uint8_t)(2u - aff_mul * aff_inv));
-        params.str_rot = str_rot;
-        params.str_mul = str_mul;
-        params.aff_mul = aff_mul;
-        params.aff_inv = aff_inv;
+        if (preset) {
+            params = *preset;
+        } else {
+            params.str_rot = (uint8_t)(5 + (ent8_rand32() % 11));
+            params.str_mul = (ent8_rand32() | 1u) | 0x01000001u;
+            params.aff_mul = (uint8_t)((ent8_rand32() & 0xFEu) | 1u);
+            if (params.aff_mul == 1u)
+                params.aff_mul = 0xB5u;
+            params.aff_inv = 1u;
+            for (int ni = 0; ni < 4; ++ni)
+                params.aff_inv = (uint8_t)(params.aff_inv * (uint8_t)(2u - params.aff_mul * params.aff_inv));
+            params.m0 = ent8_rand32() | 0x01010101u;
+            params.m1 = ent8_rand32() | 0x01010101u;
+            params.m2 = ent8_rand32() | 0x01010101u;
+            params.m3 = ent8_rand32() | 0x01010101u;
+            params.m4 = ent8_rand32() | 0x01010101u;
+            params.m5 = ent8_rand32() | 0x01010101u;
+            params.m6 = ent8_rand32() | 0x01010101u;
+            params.m7 = ent8_rand32() | 0x01010101u;
+            params.f0 = ent8_rand32() | 0x01010101u;
+            params.f1 = ent8_rand32() | 0x01010101u;
+        }
+        const uint8_t str_rot = params.str_rot;
+        const uint32_t str_mul = params.str_mul;
+        const uint8_t aff_mul = params.aff_mul;
 
         if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
             if (auto* sec_rdata = pe->section(".rdata")) {
@@ -1080,7 +1345,7 @@ namespace ent8_stub {
                     if (cmode == 0u) {
                         // Mode 0: Dual-key ARX + odd-multiply stream cipher
                         for (uint32_t j = 0; j < cand.blen; ++j) {
-                            uint32_t st = (skey0 + (j * 0x9E3779B1u)) ^ skey1;
+                            uint32_t st = (skey0 + (j * params.m0)) ^ skey1;
                             st = ((st << str_rot) | (st >> (32 - str_rot))) * str_mul;
                             st ^= (st >> 16);
                             st ^= (st >> 8);
@@ -1089,12 +1354,12 @@ namespace ent8_stub {
                     } else if (cmode == 1u) {
                         // Mode 1: 3-round XTEA Feistel block-keystream cipher
                         for (uint32_t j = 0; j < cand.blen; ++j) {
-                            uint32_t v0 = skey0 ^ (j * 0x85EBCA6Bu);
-                            uint32_t v1 = skey1 + (j * 0xC2B2AE35u);
-                            uint32_t sum = 0x9E3779B9u;
+                            uint32_t v0 = skey0 ^ (j * params.m1);
+                            uint32_t v1 = skey1 + (j * params.m2);
+                            uint32_t sum = params.m3;
                             for (int r = 0; r < 3; ++r) {
                                 v0 += ((((v1 << 4) ^ (v1 >> 5)) + v1) ^ (sum + skey0));
-                                sum += 0x9E3779B9u;
+                                sum += params.m3;
                                 v1 += ((((v0 << 4) ^ (v0 >> 5)) + v0) ^ (sum + skey1));
                             }
                             uint32_t fold = v0 ^ v1 ^ (v0 >> 16);
@@ -1103,8 +1368,8 @@ namespace ent8_stub {
                     } else if (cmode == 2u) {
                         // Mode 2: Non-XOR modular-inverse multiplicative affine byte cipher
                         for (uint32_t j = 0; j < cand.blen; ++j) {
-                            uint32_t mix0 = skey0 + (j * 0x27D4EB2Du);
-                            uint32_t mix1 = skey1 ^ (j * 0x165667B1u);
+                            uint32_t mix0 = skey0 + (j * params.m4);
+                            uint32_t mix1 = skey1 ^ (j * params.m5);
                             uint8_t k_add = (uint8_t)(mix0 ^ (mix0 >> 16));
                             uint8_t k_xor = (uint8_t)(mix1 ^ (mix1 >> 13));
                             uint8_t p = buf[cand.rva + j];
@@ -1114,8 +1379,8 @@ namespace ent8_stub {
                         // Mode 3: Stateful ciphertext-feedback ARX ratchet cipher
                         uint32_t state = skey0 ^ ((skey1 << 13) | (skey1 >> 19));
                         for (uint32_t j = 0; j < cand.blen; ++j) {
-                            uint32_t mix = state + 0x85EBCA6Bu + j;
-                            mix = ((mix << 7) | (mix >> 25)) * 0xC2B2AE35u;
+                            uint32_t mix = state + params.m6 + j;
+                            mix = ((mix << 7) | (mix >> 25)) * params.m2;
                             uint8_t ks = (uint8_t)(mix ^ (mix >> 16));
                             uint8_t s8 = (uint8_t)(state >> 8);
                             uint8_t p = buf[cand.rva + j];
@@ -1126,13 +1391,13 @@ namespace ent8_stub {
                         }
                     } else {
                         // Mode 4: 4-round ARX Feistel sponge with ciphertext feedback & affine layer
-                        uint32_t s0 = skey0 ^ 0xA5A55A5Au;
-                        uint32_t s1 = skey1 + 0x3C6EF372u;
+                        uint32_t s0 = skey0 ^ params.f0;
+                        uint32_t s1 = skey1 + params.f1;
                         for (uint32_t j = 0; j < cand.blen; ++j) {
-                            uint32_t t0 = s0 + (j * 0x9E3779B1u);
-                            uint32_t t1 = s1 ^ (j * 0x85EBCA6Bu);
+                            uint32_t t0 = s0 + (j * params.m0);
+                            uint32_t t1 = s1 ^ (j * params.m1);
                             for (int r = 0; r < 4; ++r) {
-                                uint32_t f = ((t1 << 7) | (t1 >> 25)) * 0xC2B2AE35u;
+                                uint32_t f = ((t1 << 7) | (t1 >> 25)) * params.m7;
                                 uint32_t nxt = t0 ^ (f + t1);
                                 t0 = t1;
                                 t1 = nxt;
@@ -1142,7 +1407,7 @@ namespace ent8_stub {
                             uint8_t c = (uint8_t)(((uint8_t)(p ^ ks)) * aff_mul);
                             buf[cand.rva + j] = c;
                             s0 = ((s0 << 9) | (s0 >> 23)) + (uint32_t)c;
-                            s1 = ((s1 >> 7) | (s1 << 25)) ^ (s0 * 0x27D4EB2Du);
+                            s1 = ((s1 >> 7) | (s1 << 25)) ^ (s0 * params.m4);
                         }
                     }
 

@@ -600,6 +600,29 @@ class Ent8Engine {
     uint32_t lazy_str_mul_ = 0x01000001u;
     uint8_t lazy_aff_mul_ = 0xB5u;
     uint8_t lazy_aff_inv_ = 0x9Du;
+
+    struct CipherConsts {
+        uint32_t m0 = 1u;
+        uint32_t m1 = 1u;
+        uint32_t m2 = 1u;
+        uint32_t m3 = 1u;
+        uint32_t m4 = 1u;
+        uint32_t m5 = 1u;
+        uint32_t m6 = 1u;
+        uint32_t m7 = 1u;
+        uint32_t f0 = 1u;
+        uint32_t f1 = 1u;
+        uint32_t arx_s0 = 1u;
+        uint32_t arx_rmul = 1u;
+        uint32_t desc_step = 1u;
+        uint32_t tbl_c0 = 1u;
+        uint32_t tbl_c1 = 1u;
+        uint32_t tbl_c2 = 1u;
+        uint32_t tbl_c3 = 1u;
+    } cipher_c_{};
+
+    uint32_t decoy_ibn_end_off_ = 0u;
+    uint32_t decoy_ibn_start_off_ = 0u;
     vector<LazyStrMeta> lazy_strings_;
     unordered_map<uint32_t, size_t> lazy_site_by_lea_rva_;
     vector<LazyStrSite> lazy_sites_;

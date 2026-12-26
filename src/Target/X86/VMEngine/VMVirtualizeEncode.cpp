@@ -1365,8 +1365,8 @@ namespace ent8_vm {
                 }
             }
             if (!fused) {
-                if (!encode_vm_insn(insns[idx], s.op_map, s.reg_perm, s.imm_blind, s.plain_bc, s.used_ops,
-                                    img_buf_base, img_buf_size, allow_rip_lea, lazy_str_spans, nonexec_ranges))
+                if (!encode_vm_insn(insns[idx], s.op_map, s.reg_perm, s.imm_blind, s.plain_bc, s.used_ops, img_buf_base,
+                                    img_buf_size, allow_rip_lea, lazy_str_spans, nonexec_ranges))
                     return false;
                 ++idx;
             }

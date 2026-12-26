@@ -94,8 +94,8 @@ static void emit_leading_vm_noise(VmSite& s, Ent8FastRng& rng) {
 }
 
 static bool try_encode_multiblock_region(const vector<Ent8Engine::CodeInsn>& insns, int unit_id, size_t start_idx,
-                                         VmSite& out_site, size_t& out_count, Ent8FastRng& rng,
-                                         uint64_t img_buf_base, uint64_t img_buf_size, bool allow_rip_lea,
+                                         VmSite& out_site, size_t& out_count, Ent8FastRng& rng, uint64_t img_buf_base,
+                                         uint64_t img_buf_size, bool allow_rip_lea,
                                          const vector<pair<uint32_t, uint32_t>>* lazy_str_spans,
                                          const vector<pair<uint32_t, uint32_t>>* nonexec_ranges) {
     if (start_idx + 2u >= insns.size())

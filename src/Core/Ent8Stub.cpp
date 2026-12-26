@@ -2320,7 +2320,7 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
 
         // Copy encrypted blob into staging buffer and decrypt in-place.
         a.cld();
-        a.mov(x86::r14, x86::qword_ptr(x86::rsp, pk_tmp)); // tmp_base
+        a.mov(x86::r14, x86::qword_ptr(x86::rsp, pk_tmp));      // tmp_base
         a.mov(x86::r13, x86::qword_ptr(x86::rsp, pk_meta_ptr)); // meta_ptr
         a.mov(x86::rsi, x86::qword_ptr(x86::rsp, pk_sec_base)); // sec_base
         a.mov(x86::rdi, x86::r14);
@@ -2345,7 +2345,10 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.add(x86::r8d, x86::r10d);
         a.rol(x86::r8d, x86::cl);
         a.xor_(x86::dword_ptr(x86::r14, x86::rbx), x86::r8d);
-        if ((ent8_rand32() & 1u) == 0u) a.add(x86::ebx, 4); else a.lea(x86::ebx, x86::dword_ptr(x86::rbx, 4));
+        if ((ent8_rand32() & 1u) == 0u)
+            a.add(x86::ebx, 4);
+        else
+            a.lea(x86::ebx, x86::dword_ptr(x86::rbx, 4));
         a.jmp(pk_dec_dw);
         a.bind(pk_dec_tail_chk);
         a.cmp(x86::ebx, x86::edi);
@@ -2374,7 +2377,7 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         // Unpack staging buffer into sec_code (mode 1 = LZ4 raw block, mode 0 = raw copy).
         a.cld();
         a.mov(x86::r13, x86::qword_ptr(x86::rsp, pk_meta_ptr));
-        a.mov(x86::rsi, x86::qword_ptr(x86::rsp, pk_tmp)); // src = tmp_base
+        a.mov(x86::rsi, x86::qword_ptr(x86::rsp, pk_tmp));      // src = tmp_base
         a.mov(x86::rdi, x86::qword_ptr(x86::rsp, pk_sec_base)); // dst = sec_base
         a.cmp(x86::dword_ptr(x86::r13, static_cast<int32_t>(offsetof(PackMeta, mode))), 0);
         a.je(pk_raw_copy);
@@ -2471,8 +2474,15 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.bind(pk_lz4_m_cp);
         a.mov(x86::dl, x86::byte_ptr(x86::r10));
         a.mov(x86::byte_ptr(x86::rdi), x86::dl);
-        if ((ent8_rand32() & 1u) == 0u) { a.inc(x86::r10); a.inc(x86::rdi); a.dec(x86::ecx); }
-        else { a.lea(x86::rdi, x86::qword_ptr(x86::rdi, 1)); a.lea(x86::r10, x86::qword_ptr(x86::r10, 1)); a.sub(x86::ecx, 1); }
+        if ((ent8_rand32() & 1u) == 0u) {
+            a.inc(x86::r10);
+            a.inc(x86::rdi);
+            a.dec(x86::ecx);
+        } else {
+            a.lea(x86::rdi, x86::qword_ptr(x86::rdi, 1));
+            a.lea(x86::r10, x86::qword_ptr(x86::r10, 1));
+            a.sub(x86::ecx, 1);
+        }
         a.jnz(pk_lz4_m_cp);
         a.jmp(pk_lz4_lp);
 
@@ -2557,7 +2567,10 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.add(x86::r8d, x86::r10d);
             a.rol(x86::r8d, x86::cl);
             a.xor_(x86::dword_ptr(x86::r14, x86::rbx), x86::r8d);
-            if ((ent8_rand32() & 1u) == 0u) a.add(x86::ebx, 4); else a.lea(x86::ebx, x86::dword_ptr(x86::rbx, 4));
+            if ((ent8_rand32() & 1u) == 0u)
+                a.add(x86::ebx, 4);
+            else
+                a.lea(x86::ebx, x86::dword_ptr(x86::rbx, 4));
             a.jmp(td_dw);
             a.bind(td_tc);
             a.cmp(x86::ebx, x86::edi);
@@ -2654,7 +2667,10 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             a.add(x86::r8d, x86::r10d);
             a.rol(x86::r8d, x86::cl);
             a.xor_(x86::dword_ptr(x86::r14, x86::rbx), x86::r8d);
-            if ((ent8_rand32() & 1u) == 0u) a.add(x86::ebx, 4); else a.lea(x86::ebx, x86::dword_ptr(x86::rbx, 4));
+            if ((ent8_rand32() & 1u) == 0u)
+                a.add(x86::ebx, 4);
+            else
+                a.lea(x86::ebx, x86::dword_ptr(x86::rbx, 4));
             a.jmp(rd_dw);
             a.bind(rd_tc);
             a.cmp(x86::ebx, x86::edi);

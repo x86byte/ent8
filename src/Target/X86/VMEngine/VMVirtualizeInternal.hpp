@@ -270,9 +270,8 @@ namespace ent8_vm {
                             const VmImmBlind& ib, vector<uint8_t>& bc, array<bool, VM_OP_COUNT>& used_ops);
     bool encode_vm_insn(const Ent8Engine::CodeInsn& ins, const array<uint8_t, VM_OP_COUNT>& op_map,
                         const array<uint8_t, 16>& reg_perm, const VmImmBlind& ib, vector<uint8_t>& bc,
-                        array<bool, VM_OP_COUNT>& used_ops, uint64_t img_buf_base = 0ULL,
-                        uint64_t img_buf_size = 0ULL, bool allow_rip_lea = false,
-                        const vector<pair<uint32_t, uint32_t>>* lazy_str_spans = nullptr,
+                        array<bool, VM_OP_COUNT>& used_ops, uint64_t img_buf_base = 0ULL, uint64_t img_buf_size = 0ULL,
+                        bool allow_rip_lea = false, const vector<pair<uint32_t, uint32_t>>* lazy_str_spans = nullptr,
                         const vector<pair<uint32_t, uint32_t>>* nonexec_ranges = nullptr);
     uint32_t vm_rotl32(uint32_t x, uint8_t r);
     void init_vm_site_keys(VmSite& s, Ent8FastRng& rng);

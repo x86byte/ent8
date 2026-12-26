@@ -651,7 +651,7 @@ int main() {
         uint64_t d = taskmgr::run_workload(12);
         printf("cpp_taskmgr ok digest=%016llx\n", static_cast<unsigned long long>(d));
         return 0;
-    } catch (const exception& e) {
+    } catch (const std::exception& e) {
         fprintf(stderr, "cpp_taskmgr error: %s\n", e.what());
         return 1;
     }

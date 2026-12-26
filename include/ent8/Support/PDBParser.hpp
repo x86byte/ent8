@@ -31,6 +31,15 @@ class PdbReader {
         string name;
     };
 
+    struct EhFrameFde {
+        uint32_t begin_rva = 0;
+        uint32_t end_rva = 0;
+        bool has_lsda = false;
+        bool has_personality = false;
+    };
+
+    static bool parse_eh_frame(PeFile* pe, vector<EhFrameFde>& out_fdes, bool& out_has_dwarf_eh);
+
     explicit PdbReader(PeFile* pe);
     vector<FuncInfo> enumerate_functions();
     bool used_pdb() const;

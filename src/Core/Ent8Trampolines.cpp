@@ -125,8 +125,11 @@ void Ent8Engine::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
                         }
                         const uint32_t needed = static_cast<uint32_t>(dedup.size() * stride);
                         const uint32_t align_off = (total_size_used + 15u) & ~15u;
+                        const uint32_t oep_reserve = min<uint32_t>(128u * 1024u, sec->SizeOfRawData / 4u);
+                        const uint32_t cfg_lim = (sec->SizeOfRawData > oep_reserve) ? (sec->SizeOfRawData - oep_reserve)
+                                                                                    : sec->SizeOfRawData;
                         const uint64_t dst_rva64 = static_cast<uint64_t>(sec->VirtualAddress) + align_off;
-                        if (needed > 0 && align_off + needed <= sec->SizeOfRawData && dst_rva64 + needed <= bsz) {
+                        if (needed > 0 && align_off + needed <= cfg_lim && dst_rva64 + needed <= bsz) {
                             vector<uint8_t> cfg_tbl(needed, 0);
                             for (size_t i = 0; i < dedup.size(); ++i) {
                                 memcpy(cfg_tbl.data() + i * stride, &dedup[i].first, 4);
@@ -487,7 +490,9 @@ void Ent8Engine::emit_trampolines(PIMAGE_SECTION_HEADER sec) {
             swap(f5_list[i - 1u], f5_list[j]);
         }
         uint32_t bcur = (total_size_used + 15u) & ~15u;
-        const uint32_t sec_lim = sec ? sec->SizeOfRawData : 0u;
+        const uint32_t oep_reserve = sec ? min<uint32_t>(128u * 1024u, sec->SizeOfRawData / 4u) : 0u;
+        const uint32_t sec_lim = (sec && sec->SizeOfRawData > oep_reserve) ? (sec->SizeOfRawData - oep_reserve)
+                                                                           : (sec ? sec->SizeOfRawData : 0u);
         for (size_t fi : f5_list) {
             const uint32_t sidx = fn_to_slot[fi];
             const uint32_t slot_rva = tramp_table_rva_ + sidx * static_cast<uint32_t>(sizeof(uint64_t));
@@ -870,7 +875,9 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
     {
         Ent8FastRng decoy_rng{};
         uint32_t cursor = (total_size_used + 15u) & ~15u;
-        uint32_t sec_limit = sec_code->SizeOfRawData;
+        const uint32_t oep_reserve = min<uint32_t>(128u * 1024u, sec_code->SizeOfRawData / 4u);
+        uint32_t sec_limit =
+            (sec_code->SizeOfRawData > oep_reserve) ? (sec_code->SizeOfRawData - oep_reserve) : sec_code->SizeOfRawData;
         vector<uint32_t> decoy_rvas;
         constexpr int kNumDecoys = 24;
         int emitted_decoys = 0;

@@ -885,18 +885,41 @@ bool Ent8Engine::index_reloc_refs() {
         if (op != 0xE8u && op != 0xE9u)
             return false;
         const bool is_e9_thunk = (raw[tgt_rva] == 0xE9u);
-        bool is_iat_jmp_thunk = false;
-        if (!pe->is_x86() && (uint64_t)tgt_rva + 6u <= buf_sz64 && raw[tgt_rva] == 0xFFu &&
-            raw[tgt_rva + 1u] == 0x25u) {
-            int32_t disp = 0;
-            memcpy(&disp, raw + tgt_rva + 2u, 4u);
-            const int64_t slot = static_cast<int64_t>(tgt_rva) + 6 + disp;
-            const int64_t t_beg = txt->VirtualAddress;
-            const int64_t t_end = t_beg + max<int64_t>(txt->Misc.VirtualSize, txt->SizeOfRawData);
-            if (slot >= 0 && static_cast<uint64_t>(slot) + 8u <= buf_sz64 && (slot < t_beg || slot >= t_end))
-                is_iat_jmp_thunk = true;
+        bool is_tiny_stub = false;
+        if (!pe->is_x86()) {
+            const uint8_t b0 = raw[tgt_rva];
+            if (b0 == 0xC3u) {
+                // Standalone 1-byte `ret` shim (e.g. Rust __rust_no_alloc_shim_is_unstable_v2).
+                is_tiny_stub = true;
+            } else if ((uint64_t)tgt_rva + 3u <= buf_sz64 &&
+                       ((b0 == 0xC2u && raw[tgt_rva + 1u] == 0x00u && raw[tgt_rva + 2u] == 0x00u) ||
+                        ((b0 == 0x31u || b0 == 0x33u) && raw[tgt_rva + 1u] == 0xC0u && raw[tgt_rva + 2u] == 0xC3u) ||
+                        (b0 == 0xB0u && raw[tgt_rva + 2u] == 0xC3u))) {
+                // Standalone `ret 0`, `xor eax, eax; ret`, or `mov al, imm8; ret`.
+                is_tiny_stub = true;
+            } else if ((uint64_t)tgt_rva + 6u <= buf_sz64 && b0 == 0xB8u && raw[tgt_rva + 5u] == 0xC3u) {
+                // Standalone `mov eax, imm32; ret`.
+                is_tiny_stub = true;
+            }
         }
-        if (!is_e9_thunk && !is_iat_jmp_thunk)
+        bool is_iat_jmp_thunk = false;
+        if (!pe->is_x86()) {
+            const uint32_t joff = ((uint64_t)tgt_rva + 7u <= buf_sz64 && raw[tgt_rva] == 0x48u &&
+                                   raw[tgt_rva + 1u] == 0xFFu && raw[tgt_rva + 2u] == 0x25u)
+                                      ? 1u
+                                      : 0u;
+            if ((uint64_t)tgt_rva + joff + 6u <= buf_sz64 && raw[tgt_rva + joff] == 0xFFu &&
+                raw[tgt_rva + joff + 1u] == 0x25u) {
+                int32_t disp = 0;
+                memcpy(&disp, raw + tgt_rva + joff + 2u, 4u);
+                const int64_t slot = static_cast<int64_t>(tgt_rva) + joff + 6 + disp;
+                const int64_t t_beg = txt->VirtualAddress;
+                const int64_t t_end = t_beg + max<int64_t>(txt->Misc.VirtualSize, txt->SizeOfRawData);
+                if (slot >= 0 && static_cast<uint64_t>(slot) + 8u <= buf_sz64 && (slot < t_beg || slot >= t_end))
+                    is_iat_jmp_thunk = true;
+            }
+        }
+        if (!is_e9_thunk && !is_iat_jmp_thunk && !is_tiny_stub)
             return false;
         const uint32_t tgt_off = tgt_rva - txt->VirtualAddress;
         auto it = upper_bound(fn_spans.begin(), fn_spans.end(), tgt_off,
@@ -1734,7 +1757,7 @@ void Ent8Engine::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     sec_keys_ = sec_keys;
     sec_code_ = sec_code;
     sec_stub_ = sec_stub;
-    stub_entry_off_ = sec_stub ? ((4u + (ent8_rand32() % 40u)) * 16u) : 0u;
+    stub_entry_off_ = sec_stub ? ((4u + (ent8_rand32() % 24u)) * 16u) : 0u;
     stub_prologue_mode_ = (uint8_t)(ent8_rand32() % 4u);
     stub_prologue_bytes_.clear();
     if (sec_stub) {
@@ -1913,6 +1936,11 @@ void Ent8Engine::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
         (sec_code && pe->buffer()) ? (pe->buffer()->data() + sec_code->VirtualAddress) : nullptr;
     prepare_lazy_strings(sec_keys, sec_code, textx_consumed, work_indices);
     approx_consumed.store(textx_consumed, memory_order_relaxed);
+    // Reserve dedicated tail headroom in sec_code for CFG table, bounce thunks, decoys, OEP VM, and integrity manifest.
+    const size_t textx_tail_reserve = (textx_cap >= 1024u * 1024u)
+                                          ? min<size_t>(512u * 1024u, max<size_t>(256u * 1024u, textx_cap / 12u))
+                                          : (textx_cap / 4u);
+    const size_t textx_body_cap = (textx_cap > textx_tail_reserve) ? (textx_cap - textx_tail_reserve) : 0u;
     atomic<int> global_timing{0};
     atomic<int> global_dead_aa{0};
     mutex commit_mtx;
@@ -1941,8 +1969,8 @@ void Ent8Engine::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
             const size_t fi = work_indices[k];
             auto func = functions.begin() + (ptrdiff_t)fi;
 
-            if (textx_cap > 0 &&
-                (uint64_t)approx_consumed.load(memory_order_relaxed) + func->size + 4096u > (textx_cap * 97u) / 100u) {
+            if (textx_body_cap > 0 && (uint64_t)approx_consumed.load(memory_order_relaxed) + func->size + 4096u >
+                                          (textx_body_cap * 97u) / 100u) {
                 vector<pre_insn_t>().swap(func->pre_insns);
                 lock_guard<mutex> lk(commit_mtx);
                 failed_or_skipped.push_back(fi);
@@ -1950,7 +1978,7 @@ void Ent8Engine::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
             }
             const bool budget_light =
                 (config_.profile == ProtectionProfile::Light) ||
-                (textx_cap > 0 && approx_consumed.load(memory_order_relaxed) >= (textx_cap * 88u) / 100u);
+                (textx_body_cap > 0 && approx_consumed.load(memory_order_relaxed) >= (textx_body_cap * 85u) / 100u);
 
             const char* phase = "rehydrate";
             if (!rehydrate_function(*func)) {
@@ -2626,7 +2654,7 @@ void Ent8Engine::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
             {
                 lock_guard<mutex> lk(commit_mtx);
                 if (!failed && !func->compacted_code.empty() && textx_base &&
-                    (uint64_t)textx_consumed + func->compacted_size <= (uint64_t)textx_cap) {
+                    (uint64_t)textx_consumed + func->compacted_size <= (uint64_t)textx_body_cap) {
                     uint8_t* dst = textx_base + textx_consumed;
                     memcpy(dst, func->compacted_code.data(), func->compacted_code.size());
                     func->reloc_base_va = (uint64_t)dst;

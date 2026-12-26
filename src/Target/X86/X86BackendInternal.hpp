@@ -152,7 +152,8 @@ namespace ent8_x86 {
         uint32_t superops_fused = 0u;
     };
 
-    void x86_arx_feistel_crypt(uint8_t* data, uint32_t len, uint32_t key, uint32_t mul, uint32_t add);
+    void x86_arx_feistel_crypt(uint8_t* data, uint32_t len, uint32_t key, uint32_t mul, uint32_t add, uint32_t seed0,
+                               uint32_t r_mul);
     uint32_t x86_fnv1a_span(const uint8_t* p, size_t n, uint32_t basis, uint32_t prime, uint8_t rot);
     uint32_t x86_fnv1a_cstr(const char* s, uint32_t basis, uint32_t prime, uint8_t rot);
     bool x86_is_printable(uint8_t c);

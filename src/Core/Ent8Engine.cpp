@@ -55,20 +55,53 @@ static thread_local int g_tl_active_fa_fid = -1;
 
 Ent8Engine::Ent8Engine(PeFile* pe) : pe(pe) {
     (void)get_tl_engine_decoder();
-    seal_hash_basis_ = ent8_rand32() | 0x01010101u;
-    if (seal_hash_basis_ == 0x811C9DC5u)
-        seal_hash_basis_ ^= 0x9E3779B9u;
-    seal_hash_prime_ = (ent8_rand32() | 0x01000001u);
-    if (seal_hash_prime_ == 0x01000193u)
-        seal_hash_prime_ ^= 0x02040810u;
-    seal_mask_mul_ = (ent8_rand32() | 0x01000001u);
+    auto pick_non_classic_u32 = []() -> uint32_t {
+        static constexpr uint32_t kBanned[] = {
+            0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Du, 0x165667B1u, 0x9E3779B1u,
+            0xA53C9E37u, 0xA5A55A5Au, 0x3C6EF372u, 0x01000193u, 0x811C9DC5u,
+        };
+        for (;;) {
+            uint32_t v = ent8_rand32() | 0x01010101u;
+            bool bad = false;
+            for (uint32_t b : kBanned) {
+                if (v == b) {
+                    bad = true;
+                    break;
+                }
+            }
+            if (!bad)
+                return v;
+        }
+    };
+    seal_hash_basis_ = pick_non_classic_u32();
+    seal_hash_prime_ = pick_non_classic_u32();
+    seal_mask_mul_ = pick_non_classic_u32();
     seal_hash_rot_ = (uint8_t)(1u + (ent8_rand32() % 29u));
-    cookie_ok_ = (ent8_rand32() | 0x01010101u);
+    cookie_ok_ = pick_non_classic_u32();
     if (cookie_ok_ == ENT8_TAMPER_COOKIE_OK)
-        cookie_ok_ ^= 0x9E3779B9u;
-    cookie_poison_ = (ent8_rand32() | 0x01010101u);
+        cookie_ok_ ^= pick_non_classic_u32();
+    cookie_poison_ = pick_non_classic_u32();
     if (cookie_poison_ == cookie_ok_ || cookie_poison_ == 0x5A3C96C3u)
-        cookie_poison_ ^= 0xA5A55A5Au;
+        cookie_poison_ ^= pick_non_classic_u32();
+    cipher_c_.m0 = pick_non_classic_u32();
+    cipher_c_.m1 = pick_non_classic_u32();
+    cipher_c_.m2 = pick_non_classic_u32();
+    cipher_c_.m3 = pick_non_classic_u32();
+    cipher_c_.m4 = pick_non_classic_u32();
+    cipher_c_.m5 = pick_non_classic_u32();
+    cipher_c_.m6 = pick_non_classic_u32();
+    cipher_c_.m7 = pick_non_classic_u32();
+    cipher_c_.f0 = pick_non_classic_u32();
+    cipher_c_.f1 = pick_non_classic_u32();
+    cipher_c_.arx_s0 = pick_non_classic_u32();
+    cipher_c_.arx_rmul = pick_non_classic_u32();
+    cipher_c_.desc_step = pick_non_classic_u32();
+    cipher_c_.tbl_c0 = pick_non_classic_u32();
+    cipher_c_.tbl_c1 = pick_non_classic_u32();
+    cipher_c_.tbl_c2 = pick_non_classic_u32();
+    cipher_c_.tbl_c3 = pick_non_classic_u32();
+    lazy_tbl_mul_ = pick_non_classic_u32();
+    lazy_tbl_key_ = pick_non_classic_u32();
 }
 
 uint32_t Ent8Engine::keyed_hash_span(const uint8_t* p, size_t n) const {

@@ -22,6 +22,8 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace std;
@@ -108,6 +110,49 @@ namespace ent8_x86 {
         uint32_t encode(uint32_t v) const { return ((v ^ k) * mul) + add; }
     };
 
+    struct X86EphemStrMeta {
+        uint32_t rva = 0u;
+        uint32_t len_mode = 0u; // (blen & 0x00FFFFFF) | (mode << 24)
+        uint32_t key0 = 0u;     // plaintext key0 (XOR'd with rt_vm_key in table)
+        uint32_t key1 = 0u;     // plaintext key1 (XOR'd with rt_vm_key in table)
+    };
+
+    struct X86MvmEnv {
+        uint32_t img_base = 0u;
+        uint32_t rt_key_rva = 0u;
+        uint32_t rt_key_expected = 0u;
+        uint32_t pool_rva = 0u;
+        uint32_t pool_cnt = 0u;
+        uint32_t call_ctx_rva = 0u;
+        uint32_t call_ctx_cnt = 0u;
+        uint32_t call_lock_rva = 0u;
+        uint32_t ephem_helper_rva = 0u;
+        uint32_t ephem_tbl_rva = 0u;
+        uint32_t ephem_tbl_cnt = 0u;
+        uint32_t ephem_tbl_k1 = 0u;
+        uint32_t ephem_tbl_mul = 0u;
+        // Maps orig_rva of a push imm32 (hl_reloc) to ephem_tbl index.
+        const std::unordered_map<uint32_t, uint32_t>* push_ephem_idx = nullptr;
+        // Maps orig_rva of a call insn to (argc | (arg_mask << 8)).
+        const std::unordered_map<uint32_t, uint32_t>* call_ephem_info = nullptr;
+        // Original HIGHLOW reloc RVAs (to detect absolute memory operands & push RVAs).
+        const std::unordered_set<uint32_t>* orig_hl_rvas = nullptr;
+        // When >= 0, emit MVM_VMEXIT for fall-through to this orig_rva.
+        uint32_t exit_target_rva = 0u;
+        bool has_exit_target = false;
+        bool max_mode = false;
+    };
+
+    struct X86MvmResult {
+        vector<uint8_t> entry_bytes;          // small stub placed at function entry (no inline bytecode!)
+        vector<uint8_t> blob_bytes;           // out-of-line VM engine + shuffled htab + encrypted bytecode
+        uint32_t entry_to_blob_off = 0u;      // offset inside entry_bytes of rel32 jmp to blob offset 0 (rel_size=4)
+        vector<uint32_t> blob_rva_patch_offs; // offsets in blob_bytes of 4-byte blob_rva immediates to patch
+        uint32_t insns_lifted = 0u;
+        uint32_t superops_fused = 0u;
+    };
+
+    void x86_arx_feistel_crypt(uint8_t* data, uint32_t len, uint32_t key, uint32_t mul, uint32_t add);
     uint32_t x86_fnv1a_span(const uint8_t* p, size_t n, uint32_t basis, uint32_t prime, uint8_t rot);
     uint32_t x86_fnv1a_cstr(const char* s, uint32_t basis, uint32_t prime, uint8_t rot);
     bool x86_is_printable(uint8_t c);
@@ -122,5 +167,7 @@ namespace ent8_x86 {
                             const X86VmImmBlind& blind, vector<uint8_t>& bc, array<bool, X86VM_COUNT>& used);
     bool emit_x86_vm_sequence(const vector<X86Insn>& insns, size_t lo, size_t hi, vector<uint8_t>& out_bytes,
                               Ent8FastRng& rng);
+    bool emit_x86_vm_region(const vector<X86Insn>& insns, size_t lo, size_t hi, const X86MvmEnv& env, X86MvmResult& out,
+                            Ent8FastRng& rng);
 
 } // namespace ent8_x86

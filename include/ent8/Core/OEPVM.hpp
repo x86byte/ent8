@@ -1076,7 +1076,8 @@ namespace ent8::oep {
         inline EmittedEngine emit_x64(asmjit::JitRuntime& rt, const ScatteredSlots& slots, bool has_tls, bool is_native,
                                       bool allow_wipe, bool seal_tls_slots, uint32_t cookie_ok) const;
         inline EmittedEngine emit_x86(asmjit::JitRuntime&, const ScatteredSlots& slots, bool is_native, bool allow_wipe,
-                                      bool seal_tls_slots, uint32_t cookie_ok) const;
+                                      bool seal_tls_slots, uint32_t cookie_ok,
+                                      uint32_t preinit_cookie_poison = 0u) const;
     };
 
 } // namespace ent8::oep

@@ -521,8 +521,7 @@ namespace ent8_stub {
                     ++total_imp_count;
                 const bool is_target_dll =
                     (_stricmp(dll_name, "KERNEL32.dll") == 0) || (_stricmp(dll_name, "KERNELBASE.dll") == 0) ||
-                    (_stricmp(dll_name, "ntdll.dll") == 0) || (_stricmp(dll_name, "WS2_32.dll") == 0) ||
-                    (_strnicmp(dll_name, "api-ms-win-core-", 16) == 0);
+                    (_stricmp(dll_name, "ntdll.dll") == 0) || (_stricmp(dll_name, "WS2_32.dll") == 0);
                 if (!is_target_dll)
                     continue;
                 static const char* const kSensitiveApis[] = {"IsDebuggerPresent",
@@ -772,8 +771,6 @@ namespace ent8_stub {
                     }
                     return false;
                 };
-                vector<uint64_t> dummy_pool;
-                unordered_set<uint64_t> dummy_set;
                 string dll_low;
                 for (const char* p = dll_name; *p; ++p)
                     dll_low.push_back(static_cast<char>(tolower(static_cast<unsigned char>(*p))));
@@ -792,39 +789,14 @@ namespace ent8_stub {
                     for (const char* p = fn; *p; ++p)
                         low.push_back(static_cast<char>(tolower(static_cast<unsigned char>(*p))));
                     used_lower.insert(move(low));
-                    if (!is_sensitive(fn) && dummy_set.insert(ilt[i]).second)
-                        dummy_pool.push_back(ilt[i]);
-                }
-                if (dummy_pool.size() < 4u) {
-                    static const char* const kSafeDummies[] = {"GetCurrentProcessId", "GetLastError",
-                                                               "QueryPerformanceCounter", "GetTickCount64"};
-                    for (size_t i = 0; i < max_thunks && ilt[i] != 0 && dummy_pool.size() < 4u; ++i) {
-                        if (ilt[i] & IMAGE_ORDINAL_FLAG64)
-                            continue;
-                        uint64_t ibn_rva = ilt[i] & 0x7FFFFFFFULL;
-                        if (ibn_rva + 3ULL > buf_sz64)
-                            continue;
-                        const char* fn = reinterpret_cast<const char*>(buf + ibn_rva + 2);
-                        const size_t fn_max = (size_t)(buf_sz64 - (ibn_rva + 2));
-                        if (strnlen(fn, fn_max) == fn_max)
-                            continue;
-                        for (const char* sn : kSafeDummies) {
-                            if (strcmp(fn, sn) == 0 && dummy_set.insert(ilt[i]).second) {
-                                dummy_pool.push_back(ilt[i]);
-                                break;
-                            }
-                        }
-                    }
                 }
                 uint32_t decoy_cur = decoy_rva_used_out ? *decoy_rva_used_out : decoy_rva_start;
                 if (decoy_cur < decoy_rva_start)
                     decoy_cur = decoy_rva_start;
-                if (dummy_pool.empty() && decoy_rva_end <= decoy_rva_start)
+                if (decoy_rva_end <= decoy_cur + 4u)
                     continue;
                 for (size_t i = 0; i < max_thunks && ilt[i] != 0 && hidden_iats.size() < 256; ++i) {
                     if (ilt[i] & IMAGE_ORDINAL_FLAG64)
-                        continue;
-                    if (dummy_set.count(ilt[i]) != 0u)
                         continue;
                     uint64_t ibn_rva = ilt[i] & 0x7FFFFFFFULL;
                     if (ibn_rva + 3ULL > buf_sz64)
@@ -853,11 +825,8 @@ namespace ent8_stub {
                             }
                         }
                     }
-                    if (replacement_thunk == 0u) {
-                        if (dummy_pool.empty())
-                            continue;
-                        replacement_thunk = dummy_pool[ent8_rand32() % dummy_pool.size()];
-                    }
+                    if (replacement_thunk == 0u)
+                        continue;
                     uint32_t h = keyed_hash_cstr(resolved_name.c_str());
                     uint32_t slot_rva = iat_rva + (uint32_t)(i * sizeof(uint64_t));
                     hidden_iats.push_back({slot_rva, h});

@@ -2093,8 +2093,11 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     total_size_used = x86_end_off;
 
     memset(buf + ndata_seal_rva_, 0, PE_NDATA_TABLES_OFFSET - PE_NDATA_SEAL_OFFSET);
-    if (PE_NDATA_POST_HDR_HASH_OFF > PE_NDATA_EXT_SEAL_OFF)
-        fill_prng_decoy(buf + ndata_rva + PE_NDATA_EXT_SEAL_OFF, PE_NDATA_POST_HDR_HASH_OFF - PE_NDATA_EXT_SEAL_OFF);
+    if (PE_NDATA_POST_HDR_HASH_OFF > PE_NDATA_EXT_SEAL_OFF + 4u) {
+        // Keep ext_win_cnt (at PE_NDATA_EXT_SEAL_OFF) strictly 0 on x86 while filling trailing slack with decoys.
+        fill_prng_decoy(buf + ndata_rva + PE_NDATA_EXT_SEAL_OFF + 4u,
+                        PE_NDATA_POST_HDR_HASH_OFF - (PE_NDATA_EXT_SEAL_OFF + 4u));
+    }
     const uint32_t tbl_k1 = ent8_rand32() | 0x01010101u;
     const uint32_t tbl_mul = (ent8_rand32() | 1u) | 0x01000001u;
     uint32_t nd_off = x86_rt_off;
@@ -3666,9 +3669,16 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         asmjit::Label tf_skip = a.newLabel(), tf_tsc_ok = a.newLabel(), tf_bad = a.newLabel();
         a.jmp(tf_skip);
         a.bind(x86_tf_slow_lbl);
-        a.push(x::eax);
-        a.push(x::ecx);
-        a.push(x::edx);
+        const bool tf_rev = (ent8_rand32() & 1u) != 0u;
+        if (tf_rev) {
+            a.push(x::eax);
+            a.push(x::edx);
+            a.push(x::ecx);
+        } else {
+            a.push(x::eax);
+            a.push(x::ecx);
+            a.push(x::edx);
+        }
         a.pushfd();
         a.mov(x::eax, x::dword_ptr(x::esp));
         a.test(x::eax, 0x100);
@@ -3683,9 +3693,15 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.jae(tf_bad);
         a.bind(tf_tsc_ok);
         a.popfd();
-        a.pop(x::edx);
-        a.pop(x::ecx);
-        a.pop(x::eax);
+        if (tf_rev) {
+            a.pop(x::ecx);
+            a.pop(x::edx);
+            a.pop(x::eax);
+        } else {
+            a.pop(x::edx);
+            a.pop(x::ecx);
+            a.pop(x::eax);
+        }
         a.ret();
         a.bind(tf_bad);
         a.ud2();
@@ -3694,14 +3710,33 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     auto x86_loop_t0_begin = [&]() {
         if (pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE)
             return;
-        a.sub(x::esp, 8);
-        a.push(x::eax);
-        a.push(x::edx);
+        if ((ent8_rand32() & 1u) == 0u)
+            a.sub(x::esp, 8);
+        else
+            a.lea(x::esp, x::dword_ptr(x::esp, -8));
+        const bool rev = (ent8_rand32() & 1u) != 0u;
+        if (rev) {
+            a.push(x::edx);
+            a.push(x::eax);
+        } else {
+            a.push(x::eax);
+            a.push(x::edx);
+        }
         a.rdtsc();
-        a.mov(x::dword_ptr(x::esp, 8), x::eax);
-        a.mov(x::dword_ptr(x::esp, 12), x::edx);
-        a.pop(x::edx);
-        a.pop(x::eax);
+        if ((ent8_rand32() & 1u) == 0u) {
+            a.mov(x::dword_ptr(x::esp, 8), x::eax);
+            a.mov(x::dword_ptr(x::esp, 12), x::edx);
+        } else {
+            a.mov(x::dword_ptr(x::esp, 12), x::edx);
+            a.mov(x::dword_ptr(x::esp, 8), x::eax);
+        }
+        if (rev) {
+            a.pop(x::eax);
+            a.pop(x::edx);
+        } else {
+            a.pop(x::edx);
+            a.pop(x::eax);
+        }
     };
     auto x86_loop_t0_end = [&]() {
         if (pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE)
@@ -3934,10 +3969,21 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         if (rva == 0u || sz == 0u)
             return;
         a.lea(x::edi, x::dword_ptr(x::ebp, static_cast<int32_t>(rva)));
-        a.mov(x::ecx, static_cast<int32_t>(sz));
-        a.xor_(x::eax, x::eax);
-        a.cld();
-        a.rep().stosb();
+        if ((ent8_rand32() & 1u) == 0u) {
+            a.mov(x::ecx, static_cast<int32_t>(sz));
+            a.xor_(x::eax, x::eax);
+            a.cld();
+            a.rep().stosb();
+        } else {
+            asmjit::Label zlp = a.newLabel();
+            a.mov(x::ecx, static_cast<int32_t>(sz));
+            a.xor_(x::eax, x::eax);
+            a.bind(zlp);
+            a.mov(x::byte_ptr(x::edi), x::al);
+            a.lea(x::edi, x::dword_ptr(x::edi, 1));
+            a.sub(x::ecx, 1);
+            a.jnz(zlp);
+        }
     };
     if (x86_mvm_on) {
         emit_x86_zero_span(x86_pool_rva, kMvmPoolSz);
@@ -3963,6 +4009,36 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         }
     }
 
+    auto x86_emit_push_neg1 = [&]() {
+        const uint32_t v = ent8_rand32() % 3u;
+        if (v == 0u) {
+            a.push(-1);
+        } else if (v == 1u) {
+            a.xor_(x::eax, x::eax);
+            a.dec(x::eax);
+            a.push(x::eax);
+        } else {
+            a.or_(x::eax, -1);
+            a.push(x::eax);
+        }
+    };
+    // Emit NtProtectVirtualMemory call with randomized argument setup; clobbers eax/ecx/edx.
+    auto x86_emit_nt_prot_call = [&](int32_t base_off, int32_t sz_off, int32_t old_off, uint32_t prot_imm,
+                                     const x::Gp* fn_reg, int32_t fn_slot) {
+        a.lea(x::eax, x::dword_ptr(x::esp, old_off));
+        a.push(x::eax);
+        a.push(static_cast<int32_t>(prot_imm));
+        a.lea(x::ecx, x::dword_ptr(x::esp, sz_off + 8));
+        a.push(x::ecx);
+        a.lea(x::edx, x::dword_ptr(x::esp, base_off + 12));
+        a.push(x::edx);
+        x86_emit_push_neg1();
+        if (fn_reg)
+            a.call(*fn_reg);
+        else
+            a.call(x::dword_ptr(x::esp, fn_slot + 20));
+    };
+
     // Reusable strict zero-RWX RX->RW->RX ARX stream decrypt + optional HIGHLOW reloc apply.
     auto emit_x86_rx_decrypt = [&](uint32_t target_rva, uint32_t target_len, uint32_t expected_fnv, uint32_t key_obf,
                                    uint32_t ks_mul, uint32_t ks_add, uint32_t rel_rva, uint32_t rel_cnt) {
@@ -3976,21 +4052,18 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.pop(x::ebp);
         a.test(x::eax, x::eax);
         a.jz(d_bad);
-        a.sub(x::esp, 16); // [0]=base, [4]=size, [8]=old_prot, [12]=fn
-        a.mov(x::dword_ptr(x::esp, 12), x::eax);
+        const int32_t d_slack = static_cast<int32_t>((ent8_rand32() % 4u) * 4u);
+        array<int32_t, 4> d_slots = {0, 4, 8, 12};
+        for (size_t i = 3; i > 0; --i)
+            swap(d_slots[i], d_slots[ent8_rand32() % (i + 1u)]);
+        const int32_t s_base = d_slots[0], s_sz = d_slots[1], s_old = d_slots[2], s_fn = d_slots[3];
+        a.sub(x::esp, 16 + d_slack);
+        a.mov(x::dword_ptr(x::esp, s_fn), x::eax);
 
         a.lea(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(target_rva)));
-        a.mov(x::dword_ptr(x::esp, 0), x::eax);
-        a.mov(x::dword_ptr(x::esp, 4), static_cast<int32_t>(target_len));
-        a.lea(x::eax, x::dword_ptr(x::esp, 8));
-        a.lea(x::ecx, x::dword_ptr(x::esp, 4));
-        a.lea(x::edx, x::dword_ptr(x::esp, 0));
-        a.push(x::eax);
-        a.push(0x04); // PAGE_READWRITE
-        a.push(x::ecx);
-        a.push(x::edx);
-        a.push(-1);
-        a.call(x::dword_ptr(x::esp, 12 + 20));
+        a.mov(x::dword_ptr(x::esp, s_base), x::eax);
+        a.mov(x::dword_ptr(x::esp, s_sz), static_cast<int32_t>(target_len));
+        x86_emit_nt_prot_call(s_base, s_sz, s_old, 0x04u, nullptr, s_fn);
         a.test(x::eax, x::eax);
         a.jnz(d_bad);
 
@@ -4030,20 +4103,12 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         }
 
         a.lea(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(target_rva)));
-        a.mov(x::dword_ptr(x::esp, 0), x::eax);
-        a.mov(x::dword_ptr(x::esp, 4), static_cast<int32_t>(target_len));
-        a.lea(x::eax, x::dword_ptr(x::esp, 8));
-        a.lea(x::ecx, x::dword_ptr(x::esp, 4));
-        a.lea(x::edx, x::dword_ptr(x::esp, 0));
-        a.push(x::eax);
-        a.push(0x20); // PAGE_EXECUTE_READ
-        a.push(x::ecx);
-        a.push(x::edx);
-        a.push(-1);
-        a.call(x::dword_ptr(x::esp, 12 + 20));
+        a.mov(x::dword_ptr(x::esp, s_base), x::eax);
+        a.mov(x::dword_ptr(x::esp, s_sz), static_cast<int32_t>(target_len));
+        x86_emit_nt_prot_call(s_base, s_sz, s_old, 0x20u, nullptr, s_fn);
         a.test(x::eax, x::eax);
         a.jnz(d_bad);
-        a.add(x::esp, 16);
+        a.add(x::esp, 16 + d_slack);
         a.jmp(d_ok);
         a.bind(d_bad);
         a.ud2();
@@ -4515,22 +4580,18 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         }
         a.mov(x::esi, x::eax);
         if (!ro_restore_ranges.empty()) {
-            a.sub(x::esp, 12); // [0]=base, [4]=size, [8]=old_prot
+            const int32_t ro_slack = static_cast<int32_t>((ent8_rand32() % 4u) * 4u);
+            array<int32_t, 3> ro_slots = {0, 4, 8};
+            for (size_t i = 2; i > 0; --i)
+                swap(ro_slots[i], ro_slots[ent8_rand32() % (i + 1u)]);
+            a.sub(x::esp, 12 + ro_slack);
             for (const auto& rr : ro_restore_ranges) {
                 a.lea(x::eax, x::dword_ptr(x::ebp, (int32_t)rr.first));
-                a.mov(x::dword_ptr(x::esp, 0), x::eax);
-                a.mov(x::dword_ptr(x::esp, 4), (int32_t)rr.second);
-                a.lea(x::eax, x::dword_ptr(x::esp, 8));
-                a.lea(x::ecx, x::dword_ptr(x::esp, 4));
-                a.lea(x::edx, x::dword_ptr(x::esp, 0));
-                a.push(x::eax); // OldAccessProtection
-                a.push(2);      // PAGE_READONLY
-                a.push(x::ecx); // NumberOfBytesToProtect
-                a.push(x::edx); // BaseAddress
-                a.push(-1);     // ProcessHandle
-                a.call(x::esi);
+                a.mov(x::dword_ptr(x::esp, ro_slots[0]), x::eax);
+                a.mov(x::dword_ptr(x::esp, ro_slots[1]), (int32_t)rr.second);
+                x86_emit_nt_prot_call(ro_slots[0], ro_slots[1], ro_slots[2], 2u, &x::esi, -1);
             }
-            a.add(x::esp, 12);
+            a.add(x::esp, 12 + ro_slack);
         }
         a.bind(skip_prot);
     }
@@ -4547,22 +4608,19 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.pop(x::ebp);
         a.test(x::eax, x::eax);
         a.jz(cd_bad);
-        a.sub(x::esp, 16); // [0]=base, [4]=size, [8]=old_prot, [12]=fn
-        a.mov(x::dword_ptr(x::esp, 12), x::eax);
+        const int32_t cd_slack = static_cast<int32_t>((ent8_rand32() % 4u) * 4u);
+        array<int32_t, 4> cd_slots = {0, 4, 8, 12};
+        for (size_t i = 3; i > 0; --i)
+            swap(cd_slots[i], cd_slots[ent8_rand32() % (i + 1u)]);
+        const int32_t c_base = cd_slots[0], c_sz = cd_slots[1], c_old = cd_slots[2], c_fn = cd_slots[3];
+        a.sub(x::esp, 16 + cd_slack);
+        a.mov(x::dword_ptr(x::esp, c_fn), x::eax);
 
         // RX -> RW
         a.lea(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(sec_code->VirtualAddress)));
-        a.mov(x::dword_ptr(x::esp, 0), x::eax);
-        a.mov(x::dword_ptr(x::esp, 4), static_cast<int32_t>(x86_funcs_end_off));
-        a.lea(x::eax, x::dword_ptr(x::esp, 8));
-        a.lea(x::ecx, x::dword_ptr(x::esp, 4));
-        a.lea(x::edx, x::dword_ptr(x::esp, 0));
-        a.push(x::eax);
-        a.push(0x04); // PAGE_READWRITE
-        a.push(x::ecx);
-        a.push(x::edx);
-        a.push(-1);
-        a.call(x::dword_ptr(x::esp, 12 + 20));
+        a.mov(x::dword_ptr(x::esp, c_base), x::eax);
+        a.mov(x::dword_ptr(x::esp, c_sz), static_cast<int32_t>(x86_funcs_end_off));
+        x86_emit_nt_prot_call(c_base, c_sz, c_old, 0x04u, nullptr, c_fn);
         a.test(x::eax, x::eax);
         a.jnz(cd_bad);
 
@@ -4605,20 +4663,12 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
 
         // RW -> RX (strict zero RWX).
         a.lea(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(sec_code->VirtualAddress)));
-        a.mov(x::dword_ptr(x::esp, 0), x::eax);
-        a.mov(x::dword_ptr(x::esp, 4), static_cast<int32_t>(x86_funcs_end_off));
-        a.lea(x::eax, x::dword_ptr(x::esp, 8));
-        a.lea(x::ecx, x::dword_ptr(x::esp, 4));
-        a.lea(x::edx, x::dword_ptr(x::esp, 0));
-        a.push(x::eax);
-        a.push(0x20); // PAGE_EXECUTE_READ
-        a.push(x::ecx);
-        a.push(x::edx);
-        a.push(-1);
-        a.call(x::dword_ptr(x::esp, 12 + 20));
+        a.mov(x::dword_ptr(x::esp, c_base), x::eax);
+        a.mov(x::dword_ptr(x::esp, c_sz), static_cast<int32_t>(x86_funcs_end_off));
+        x86_emit_nt_prot_call(c_base, c_sz, c_old, 0x20u, nullptr, c_fn);
         a.test(x::eax, x::eax);
         a.jnz(cd_bad);
-        a.add(x::esp, 16);
+        a.add(x::esp, 16 + cd_slack);
         asmjit::Label cd_ok = a.newLabel();
         a.jmp(cd_ok);
         a.bind(cd_bad);
@@ -5124,12 +5174,23 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             asmjit::Label x86_vm_bad = a.newLabel(), x86_dec_lp = a.newLabel(), vmh32_l = a.newLabel();
             a.pop(x::edx); // bad_delta
             a.pop(x::ebp); // image_base
-            a.sub(x::esp, 0x38);
-            a.mov(x::dword_ptr(x::esp, 0x18), x::edi); // win_mix
-            a.mov(x::dword_ptr(x::esp, 0x1C), x::esi); // tail_fnv
-            a.mov(x::dword_ptr(x::esp, 0x20), x::edx); // bad_delta
-            a.mov(x::dword_ptr(x::esp, 0x24), x::ebp); // image_base
-            a.mov(x::dword_ptr(x::esp, 0x28), x::eax); // vm_enc_src
+            const int32_t ov_slack = static_cast<int32_t>((ent8_rand32() % 4u) * 4u);
+            array<int32_t, 14> ov_sl;
+            for (int32_t i = 0; i < 14; ++i)
+                ov_sl[(size_t)i] = i * 4;
+            for (size_t i = ov_sl.size() - 1; i > 0; --i)
+                swap(ov_sl[i], ov_sl[ent8_rand32() % (i + 1u)]);
+            const int32_t ov_base = ov_sl[0], ov_sz = ov_sl[1], ov_old = ov_sl[2];
+            const int32_t ov_alloc = ov_sl[3], ov_prot = ov_sl[4], ov_free = ov_sl[5];
+            const int32_t ov_win = ov_sl[6], ov_tail = ov_sl[7], ov_badd = ov_sl[8];
+            const int32_t ov_img = ov_sl[9], ov_src = ov_sl[10], ov_vmh = ov_sl[11];
+            const int32_t ov_retb = ov_sl[12], ov_retv = ov_sl[13];
+            a.sub(x::esp, 0x38 + ov_slack);
+            a.mov(x::dword_ptr(x::esp, ov_win), x::edi);  // win_mix
+            a.mov(x::dword_ptr(x::esp, ov_tail), x::esi); // tail_fnv
+            a.mov(x::dword_ptr(x::esp, ov_badd), x::edx); // bad_delta
+            a.mov(x::dword_ptr(x::esp, ov_img), x::ebp);  // image_base
+            a.mov(x::dword_ptr(x::esp, ov_src), x::eax);  // vm_enc_src
 
             auto x86_resolve_to = [&](uint32_t h_val, int32_t off) {
                 a.mov(x::ecx, static_cast<int32_t>(h_val));
@@ -5138,31 +5199,31 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 a.jz(x86_vm_bad);
                 a.mov(x::dword_ptr(x::esp, off), x::eax);
             };
-            x86_resolve_to(x86_h_nt_alloc, 0x0C);
-            x86_resolve_to(x86_h_nt_prot_vm, 0x10);
-            x86_resolve_to(x86_h_nt_free, 0x14);
+            x86_resolve_to(x86_h_nt_alloc, ov_alloc);
+            x86_resolve_to(x86_h_nt_prot_vm, ov_prot);
+            x86_resolve_to(x86_h_nt_free, ov_free);
 
             // Allocate PAGE_READWRITE region for OepVm.
-            a.mov(x::dword_ptr(x::esp, 0x00), 0);
-            a.mov(x::dword_ptr(x::esp, 0x04), static_cast<int32_t>(x86_vm_alloc_sz));
-            a.lea(x::ecx, x::dword_ptr(x::esp, 0x04));
-            a.lea(x::edx, x::dword_ptr(x::esp, 0x00));
+            a.mov(x::dword_ptr(x::esp, ov_base), 0);
+            a.mov(x::dword_ptr(x::esp, ov_sz), static_cast<int32_t>(x86_vm_alloc_sz));
+            a.lea(x::ecx, x::dword_ptr(x::esp, ov_sz));
+            a.lea(x::edx, x::dword_ptr(x::esp, ov_base));
             a.push(0x04);   // PAGE_READWRITE
             a.push(0x3000); // MEM_COMMIT | MEM_RESERVE
             a.push(x::ecx); // &RegionSize
             a.push(0);      // ZeroBits
             a.push(x::edx); // &BaseAddress
-            a.push(-1);     // NtCurrentProcess
-            a.call(x::dword_ptr(x::esp, 0x0C + 24));
+            x86_emit_push_neg1();
+            a.call(x::dword_ptr(x::esp, ov_alloc + 24));
             a.test(x::eax, x::eax);
             a.jnz(x86_vm_bad);
 
             // Decrypt OepVm into newly allocated RW buffer.
-            a.mov(x::edi, x::dword_ptr(x::esp, 0x00));
-            a.mov(x::esi, x::dword_ptr(x::esp, 0x28));
-            a.mov(x::ebp, x::dword_ptr(x::esp, 0x24));
-            a.mov(x::ebx, x::dword_ptr(x::esp, 0x18));
-            a.xor_(x::ebx, x::dword_ptr(x::esp, 0x1C));
+            a.mov(x::edi, x::dword_ptr(x::esp, ov_base));
+            a.mov(x::esi, x::dword_ptr(x::esp, ov_src));
+            a.mov(x::ebp, x::dword_ptr(x::esp, ov_img));
+            a.mov(x::ebx, x::dword_ptr(x::esp, ov_win));
+            a.xor_(x::ebx, x::dword_ptr(x::esp, ov_tail));
             a.imul(x::ebx, x::ebx, static_cast<int32_t>(x86_vm_enc_mul));
             a.xor_(x::ebx, x::dword_ptr(
                                x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
@@ -5179,7 +5240,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             a.cmp(x::edx, static_cast<int32_t>(x86_vm_code_sz));
             a.jb(x86_dec_lp);
 
-            // Hash decrypted VM engine code [0..x86_vm_code_sz) into [esp+0x2C].
+            // Hash decrypted VM engine code [0..x86_vm_code_sz) into ov_vmh.
             a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
             a.xor_(x::edx, x::edx);
             a.bind(vmh32_l);
@@ -5190,83 +5251,79 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             a.inc(x::edx);
             a.cmp(x::edx, static_cast<int32_t>(x86_vm_code_sz));
             a.jb(vmh32_l);
-            a.mov(x::dword_ptr(x::esp, 0x2C), x::eax);
+            a.mov(x::dword_ptr(x::esp, ov_vmh), x::eax);
 
             // Flip RW -> RX (zero RWX).
-            a.mov(x::ebx, x::dword_ptr(x::esp, 0x00));
-            a.mov(x::dword_ptr(x::esp, 0x04), static_cast<int32_t>(x86_vm_alloc_sz));
-            a.lea(x::eax, x::dword_ptr(x::esp, 0x08));
-            a.lea(x::ecx, x::dword_ptr(x::esp, 0x04));
-            a.lea(x::edx, x::dword_ptr(x::esp, 0x00));
-            a.push(x::eax);
-            a.push(0x20); // PAGE_EXECUTE_READ
-            a.push(x::ecx);
-            a.push(x::edx);
-            a.push(-1);
-            a.call(x::dword_ptr(x::esp, 0x10 + 20));
+            a.mov(x::ebx, x::dword_ptr(x::esp, ov_base));
+            a.mov(x::dword_ptr(x::esp, ov_sz), static_cast<int32_t>(x86_vm_alloc_sz));
+            x86_emit_nt_prot_call(ov_base, ov_sz, ov_old, 0x20u, nullptr, ov_prot);
             a.test(x::eax, x::eax);
             a.jnz(x86_vm_bad);
 
-            // Compute ephemeral return blinding mask -> [esp+0x30].
-            a.mov(x::eax, x::dword_ptr(x::esp, 0x18));
-            a.xor_(x::eax, x::dword_ptr(x::esp, 0x1C));
+            // Compute ephemeral return blinding mask -> ov_retb.
+            a.mov(x::eax, x::dword_ptr(x::esp, ov_win));
+            a.xor_(x::eax, x::dword_ptr(x::esp, ov_tail));
             a.xor_(x::eax, static_cast<int32_t>(x86_oep_vm.ret_blind_k0));
             a.imul(x::eax, x::eax, static_cast<int32_t>(x86_oep_vm.sp_mul));
             a.rol(x::eax, x86_oep_vm.ret_blind_rot);
-            a.mov(x::ecx, x::dword_ptr(x::esp, 0x2C));
+            a.mov(x::ecx, x::dword_ptr(x::esp, ov_vmh));
             a.add(x::ecx, static_cast<int32_t>(x86_oep_vm.ret_blind_k1));
             a.xor_(x::eax, x::ecx);
-            a.mov(x::dword_ptr(x::esp, 0x30), x::eax);
+            a.mov(x::dword_ptr(x::esp, ov_retb), x::eax);
 
             // Invoke decrypted OepVm via cdecl.
             a.push(static_cast<int32_t>(ndata_rva));
-            a.push(x::dword_ptr(x::esp, 0x20 + 4));
+            a.push(x::dword_ptr(x::esp, ov_badd + 4));
             if (x86_mvm_on)
-                a.push(x::dword_ptr(x::esp, 0x3C + 8));
+                a.push(x::dword_ptr(x::esp, 0x3C + ov_slack + 8));
             else
                 a.push(x86_is_dll ? 0 : 2);
-            a.push(x::dword_ptr(x::esp, 0x2C + 12));
-            a.push(x::dword_ptr(x::esp, 0x1C + 16));
-            a.push(x::dword_ptr(x::esp, 0x18 + 20));
-            a.push(x::dword_ptr(x::esp, 0x24 + 24));
+            a.push(x::dword_ptr(x::esp, ov_vmh + 12));
+            a.push(x::dword_ptr(x::esp, ov_tail + 16));
+            a.push(x::dword_ptr(x::esp, ov_win + 20));
+            a.push(x::dword_ptr(x::esp, ov_img + 24));
             a.call(x::ebx);
             a.add(x::esp, 28);
-            a.mov(x::dword_ptr(x::esp, 0x34), x::eax);
+            a.mov(x::dword_ptr(x::esp, ov_retv), x::eax);
 
             // Flip RX -> RW, wipe decrypted buffer, and release.
-            a.mov(x::dword_ptr(x::esp, 0x00), x::ebx);
-            a.mov(x::dword_ptr(x::esp, 0x04), static_cast<int32_t>(x86_vm_alloc_sz));
-            a.lea(x::eax, x::dword_ptr(x::esp, 0x08));
-            a.lea(x::ecx, x::dword_ptr(x::esp, 0x04));
-            a.lea(x::edx, x::dword_ptr(x::esp, 0x00));
-            a.push(x::eax);
-            a.push(0x04); // PAGE_READWRITE
-            a.push(x::ecx);
-            a.push(x::edx);
-            a.push(-1);
-            a.call(x::dword_ptr(x::esp, 0x10 + 20));
-            a.cld();
-            a.mov(x::edi, x::ebx);
-            a.mov(x::ecx, static_cast<int32_t>(x86_vm_code_sz));
-            a.xor_(x::eax, x::eax);
-            a.rep().stosb();
-            a.mov(x::dword_ptr(x::esp, 0x00), x::ebx);
-            a.mov(x::dword_ptr(x::esp, 0x08), 0);
-            a.lea(x::ecx, x::dword_ptr(x::esp, 0x08));
-            a.lea(x::edx, x::dword_ptr(x::esp, 0x00));
+            a.mov(x::dword_ptr(x::esp, ov_base), x::ebx);
+            a.mov(x::dword_ptr(x::esp, ov_sz), static_cast<int32_t>(x86_vm_alloc_sz));
+            x86_emit_nt_prot_call(ov_base, ov_sz, ov_old, 0x04u, nullptr, ov_prot);
+            if ((ent8_rand32() & 1u) == 0u) {
+                a.cld();
+                a.mov(x::edi, x::ebx);
+                a.mov(x::ecx, static_cast<int32_t>(x86_vm_code_sz));
+                a.xor_(x::eax, x::eax);
+                a.rep().stosb();
+            } else {
+                asmjit::Label vw_lp = a.newLabel();
+                a.mov(x::edi, x::ebx);
+                a.mov(x::ecx, static_cast<int32_t>(x86_vm_code_sz));
+                a.xor_(x::eax, x::eax);
+                a.bind(vw_lp);
+                a.mov(x::byte_ptr(x::edi), x::al);
+                a.lea(x::edi, x::dword_ptr(x::edi, 1));
+                a.sub(x::ecx, 1);
+                a.jnz(vw_lp);
+            }
+            a.mov(x::dword_ptr(x::esp, ov_base), x::ebx);
+            a.mov(x::dword_ptr(x::esp, ov_old), 0);
+            a.lea(x::ecx, x::dword_ptr(x::esp, ov_old));
+            a.lea(x::edx, x::dword_ptr(x::esp, ov_base));
             a.push(0x8000); // MEM_RELEASE
             a.push(x::ecx);
             a.push(x::edx);
-            a.push(-1);
-            a.call(x::dword_ptr(x::esp, 0x14 + 16));
+            x86_emit_push_neg1();
+            a.call(x::dword_ptr(x::esp, ov_free + 16));
 
-            a.mov(x::eax, x::dword_ptr(x::esp, 0x34));
-            a.mov(x::edx, x::dword_ptr(x::esp, 0x30));
-            a.mov(x::ebp, x::dword_ptr(x::esp, 0x24));
-            a.mov(x::edi, x::dword_ptr(x::esp, 0x18)); // win_mix
-            a.mov(x::esi, x::dword_ptr(x::esp, 0x1C)); // tail_fnv
-            a.mov(x::ebx, x::dword_ptr(x::esp, 0x2C)); // vm_fnv
-            a.add(x::esp, 0x38);
+            a.mov(x::eax, x::dword_ptr(x::esp, ov_retv));
+            a.mov(x::edx, x::dword_ptr(x::esp, ov_retb));
+            a.mov(x::ebp, x::dword_ptr(x::esp, ov_img));
+            a.mov(x::edi, x::dword_ptr(x::esp, ov_win));  // win_mix
+            a.mov(x::esi, x::dword_ptr(x::esp, ov_tail)); // tail_fnv
+            a.mov(x::ebx, x::dword_ptr(x::esp, ov_vmh));  // vm_fnv
+            a.add(x::esp, 0x38 + ov_slack);
             asmjit::Label x86_vm_ok = a.newLabel();
             a.jmp(x86_vm_ok);
             a.bind(x86_vm_bad);

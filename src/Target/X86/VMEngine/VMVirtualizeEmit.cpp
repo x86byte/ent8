@@ -28,7 +28,12 @@ namespace ent8_vm {
                       asmjit::CodeHolder& ch, asmjit::Label loop_lbl, asmjit::Label done_lbl, asmjit::Label trap_lbl,
                       vector<pair<size_t, size_t>>& bc_spans, vector<const vector<uint8_t>*>& bc_blobs,
                       deque<vector<uint8_t>>& raw_storage, vector<size_t>& seal_lea_offs, Ent8FastRng& rng,
-                      uint32_t cookie_ok) {
+                      uint32_t cookie_ok, uint32_t ndata_seal_rva) {
+        const int32_t fs = static_cast<int32_t>(site.frame_size);
+        const int32_t off_fl = static_cast<int32_t>(site.off_vflags);
+        const int32_t off_bc = static_cast<int32_t>(site.off_bc_base);
+        const int32_t off_vm = static_cast<int32_t>(site.off_vreg_mask);
+        const int32_t off_ib = static_cast<int32_t>(site.off_img_base);
         auto& op_map = site.op_map;
         auto& reg_perm = site.reg_perm;
         auto& imm_blind = site.imm_blind;
@@ -88,7 +93,7 @@ namespace ent8_vm {
             a.lea(x86::rsp, x86::ptr(x86::rsp, 8));
         }
         // Persist contiguous encrypted bytecode base for intra-VM multi-block jumps.
-        a.mov(x86::qword_ptr(x86::r14, 136), x86::r12);
+        a.mov(x86::qword_ptr(x86::r14, off_bc), x86::r12);
 
         auto emit_multi_anti_dbg_fold = [&](const x86::Gp& acc32) {
             const bool swap_sc = (rng() & 1u) != 0u;
@@ -148,7 +153,7 @@ namespace ent8_vm {
                     a.and_(t32, 0x70);
                     emit_nz_mask(t32);
                 } else if (kind == 2) {
-                    a.mov(t32, static_cast<int32_t>(128u + k_off));
+                    a.mov(t32, static_cast<int32_t>(static_cast<uint32_t>(off_fl) + k_off));
                     a.sub(t32, static_cast<int32_t>(k_off));
                     a.mov(t32, x86::dword_ptr(x86::r14, t_r));
                     a.and_(t32, 0x100);
@@ -175,6 +180,11 @@ namespace ent8_vm {
             const uint8_t key0_masked = (uint8_t)(key0 ^ cookie_byte);
             seal_lea_offs.push_back(ch.textSection()->buffer().size());
             a.lea(x86::r15, x86::qword_ptr(x86::rip, 0));
+            if (ndata_seal_rva != 0u) {
+                a.mov(x86::rax, x86::r15);
+                a.sub(x86::rax, static_cast<int32_t>(ndata_seal_rva));
+                a.mov(x86::qword_ptr(x86::r14, off_ib), x86::rax);
+            }
             a.mov(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8Engine::Ent8SealHeader, tamper_cookie)));
             a.xor_(x86::eax, x86::dword_ptr(x86::r15, (int32_t)offsetof(Ent8Engine::Ent8SealHeader, session_salt)));
             a.mov(x86::edx, x86::dword_ptr(x86::r15, (int32_t)(PE_NDATA_INIT_FLAG_OFF - PE_NDATA_SEAL_OFFSET)));
@@ -208,7 +218,7 @@ namespace ent8_vm {
         // Initialize live per-instruction vreg slot encryption seed (re-keyed on every dispatch).
         a.mov(x86::rax, (int64_t)site.vreg_mask);
         a.xor_(x86::eax, x86::r13d);
-        a.mov(x86::qword_ptr(x86::r14, 144), x86::rax);
+        a.mov(x86::qword_ptr(x86::r14, off_vm), x86::rax);
 
         auto next_byte = [&]() {
             a.movzx(x86::eax, x86::byte_ptr(x86::r12));
@@ -285,12 +295,12 @@ namespace ent8_vm {
         auto save_vflags = [&]() {
             if (!vflags_alt) {
                 a.pushfq();
-                a.pop(x86::qword_ptr(x86::r14, 128));
+                a.pop(x86::qword_ptr(x86::r14, off_fl));
             } else {
                 a.pushfq();
                 a.push(x86::rax);
                 a.mov(x86::rax, x86::qword_ptr(x86::rsp, 8));
-                a.mov(x86::qword_ptr(x86::r14, 128), x86::rax);
+                a.mov(x86::qword_ptr(x86::r14, off_fl), x86::rax);
                 a.pop(x86::rax);
                 a.lea(x86::rsp, x86::ptr(x86::rsp, 8));
             }
@@ -298,12 +308,12 @@ namespace ent8_vm {
 
         auto load_vflags = [&]() {
             if (!vflags_alt) {
-                a.push(x86::qword_ptr(x86::r14, 128));
+                a.push(x86::qword_ptr(x86::r14, off_fl));
                 a.popfq();
             } else {
                 a.sub(x86::rsp, 8);
                 a.push(x86::rax);
-                a.mov(x86::rax, x86::qword_ptr(x86::r14, 128));
+                a.mov(x86::rax, x86::qword_ptr(x86::r14, off_fl));
                 a.mov(x86::qword_ptr(x86::rsp, 8), x86::rax);
                 a.pop(x86::rax);
                 a.popfq();
@@ -314,7 +324,7 @@ namespace ent8_vm {
             asmjit::Label alias_ok = a.newLabel();
             a.cmp(addr_reg, x86::r14);
             a.jb(alias_ok);
-            a.lea(x86::rdx, x86::ptr(x86::r14, 152));
+            a.lea(x86::rdx, x86::ptr(x86::r14, fs));
             a.cmp(addr_reg, x86::rdx);
             a.jae(alias_ok);
             a.ud2();
@@ -324,18 +334,18 @@ namespace ent8_vm {
         auto emit_vreg_rekey = [&]() {
             const x86::Gp vr_a = vreg_rekey_swap ? x86::rdx : x86::rax;
             const x86::Gp vr_b = vreg_rekey_swap ? x86::rax : x86::rdx;
-            a.mov(vr_a, x86::qword_ptr(x86::r14, 144));
+            a.mov(vr_a, x86::qword_ptr(x86::r14, off_vm));
             a.rol(vr_a, vreg_rekey_rot);
             a.mov(vr_b, static_cast<int64_t>(vreg_rekey_mul));
             a.imul(vr_a, vr_b);
             a.mov(vr_b.r32(), x86::r13d);
             a.xor_(vr_a, vr_b);
-            a.mov(x86::qword_ptr(x86::r14, 144), vr_a);
+            a.mov(x86::qword_ptr(x86::r14, off_vm), vr_a);
         };
 
         auto emit_vreg_toggle = [&]() {
             asmjit::Label vt_lp = a.newLabel();
-            a.mov(x86::rax, x86::qword_ptr(x86::r14, 144));
+            a.mov(x86::rax, x86::qword_ptr(x86::r14, off_vm));
             a.mov(x86::rdx, (int64_t)site.vreg_stride);
             a.xor_(x86::ecx, x86::ecx);
             a.bind(vt_lp);
@@ -1099,6 +1109,18 @@ namespace ent8_vm {
             a.pop(x86::rcx);
             a.add(x86::r15, x86::rdx);
             read_imm32_to_rax();
+            a.add(x86::r15, x86::rax);
+            a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::r15);
+            a.jmp(loop_lbl);
+        }
+
+        if (used_ops[VM_LEA_RVA]) {
+            a.bind(h_lbl[VM_LEA_RVA]);
+            next_byte();
+            a.movzx(x86::ecx, x86::al);
+            read_imm32_to_rax();
+            a.mov(x86::eax, x86::eax);
+            a.mov(x86::r15, x86::qword_ptr(x86::r14, off_ib));
             a.add(x86::r15, x86::rax);
             a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::r15);
             a.jmp(loop_lbl);
@@ -2010,7 +2032,7 @@ namespace ent8_vm {
             read_imm32_to_rax();
             a.mov(x86::r13d, x86::eax);
             a.pop(x86::rdx);
-            a.mov(x86::r12, x86::qword_ptr(x86::r14, 136));
+            a.mov(x86::r12, x86::qword_ptr(x86::r14, off_bc));
             a.add(x86::r12, x86::rdx);
             a.jmp(loop_lbl);
         }
@@ -2029,25 +2051,33 @@ namespace ent8_vm {
             a.pop(x86::rcx);
             a.test(x86::cl, x86::cl);
             a.jz(loop_lbl);
+            a.movzx(x86::ecx, x86::cl);
+            a.imul(x86::ecx, x86::ecx, static_cast<int32_t>(site.branch_seed_salt));
+            a.xor_(x86::eax, x86::ecx);
             a.mov(x86::r13d, x86::eax);
-            a.mov(x86::r12, x86::qword_ptr(x86::r14, 136));
+            a.mov(x86::r12, x86::qword_ptr(x86::r14, off_bc));
             a.add(x86::r12, x86::rdx);
             a.jmp(loop_lbl);
         }
 
         if (nested_inner != nullptr && used_ops[VM_NESTED_EXEC]) {
+            const int32_t in_fs = static_cast<int32_t>(nested_inner->frame_size);
+            const int32_t in_fl = static_cast<int32_t>(nested_inner->off_vflags);
+            const int32_t in_bc = static_cast<int32_t>(nested_inner->off_bc_base);
+            const int32_t in_vm = static_cast<int32_t>(nested_inner->off_vreg_mask);
+            const int32_t in_ib = static_cast<int32_t>(nested_inner->off_img_base);
             a.bind(h_lbl[VM_NESTED_EXEC]);
             a.push(x86::r12);
             a.push(x86::r13);
             a.push(x86::r14);
             a.mov(x86::r15, x86::r14);
-            a.sub(x86::rsp, 152);
+            a.sub(x86::rsp, in_fs);
             for (int i = 0; i < 16; ++i) {
                 a.mov(x86::rax, x86::qword_ptr(x86::r15, (int)reg_perm[(size_t)i] * 8));
                 a.mov(x86::qword_ptr(x86::rsp, (int)nested_inner->reg_perm[(size_t)i] * 8), x86::rax);
             }
-            a.mov(x86::rax, x86::qword_ptr(x86::r15, 128));
-            a.mov(x86::qword_ptr(x86::rsp, 128), x86::rax);
+            a.mov(x86::rax, x86::qword_ptr(x86::r15, off_fl));
+            a.mov(x86::qword_ptr(x86::rsp, in_fl), x86::rax);
             // Blind outer frame's saved registers and vflags while inner VM executes.
             a.mov(x86::rax, (int64_t)site.xfer_mask);
             for (int i = 0; i < 16; ++i) {
@@ -2055,16 +2085,16 @@ namespace ent8_vm {
                     continue;
                 a.xor_(x86::qword_ptr(x86::r15, (int)reg_perm[(size_t)i] * 8), x86::rax);
             }
-            a.xor_(x86::qword_ptr(x86::r15, 128), x86::rax);
+            a.xor_(x86::qword_ptr(x86::r15, off_fl), x86::rax);
             a.mov(x86::r14, x86::rsp);
 
             asmjit::Label inner_loop = a.newLabel();
             asmjit::Label inner_done = a.newLabel();
             asmjit::Label inner_trap = a.newLabel();
             emit_vm_core(*nested_inner, nullptr, seal_bind, anti_dbg, a, ch, inner_loop, inner_done, inner_trap,
-                         bc_spans, bc_blobs, raw_storage, seal_lea_offs, rng, cookie_ok);
+                         bc_spans, bc_blobs, raw_storage, seal_lea_offs, rng, cookie_ok, ndata_seal_rva);
             a.bind(inner_done);
-            a.mov(x86::r15, x86::qword_ptr(x86::r14, 152));
+            a.mov(x86::r15, x86::qword_ptr(x86::r14, in_fs));
             for (int i = 0; i < 16; ++i) {
                 if (i == 4)
                     continue;
@@ -2072,12 +2102,13 @@ namespace ent8_vm {
                 a.mov(x86::qword_ptr(x86::r15, (int)reg_perm[(size_t)i] * 8), x86::rax);
                 a.mov(x86::qword_ptr(x86::r14, (int)nested_inner->reg_perm[(size_t)i] * 8), 0);
             }
-            a.mov(x86::rax, x86::qword_ptr(x86::r14, 128));
-            a.mov(x86::qword_ptr(x86::r15, 128), x86::rax);
-            a.mov(x86::qword_ptr(x86::r14, 128), 0);
-            a.mov(x86::qword_ptr(x86::r14, 136), 0);
-            a.mov(x86::qword_ptr(x86::r14, 144), 0);
-            a.add(x86::rsp, 152);
+            a.mov(x86::rax, x86::qword_ptr(x86::r14, in_fl));
+            a.mov(x86::qword_ptr(x86::r15, off_fl), x86::rax);
+            a.mov(x86::qword_ptr(x86::r14, in_fl), 0);
+            a.mov(x86::qword_ptr(x86::r14, in_bc), 0);
+            a.mov(x86::qword_ptr(x86::r14, in_vm), 0);
+            a.mov(x86::qword_ptr(x86::r14, in_ib), 0);
+            a.add(x86::rsp, in_fs);
             a.pop(x86::r14);
             a.pop(x86::r13);
             a.pop(x86::r12);

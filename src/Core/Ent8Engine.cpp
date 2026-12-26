@@ -2438,7 +2438,9 @@ void Ent8Engine::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             }
                         }
                         if (func->has_pass(CodeUnit::kPassMutate) && mnem == ZYDIS_MNEMONIC_ADD) {
-                            if (ins->decoded->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(m_gate)) {
+                            const auto ot1 = ins->decoded->operands[1].type;
+                            if ((ot1 == ZYDIS_OPERAND_TYPE_REGISTER || ot1 == ZYDIS_OPERAND_TYPE_IMMEDIATE) &&
+                                OBF_GATE(m_gate)) {
                                 if (mba_mutate_add(func, ins)) {
                                     ++cnt_mba_ops;
                                     continue;
@@ -2462,7 +2464,9 @@ void Ent8Engine::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
                             }
                         }
                         if (func->has_pass(CodeUnit::kPassMutate) && mnem == ZYDIS_MNEMONIC_XOR) {
-                            if (ins->decoded->operands[1].type == ZYDIS_OPERAND_TYPE_REGISTER && OBF_GATE(m_gate)) {
+                            const auto ot1 = ins->decoded->operands[1].type;
+                            if ((ot1 == ZYDIS_OPERAND_TYPE_REGISTER || ot1 == ZYDIS_OPERAND_TYPE_IMMEDIATE) &&
+                                OBF_GATE(m_gate)) {
                                 if (mba_mutate_xor(func, ins)) {
                                     ++cnt_mba_ops;
                                     continue;

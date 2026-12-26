@@ -1311,6 +1311,51 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
         opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].VirtualAddress = pdata_rva;
         opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION].Size = count * 12;
     }
+    // Keep the rebuilt GuardCFFunctionTable in file-backed sec_stub (after .pdata) so
+    // packing/truncating sec_code never pushes the CFG table past SizeOfRawData at load time.
+    if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && pe->is_x64() &&
+        (opt->DllCharacteristics & IMAGE_DLLCHARACTERISTICS_GUARD_CF) != 0 &&
+        opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG && sec_code && sec_stub) {
+        using LC64 = IMAGE_LOAD_CONFIG_DIRECTORY64;
+        const uint32_t lc_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
+        const uint32_t lc_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
+        if (lc_rva != 0u && lc_sz >= sizeof(uint32_t) && static_cast<uint64_t>(lc_rva) + lc_sz <= buf_size) {
+            uint32_t struct_sz = 0u;
+            memcpy(&struct_sz, buf + lc_rva, sizeof(struct_sz));
+            const uint32_t eff_sz = min(lc_sz, struct_sz ? struct_sz : lc_sz);
+            if (eff_sz >= offsetof(LC64, GuardFlags) + 4u) {
+                uint64_t tbl_va = 0u, tbl_cnt = 0u;
+                uint32_t gflags = 0u;
+                memcpy(&tbl_va, buf + lc_rva + offsetof(LC64, GuardCFFunctionTable), 8u);
+                memcpy(&tbl_cnt, buf + lc_rva + offsetof(LC64, GuardCFFunctionCount), 8u);
+                memcpy(&gflags, buf + lc_rva + offsetof(LC64, GuardFlags), 4u);
+                const uint32_t stride = 4u + ((gflags >> 28) & 0x0Fu);
+                const uint64_t img_base = opt->ImageBase;
+                const uint64_t tbl_rva = (tbl_va >= img_base) ? (tbl_va - img_base) : 0ULL;
+                const uint64_t sc_begin = sec_code->VirtualAddress;
+                const uint64_t sc_end = sc_begin + sec_code->SizeOfRawData;
+                if (tbl_rva >= sc_begin && tbl_cnt > 0u && tbl_cnt <= buf_size / stride) {
+                    const uint64_t tbl_bytes = tbl_cnt * stride;
+                    if (tbl_rva + tbl_bytes <= sc_end && tbl_rva + tbl_bytes <= buf_size) {
+                        const uint64_t pdata_end =
+                            static_cast<uint64_t>(pdata_rva) + static_cast<uint64_t>(count) * 12u;
+                        const uint64_t dst_rva64 = (pdata_end + 15ULL) & ~15ULL;
+                        const uint64_t stub_end =
+                            static_cast<uint64_t>(sec_stub->VirtualAddress) + sec_stub->SizeOfRawData;
+                        if (dst_rva64 + tbl_bytes <= stub_end && dst_rva64 + tbl_bytes <= buf_size) {
+                            memmove(buf + dst_rva64, buf + tbl_rva, static_cast<size_t>(tbl_bytes));
+                            memset(buf + tbl_rva, 0, static_cast<size_t>(tbl_bytes));
+                            const uint64_t new_tbl_va = img_base + dst_rva64;
+                            memcpy(buf + lc_rva + offsetof(LC64, GuardCFFunctionTable), &new_tbl_va, 8u);
+                            dbg_log("[dbg] emit_textx_pdata: moved GuardCFFunctionTable to sec_stub RVA=0x%08X "
+                                    "(%llu bytes)\n",
+                                    static_cast<uint32_t>(dst_rva64), static_cast<unsigned long long>(tbl_bytes));
+                        }
+                    }
+                }
+            }
+        }
+    }
     dbg_log("[dbg] emit_textx_pdata: wrote %u merged entries (null_unwind=0x%08X "
             "pdata=0x%08X cap=%u)\n",
             count, null_unwind_rva, pdata_rva, max_cap);

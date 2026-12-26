@@ -1268,11 +1268,36 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             pdata_seal_rva = sec_stub->VirtualAddress + 16384u;
             pdata_seal_len = avail;
             if (static_cast<uint64_t>(pdata_seal_rva) + pdata_seal_len <= buf_sz64) {
-                // Keep ExtSealTable's flags==6 window (first 4096 B from pdata_seal_rva) untouched.
-                const uint64_t ex_end =
+                // Keep ExtSealTable's flags==6 window (first 4096 B from pdata_seal_rva) and any
+                // GuardCFFunctionTable placed after .pdata in sec_stub untouched by decoy fill.
+                uint64_t ex_end =
                     max<uint64_t>(static_cast<uint64_t>(ex_rva) + ex_sz,
                                   static_cast<uint64_t>(pdata_seal_rva) + min<uint32_t>(pdata_seal_len, 4096u));
                 const uint64_t sec_end = static_cast<uint64_t>(pdata_seal_rva) + pdata_seal_len;
+                if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG) {
+                    const uint32_t lc_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
+                    const uint32_t lc_sz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
+                    if (lc_rva != 0u && lc_sz >= 4u && static_cast<uint64_t>(lc_rva) + 4u <= buf_sz64) {
+                        uint32_t struct_sz = 0u;
+                        memcpy(&struct_sz, buf + lc_rva, 4u);
+                        const uint32_t eff_sz =
+                            static_cast<uint32_t>(min<uint64_t>(max(lc_sz, struct_sz), buf_sz64 - lc_rva));
+                        if (eff_sz >= 0x94u) {
+                            uint64_t tbl_va = 0u, tbl_cnt = 0u;
+                            uint32_t gflags = 0u;
+                            memcpy(&tbl_va, buf + lc_rva + 0x80u, 8u);
+                            memcpy(&tbl_cnt, buf + lc_rva + 0x88u, 8u);
+                            memcpy(&gflags, buf + lc_rva + 0x90u, 4u);
+                            const uint64_t stride = 4u + ((gflags >> 28) & 0xFu);
+                            if (tbl_va >= opt->ImageBase && tbl_cnt > 0u && tbl_cnt <= buf_sz64 / stride) {
+                                const uint64_t tbl_rva = tbl_va - opt->ImageBase;
+                                const uint64_t tbl_end = tbl_rva + tbl_cnt * stride;
+                                if (tbl_rva >= pdata_seal_rva && tbl_end <= sec_end)
+                                    ex_end = max<uint64_t>(ex_end, tbl_end);
+                            }
+                        }
+                    }
+                }
                 if (ex_end > pdata_seal_rva && ex_end < sec_end)
                     fill_decoy_bytes(static_cast<uint32_t>(ex_end), static_cast<uint32_t>(sec_end - ex_end));
                 pdata_seal_fnv = fnv1a_span(buf + pdata_seal_rva, pdata_seal_len);
@@ -1379,6 +1404,47 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                           sec_code_->PointerToRawData == sec_code_->VirtualAddress && total_size_used >= 256u &&
                           (uint64_t)sec_stub->VirtualAddress + kPackMetaOff + 4096u <= buf_sz64 &&
                           sec_stub->SizeOfRawData >= kPackMetaOff + 4096u);
+    auto overlaps_load_config = [&](uint32_t r_begin, uint64_t r_end) -> bool {
+        if (opt->NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
+            return false;
+        const uint32_t drva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].VirtualAddress;
+        uint32_t dsz = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG].Size;
+        if (drva == 0u || static_cast<uint64_t>(drva) + 4u > buf_sz64)
+            return false;
+        uint32_t struct_sz = 0u;
+        memcpy(&struct_sz, buf + drva, 4u);
+        if (struct_sz >= 0x40u && struct_sz <= 4096u)
+            dsz = max(dsz, struct_sz);
+        const uint32_t eff_sz = static_cast<uint32_t>(min<uint64_t>(dsz, buf_sz64 - drva));
+        auto hits_va = [&](uint32_t off, uint64_t bytes) -> bool {
+            if (off + 8u > eff_sz || bytes == 0u)
+                return false;
+            uint64_t va = 0u;
+            memcpy(&va, buf + drva + off, 8u);
+            if (va < opt->ImageBase)
+                return false;
+            const uint64_t rva = va - opt->ImageBase;
+            if (rva >= buf_sz64)
+                return false;
+            const uint64_t span_end = min<uint64_t>(buf_sz64, rva + bytes);
+            return rva < r_end && span_end > r_begin;
+        };
+        uint32_t guard_flags = 0u;
+        if (eff_sz >= 0x94u)
+            memcpy(&guard_flags, buf + drva + 0x90u, 4u);
+        const uint64_t stride = 4u + ((guard_flags >> 28) & 0xFu);
+        auto hits_tbl = [&](uint32_t tbl_off, uint32_t cnt_off) -> bool {
+            if (cnt_off + 8u > eff_sz)
+                return false;
+            uint64_t cnt = 0u;
+            memcpy(&cnt, buf + drva + cnt_off, 8u);
+            if (cnt == 0u || cnt > buf_sz64 / stride)
+                return false;
+            return hits_va(tbl_off, cnt * stride);
+        };
+        return hits_va(0x58u, 8u) || hits_va(0x70u, 8u) || hits_va(0x78u, 8u) || hits_tbl(0x80u, 0x88u) ||
+               hits_tbl(0xA0u, 0xA8u) || hits_tbl(0xB0u, 0xB8u) || hits_tbl(0x108u, 0x110u);
+    };
     if (pack_eligible) {
         const uint32_t sc_begin = sec_code_->VirtualAddress;
         const uint32_t sc_trimmed = PeFile::align_up(total_size_used, pe->section_alignment());
@@ -1401,6 +1467,8 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 break;
             }
         }
+        if (pack_eligible && overlaps_load_config(sc_begin, sc_end))
+            pack_eligible = false;
     }
     PIMAGE_SECTION_HEADER sec_orig_text = pe->section(".text");
     bool text_enc_eligible =
@@ -1429,6 +1497,8 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
                 break;
             }
         }
+        if (text_enc_eligible && overlaps_load_config(tb, te))
+            text_enc_eligible = false;
     }
     PIMAGE_SECTION_HEADER sec_orig_rdata = pe->section(".rdata");
     const bool rdata_enc_eligible =

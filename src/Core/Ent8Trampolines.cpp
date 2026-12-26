@@ -1274,6 +1274,30 @@ void Ent8Engine::emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION
     }
     sort(entries.begin(), entries.end(),
          [](const PdataEntry& a, const PdataEntry& b) { return a.begin_rva < b.begin_rva; });
+    // Also hide original OEP if a preceding unrelocated .pdata entry ends flush against a normally relocated OEP.
+    if (opt->AddressOfEntryPoint != 0u && in_relocated_range(opt->AddressOfEntryPoint)) {
+        const uint32_t orig_ep_rva = opt->AddressOfEntryPoint;
+        bool ep_present = false;
+        for (const auto& en : entries) {
+            if (en.begin_rva == orig_ep_rva) {
+                ep_present = true;
+                break;
+            }
+        }
+        if (!ep_present) {
+            for (size_t ei = 0; ei < entries.size(); ++ei) {
+                if (entries[ei].end_rva != orig_ep_rva)
+                    continue;
+                uint32_t max_gap = 12u;
+                if (ei + 1u < entries.size() && entries[ei + 1u].begin_rva > orig_ep_rva)
+                    max_gap = min<uint32_t>(max_gap, entries[ei + 1u].begin_rva - orig_ep_rva);
+                if (max_gap >= 1u) {
+                    const uint32_t bump = 1u + (ent8_rand32() % max_gap);
+                    entries[ei].end_rva = orig_ep_rva + bump;
+                }
+            }
+        }
+    }
     const uint64_t pdata_rva64 = (uint64_t)sec_stub->VirtualAddress + kPdataOffset;
     const uint64_t stub_raw_avail =
         (sec_stub->SizeOfRawData > kPdataOffset) ? (sec_stub->SizeOfRawData - kPdataOffset) : 0ULL;

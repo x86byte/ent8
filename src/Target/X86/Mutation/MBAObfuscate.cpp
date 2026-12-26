@@ -82,21 +82,27 @@ namespace {
         }
     }
 
-    // 3-stage rotate-SPN bijection mod 2^w:
-    //   f(v)    = rol(v * m1 + b1, r) ^ k
-    //   f^-1(z) = (ror(z ^ k, r) - b1) * m1_inv
+    // 3-stage rotate-SPN bijection mod 2^w (no adjacent self-canceling pairs):
+    //   f(v)    = (rol(v * m1 + b1, r) ^ k) * m2
+    //   f^-1(z) = (ror((z * m2_inv) ^ k, r) - b1) * m1_inv
     inline void emit_rot_spn_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
         const uint32_t b1 = (mba_rng() & 0x3FFFFFFFu) | 0x05A5Au;
         const uint32_t k = (mba_rng() & 0x7FFFFFFFu) | 0x3C3C3u;
         const uint8_t r = static_cast<uint8_t>((mba_rng() % (is64 ? 31u : 15u)) + 1u);
         if (is64) {
             const uint64_t m1 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
+            const uint64_t m2 = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
             const uint64_t m1i = mba_modinv64(m1);
+            const uint64_t m2i = mba_modinv64(m2);
             a.mov(t, static_cast<int64_t>(m1));
             a.imul(dst, t);
             a.add(dst, static_cast<int32_t>(b1));
             a.rol(dst, r);
             a.xor_(dst, static_cast<int32_t>(k));
+            a.mov(t, static_cast<int64_t>(m2));
+            a.imul(dst, t);
+            a.mov(t, static_cast<int64_t>(m2i));
+            a.imul(dst, t);
             a.xor_(dst, static_cast<int32_t>(k));
             a.ror(dst, r);
             a.sub(dst, static_cast<int32_t>(b1));
@@ -104,11 +110,15 @@ namespace {
             a.imul(dst, t);
         } else {
             const uint32_t m1 = (mba_rng() | 1u);
+            const uint32_t m2 = (mba_rng() | 1u);
             const uint32_t m1i = mba_modinv32(m1);
+            const uint32_t m2i = mba_modinv32(m2);
             a.imul(dst, dst, static_cast<int32_t>(m1));
             a.add(dst, static_cast<int32_t>(b1));
             a.rol(dst, r);
             a.xor_(dst, static_cast<int32_t>(k));
+            a.imul(dst, dst, static_cast<int32_t>(m2));
+            a.imul(dst, dst, static_cast<int32_t>(m2i));
             a.xor_(dst, static_cast<int32_t>(k));
             a.ror(dst, r);
             a.sub(dst, static_cast<int32_t>(b1));
@@ -116,25 +126,27 @@ namespace {
         }
     }
 
-    // Wrap `dst` in an exact invertible linear bijection mod 2^32 (zero-extended if 32-bit) or additive mask if 64-bit.
+    // Wrap `dst` in an exact invertible linear bijection mod 2^w with no adjacent canceling pair:
+    //   f(v)    = (v + b) * m
+    //   f^-1(z) = (z * m_inv) - b
     inline void emit_affine_wrap(x86::Assembler& a, const x86::Gp& dst, const x86::Gp& t, bool is64) {
         const uint32_t b = (mba_rng() & 0x3FFFFFFFu) | 0x10101u;
         if (is64) {
             const uint64_t m = ((uint64_t)mba_rng() << 32) | ((mba_rng() | 1u) & 0xFFFFFFFFu);
             const uint64_t minv = mba_modinv64(m);
+            a.add(dst, static_cast<int32_t>(b));
             a.mov(t, static_cast<int64_t>(m));
             a.imul(dst, t);
-            a.add(dst, static_cast<int32_t>(b));
-            a.sub(dst, static_cast<int32_t>(b));
             a.mov(t, static_cast<int64_t>(minv));
             a.imul(dst, t);
+            a.sub(dst, static_cast<int32_t>(b));
         } else {
             const uint32_t m = (mba_rng() | 1u);
             const uint32_t minv = mba_modinv32(m);
-            a.imul(dst, dst, static_cast<int32_t>(m));
             a.add(dst, static_cast<int32_t>(b));
-            a.sub(dst, static_cast<int32_t>(b));
+            a.imul(dst, dst, static_cast<int32_t>(m));
             a.imul(dst, dst, static_cast<int32_t>(minv));
+            a.sub(dst, static_cast<int32_t>(b));
         }
     }
 
@@ -265,8 +277,42 @@ bool Ent8Engine::mba_mutate_add(vector<CodeUnit>::iterator& func, vector<CodeIns
         return false;
     x86::Gp x, y;
     bool is64 = false;
-    if (!extract_reg_reg(*ins, x, y, is64))
-        return false;
+    if (!extract_reg_reg(*ins, x, y, is64)) {
+        const auto& op0 = ins->decoded->operands[0];
+        const auto& op1 = ins->decoded->operands[1];
+        if (ins->has_reloc || op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+            (op0.size != 32 && op0.size != 64))
+            return false;
+        auto d = resolve_reg(op0.reg.value);
+        if (!d.isValid() || d.id() == x86::rsp.id())
+            return false;
+        is64 = (op0.size == 64);
+        x = as_width(d, is64);
+        const int64_t imm64 = op1.imm.is_signed ? op1.imm.value.s : static_cast<int64_t>(op1.imm.value.u);
+        x86::Gp t64 = pick_scratch_gp64(x, x, is64 ? x86::rax : x86::rsp);
+        if (!t64.isValid())
+            return false;
+        x86::Gp k64 = pick_scratch_gp64(x, t64, is64 ? x86::rax : x86::rsp);
+        if (!k64.isValid())
+            return false;
+        x86::Gp t = as_width(t64, is64);
+        x86::Gp k = as_width(k64, is64);
+        auto& ch = acquire_code_holder();
+        x86::Assembler a(&ch);
+        a.push(t64);
+        a.push(k64);
+        emit_encoded_imm(a, k, imm64, is64);
+        a.mov(t, x);
+        a.and_(t, k);
+        a.xor_(x, k);
+        a.shl(t, 1);
+        a.add(x, t);
+        if (config_.profile == ProtectionProfile::Max && (mba_rng() & 1u) == 0u)
+            emit_affine_wrap(a, x, t, is64);
+        a.pop(k64);
+        a.pop(t64);
+        return replace_ins_with_code(this, func, ins, ch);
+    }
     x86::Gp t64 = pick_scratch_gp64(x, y);
     if (!t64.isValid())
         return false;
@@ -396,8 +442,41 @@ bool Ent8Engine::mba_mutate_xor(vector<CodeUnit>::iterator& func, vector<CodeIns
         return false;
     x86::Gp x, y;
     bool is64 = false;
-    if (!extract_reg_reg(*ins, x, y, is64))
-        return false;
+    if (!extract_reg_reg(*ins, x, y, is64)) {
+        const auto& op0 = ins->decoded->operands[0];
+        const auto& op1 = ins->decoded->operands[1];
+        if (ins->has_reloc || op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
+            (op0.size != 32 && op0.size != 64))
+            return false;
+        auto d = resolve_reg(op0.reg.value);
+        if (!d.isValid() || d.id() == x86::rsp.id())
+            return false;
+        is64 = (op0.size == 64);
+        x = as_width(d, is64);
+        const int64_t imm64 = op1.imm.is_signed ? op1.imm.value.s : static_cast<int64_t>(op1.imm.value.u);
+        x86::Gp t64 = pick_scratch_gp64(x, x, is64 ? x86::rax : x86::rsp);
+        if (!t64.isValid())
+            return false;
+        x86::Gp k64 = pick_scratch_gp64(x, t64, is64 ? x86::rax : x86::rsp);
+        if (!k64.isValid())
+            return false;
+        x86::Gp t = as_width(t64, is64);
+        x86::Gp k = as_width(k64, is64);
+        auto& ch = acquire_code_holder();
+        x86::Assembler a(&ch);
+        a.push(t64);
+        a.push(k64);
+        emit_encoded_imm(a, k, imm64, is64);
+        a.mov(t, x);
+        a.and_(t, k);
+        a.or_(x, k);
+        a.sub(x, t);
+        if (config_.profile == ProtectionProfile::Max && (mba_rng() & 1u) == 0u)
+            emit_rot_spn_wrap(a, x, t, is64);
+        a.pop(k64);
+        a.pop(t64);
+        return replace_ins_with_code(this, func, ins, ch);
+    }
     x86::Gp t64 = pick_scratch_gp64(x, y);
     if (!t64.isValid())
         return false;
@@ -440,15 +519,12 @@ bool Ent8Engine::mba_mutate_xor(vector<CodeUnit>::iterator& func, vector<CodeIns
         a.mov(x, t);
         emit_spn_wrap(a, x, t, is64);
     } else {
-        // Mixed-width 32/64-bit cast-interleaved MBA (resists single-width simplifiers):
-        // Apply 64-bit (x | y) - (x & y) with 32-bit zero-extending low-half MBA mix.
+        // Rotate-SPN wrapped MBA XOR (eliminates dead scratch-only sequence).
         a.mov(t, x);
         a.and_(t, y);
         a.or_(x, y);
         a.sub(x, t);
-        a.mov(t.r32(), x.r32());
-        a.xor_(t.r32(), t.r32());
-        a.or_(t.r32(), x.r32());
+        emit_rot_spn_wrap(a, x, t, is64);
     }
     a.pop(t64);
     return replace_ins_with_code(this, func, ins, ch);

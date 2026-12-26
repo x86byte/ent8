@@ -68,8 +68,36 @@ static int mnemonic_to_jcc_cc(ZydisMnemonic mn) {
     }
 }
 
+static void emit_leading_vm_noise(VmSite& s, Ent8FastRng& rng) {
+    const uint32_t lead_n = 1u + (rng() % 2u);
+    for (uint32_t li = 0; li < lead_n; ++li) {
+        const uint32_t pick = rng() % 3u;
+        if (pick == 0u) {
+            s.plain_bc.push_back(s.op_map[VM_NOP_JUNK]);
+            s.used_ops[VM_NOP_JUNK] = true;
+            s.plain_bc.push_back((uint8_t)(rng() & 0xFFu));
+        } else if (pick == 1u) {
+            const uint8_t skip_n = (uint8_t)(2u + (rng() % 3u));
+            s.plain_bc.push_back(s.op_map[VM_SKIP_FWD]);
+            s.plain_bc.push_back(skip_n);
+            for (uint8_t k = 0; k < skip_n; ++k)
+                s.plain_bc.push_back((uint8_t)(rng() & 0xFFu));
+            s.used_ops[VM_SKIP_FWD] = true;
+        } else {
+            const uint8_t delta = (uint8_t)((rng() & 0xFEu) | 1u);
+            s.plain_bc.push_back(s.op_map[VM_KEY_RATCHET]);
+            s.used_ops[VM_KEY_RATCHET] = true;
+            s.plain_bc.push_back(delta);
+            s.ratchet_points.push_back({s.plain_bc.size() - 1u, delta});
+        }
+    }
+}
+
 static bool try_encode_multiblock_region(const vector<Ent8Engine::CodeInsn>& insns, int unit_id, size_t start_idx,
-                                         VmSite& out_site, size_t& out_count, Ent8FastRng& rng) {
+                                         VmSite& out_site, size_t& out_count, Ent8FastRng& rng,
+                                         uint64_t img_buf_base, uint64_t img_buf_size, bool allow_rip_lea,
+                                         const vector<pair<uint32_t, uint32_t>>* lazy_str_spans,
+                                         const vector<pair<uint32_t, uint32_t>>* nonexec_ranges) {
     if (start_idx + 2u >= insns.size())
         return false;
     const size_t max_end = min(insns.size(), start_idx + 36u);
@@ -120,11 +148,12 @@ static bool try_encode_multiblock_region(const vector<Ent8Engine::CodeInsn>& ins
             ++branch_cnt;
             est_bc += (jcc >= 0) ? 8u : 7u;
         } else {
-            if (ins.has_reloc || ins.is_ctrl_xfer)
+            if (ins.is_ctrl_xfer)
                 return false;
             array<bool, VM_OP_COUNT> p_used{};
             vector<uint8_t> p_bc;
-            if (!encode_vm_insn(ins, kProbeOpMap, kProbeRegPerm, kProbeBlind, p_bc, p_used))
+            if (!encode_vm_insn(ins, kProbeOpMap, kProbeRegPerm, kProbeBlind, p_bc, p_used, img_buf_base, img_buf_size,
+                                allow_rip_lea, lazy_str_spans, nonexec_ranges))
                 return false;
             est_bc += p_bc.size();
         }
@@ -192,9 +221,12 @@ static bool try_encode_multiblock_region(const vector<Ent8Engine::CodeInsn>& ins
         s.plain_bc.push_back(0u);
         s.plain_bc.push_back(0u);
         s.jmp_patches.push_back({off_pos, target_blk});
-        push_u32(s.plain_bc, blk_seeds[target_blk], s.imm_blind);
+        const uint32_t seed_val =
+            (op == VM_JCC_ABS16) ? (blk_seeds[target_blk] ^ s.branch_seed_salt) : blk_seeds[target_blk];
+        push_u32(s.plain_bc, seed_val, s.imm_blind);
     };
 
+    emit_leading_vm_noise(s, rng);
     s.plain_bc.push_back(s.op_map[VM_FRAME_GUARD]);
     s.used_ops[VM_FRAME_GUARD] = true;
 
@@ -220,7 +252,8 @@ static bool try_encode_multiblock_region(const vector<Ent8Engine::CodeInsn>& ins
                 ended_uncond = true;
                 break;
             }
-            if (!encode_vm_insn(ins, s.op_map, s.reg_perm, s.imm_blind, s.plain_bc, s.used_ops))
+            if (!encode_vm_insn(ins, s.op_map, s.reg_perm, s.imm_blind, s.plain_bc, s.used_ops, img_buf_base,
+                                img_buf_size, allow_rip_lea, lazy_str_spans, nonexec_ranges))
                 return false;
             if (s.plain_bc.size() > 470u)
                 return false;
@@ -262,13 +295,33 @@ bool Ent8Engine::vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector
     bool use_nested = false;
     bool use_multiblock = false;
 
+    const bool is_kernel = (!pe || !pe->buffer() || pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
+    const bool anti_dbg = !is_kernel;
+    const bool seal_bind = (!is_kernel && ndata_seal_rva_ != 0 && pe->entry_rva() != 0);
+    const uint64_t img_buf_base = (pe && pe->buffer()) ? reinterpret_cast<uint64_t>(pe->buffer()->data()) : 0ULL;
+    const uint64_t img_buf_size = (pe && pe->buffer()) ? static_cast<uint64_t>(pe->buffer()->size()) : 0ULL;
+    const bool allow_rip_lea = seal_bind;
+    vector<pair<uint32_t, uint32_t>> nonexec_ranges;
+    if (allow_rip_lea && pe && pe->nt()) {
+        const auto* sh = IMAGE_FIRST_SECTION(pe->nt());
+        const WORD nsec = pe->file_hdr()->NumberOfSections;
+        for (WORD si = 0; si < nsec; ++si) {
+            if ((sh[si].Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0u)
+                continue;
+            const uint32_t vsz = max(sh[si].Misc.VirtualSize, sh[si].SizeOfRawData);
+            if (vsz > 0u && sh[si].VirtualAddress > 0u)
+                nonexec_ranges.emplace_back(sh[si].VirtualAddress, sh[si].VirtualAddress + vsz);
+        }
+    }
+
     // Attempt full multi-block closed SESE CFG lift (diamonds, if/else, short loops).
-    if (try_encode_multiblock_region(func->instructions, func->unit_id, start_idx, outer, count, rng)) {
+    if (try_encode_multiblock_region(func->instructions, func->unit_id, start_idx, outer, count, rng, img_buf_base,
+                                     img_buf_size, allow_rip_lea, &lazy_str_spans_, &nonexec_ranges)) {
         use_multiblock = true;
     } else if (multiblock_only) {
         return false;
     } else {
-        if (ins->has_reloc || ins->is_ctrl_xfer)
+        if (ins->is_ctrl_xfer)
             return false;
         if (func->instructions[start_idx + 1].block_id != seq_bid)
             return false;
@@ -281,10 +334,12 @@ bool Ent8Engine::vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector
             vector<uint8_t> probe_bc;
             probe_bc.reserve(24);
             if (!encode_vm_insn(func->instructions[start_idx], kProbeOpMap, kProbeRegPerm, kProbeBlind, probe_bc,
-                                probe_used))
+                                probe_used, img_buf_base, img_buf_size, allow_rip_lea, &lazy_str_spans_,
+                                &nonexec_ranges))
                 return false;
             if (!encode_vm_insn(func->instructions[start_idx + 1], kProbeOpMap, kProbeRegPerm, kProbeBlind, probe_bc,
-                                probe_used))
+                                probe_used, img_buf_base, img_buf_size, allow_rip_lea, &lazy_str_spans_,
+                                &nonexec_ranges))
                 return false;
         }
 
@@ -307,7 +362,8 @@ bool Ent8Engine::vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector
                     if (branch_targets.count(cand.op_id))
                         break;
                 }
-                if (!encode_vm_insn(cand, kProbeOpMap, kProbeRegPerm, kProbeBlind, probe_bc, probe_used))
+                if (!encode_vm_insn(cand, kProbeOpMap, kProbeRegPerm, kProbeBlind, probe_bc, probe_used, img_buf_base,
+                                    img_buf_size, allow_rip_lea, &lazy_str_spans_, &nonexec_ranges))
                     break;
                 ++count;
             }
@@ -316,6 +372,7 @@ bool Ent8Engine::vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector
             return false;
 
         init_vm_site_keys(outer, rng);
+        emit_leading_vm_noise(outer, rng);
         outer.plain_bc.push_back(outer.op_map[VM_FRAME_GUARD]);
         outer.used_ops[VM_FRAME_GUARD] = true;
 
@@ -326,13 +383,17 @@ bool Ent8Engine::vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector
             const size_t split_lo = start_idx + 1u + (max_lo > 1u ? (rng() % max_lo) : 0u);
             const size_t split_hi = split_lo + inner_len;
             init_vm_site_keys(inner, rng);
+            emit_leading_vm_noise(inner, rng);
             inner.plain_bc.push_back(inner.op_map[VM_FRAME_GUARD]);
             inner.used_ops[VM_FRAME_GUARD] = true;
-            if (encode_vm_slice(func->instructions, start_idx, split_lo, outer, rng) &&
-                encode_vm_slice(func->instructions, split_lo, split_hi, inner, rng)) {
+            if (encode_vm_slice(func->instructions, start_idx, split_lo, outer, rng, img_buf_base, img_buf_size,
+                                allow_rip_lea, &lazy_str_spans_, &nonexec_ranges) &&
+                encode_vm_slice(func->instructions, split_lo, split_hi, inner, rng, img_buf_base, img_buf_size,
+                                allow_rip_lea, &lazy_str_spans_, &nonexec_ranges)) {
                 outer.plain_bc.push_back(outer.op_map[VM_NESTED_EXEC]);
                 outer.used_ops[VM_NESTED_EXEC] = true;
-                if (encode_vm_slice(func->instructions, split_hi, seq_end, outer, rng) &&
+                if (encode_vm_slice(func->instructions, split_hi, seq_end, outer, rng, img_buf_base, img_buf_size,
+                                    allow_rip_lea, &lazy_str_spans_, &nonexec_ranges) &&
                     outer.plain_bc.size() <= 508u && inner.plain_bc.size() <= 508u) {
                     finalize_vm_site(outer, rng);
                     finalize_vm_site(inner, rng);
@@ -342,12 +403,14 @@ bool Ent8Engine::vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector
             if (!use_nested) {
                 outer = VmSite{};
                 init_vm_site_keys(outer, rng);
+                emit_leading_vm_noise(outer, rng);
                 outer.plain_bc.push_back(outer.op_map[VM_FRAME_GUARD]);
                 outer.used_ops[VM_FRAME_GUARD] = true;
             }
         }
         if (!use_nested) {
-            if (!encode_vm_slice(func->instructions, start_idx, seq_end, outer, rng))
+            if (!encode_vm_slice(func->instructions, start_idx, seq_end, outer, rng, img_buf_base, img_buf_size,
+                                 allow_rip_lea, &lazy_str_spans_, &nonexec_ranges))
                 return false;
             if (outer.plain_bc.size() > 510u)
                 return false;
@@ -361,10 +424,6 @@ bool Ent8Engine::vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector
                 outer.block_bc_offs.size() - 1u, outer.enc_bc.size());
     }
 
-    const bool is_kernel = (!pe || !pe->buffer() || pe->nt()->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE);
-    const bool anti_dbg = !is_kernel;
-    const bool seal_bind = (!is_kernel && ndata_seal_rva_ != 0 && pe->entry_rva() != 0);
-
     auto& ch = acquire_code_holder();
     x86::Assembler a(&ch);
     asmjit::Label loop_lbl = a.newLabel();
@@ -377,23 +436,41 @@ bool Ent8Engine::vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector
     array<int, 15> rest_order = save_order;
     shuffle(save_order.begin(), save_order.end(), rng);
     shuffle(rest_order.begin(), rest_order.end(), rng);
+    const int32_t fs = static_cast<int32_t>(outer.frame_size);
+    const int32_t off_fl = static_cast<int32_t>(outer.off_vflags);
+    const int32_t off_bc = static_cast<int32_t>(outer.off_bc_base);
+    const int32_t off_vm = static_cast<int32_t>(outer.off_vreg_mask);
+    const int32_t off_ib = static_cast<int32_t>(outer.off_img_base);
+    // Use strictly flag-preserving LEA sequences so incoming RFLAGS survive into pushfq().
+    const uint8_t frame_alloc_mode = static_cast<uint8_t>(rng() % 3u);
+    if (frame_alloc_mode == 0u) {
+        a.lea(x86::rsp, x86::ptr(x86::rsp, -fs));
+    } else if (frame_alloc_mode == 1u) {
+        const int32_t part = static_cast<int32_t>(64u + (rng() % 6u) * 8u);
+        a.lea(x86::rsp, x86::ptr(x86::rsp, -part));
+        a.lea(x86::rsp, x86::ptr(x86::rsp, -(fs - part)));
+    } else {
+        const int32_t p1 = static_cast<int32_t>(32u + (rng() % 4u) * 8u);
+        const int32_t p2 = static_cast<int32_t>(32u + (rng() % 4u) * 8u);
+        a.lea(x86::rsp, x86::ptr(x86::rsp, -p1));
+        a.lea(x86::rsp, x86::ptr(x86::rsp, -p2));
+        a.lea(x86::rsp, x86::ptr(x86::rsp, -(fs - p1 - p2)));
+    }
     const uint8_t frame_mode = (uint8_t)(rng() % 2u);
     if (frame_mode == 0u) {
-        a.lea(x86::rsp, x86::ptr(x86::rsp, -152));
         for (int i : save_order)
             a.mov(x86::qword_ptr(x86::rsp, (int)outer.reg_perm[(size_t)i] * 8), host_regs[i]);
         a.pushfq();
-        a.pop(x86::qword_ptr(x86::rsp, 128));
+        a.pop(x86::qword_ptr(x86::rsp, off_fl));
     } else {
-        a.lea(x86::rsp, x86::ptr(x86::rsp, -152));
         for (int i : save_order)
             a.mov(x86::qword_ptr(x86::rsp, (int)outer.reg_perm[(size_t)i] * 8), host_regs[i]);
         a.pushfq();
         a.pop(x86::rax);
-        a.mov(x86::qword_ptr(x86::rsp, 128), x86::rax);
+        a.mov(x86::qword_ptr(x86::rsp, off_fl), x86::rax);
     }
 
-    a.lea(x86::rax, x86::ptr(x86::rsp, 152));
+    a.lea(x86::rax, x86::ptr(x86::rsp, fs));
     a.mov(x86::qword_ptr(x86::rsp, (int)outer.reg_perm[4] * 8), x86::rax);
     a.lea(x86::r14, x86::ptr(x86::rsp));
 
@@ -405,14 +482,32 @@ bool Ent8Engine::vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector
     bc_blobs.reserve(8);
     seal_lea_offs.reserve(2);
     emit_vm_core(outer, use_nested ? &inner : nullptr, seal_bind, anti_dbg, a, ch, loop_lbl, done_lbl, trap_lbl,
-                 bc_spans, bc_blobs, raw_storage, seal_lea_offs, rng, cookie_ok_);
+                 bc_spans, bc_blobs, raw_storage, seal_lea_offs, rng, cookie_ok_, ndata_seal_rva_);
 
     a.bind(done_lbl);
+    // Use strictly flag-preserving LEA sequences because emit_frame_free runs after popfq().
+    const uint8_t frame_free_mode = static_cast<uint8_t>(rng() % 3u);
+    auto emit_frame_free = [&]() {
+        if (frame_free_mode == 0u) {
+            a.lea(x86::rsp, x86::ptr(x86::rsp, fs));
+        } else if (frame_free_mode == 1u) {
+            const int32_t part = static_cast<int32_t>(64u + (rng() % 6u) * 8u);
+            a.lea(x86::rsp, x86::ptr(x86::rsp, part));
+            a.lea(x86::rsp, x86::ptr(x86::rsp, fs - part));
+        } else {
+            const int32_t p1 = static_cast<int32_t>(32u + (rng() % 4u) * 8u);
+            const int32_t p2 = static_cast<int32_t>(32u + (rng() % 4u) * 8u);
+            a.lea(x86::rsp, x86::ptr(x86::rsp, p1));
+            a.lea(x86::rsp, x86::ptr(x86::rsp, p2));
+            a.lea(x86::rsp, x86::ptr(x86::rsp, fs - p1 - p2));
+        }
+    };
     if (frame_mode == 0u) {
-        a.mov(x86::rax, x86::qword_ptr(x86::rsp, 128));
-        a.mov(x86::qword_ptr(x86::rsp, 128), 0);
-        a.mov(x86::qword_ptr(x86::rsp, 136), 0);
-        a.mov(x86::qword_ptr(x86::rsp, 144), 0);
+        a.mov(x86::rax, x86::qword_ptr(x86::rsp, off_fl));
+        a.mov(x86::qword_ptr(x86::rsp, off_fl), 0);
+        a.mov(x86::qword_ptr(x86::rsp, off_bc), 0);
+        a.mov(x86::qword_ptr(x86::rsp, off_vm), 0);
+        a.mov(x86::qword_ptr(x86::rsp, off_ib), 0);
         a.push(x86::rax);
         for (int i : rest_order) {
             const int slot_off = (int)outer.reg_perm[(size_t)i] * 8;
@@ -421,12 +516,13 @@ bool Ent8Engine::vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector
         }
         a.mov(x86::qword_ptr(x86::rsp, (int)outer.reg_perm[4] * 8 + 8), 0);
         a.popfq();
-        a.lea(x86::rsp, x86::ptr(x86::rsp, 152));
+        emit_frame_free();
     } else {
-        a.mov(x86::rax, x86::qword_ptr(x86::rsp, 128));
-        a.mov(x86::qword_ptr(x86::rsp, 128), 0);
-        a.mov(x86::qword_ptr(x86::rsp, 136), 0);
-        a.mov(x86::qword_ptr(x86::rsp, 144), 0);
+        a.mov(x86::rax, x86::qword_ptr(x86::rsp, off_fl));
+        a.mov(x86::qword_ptr(x86::rsp, off_fl), 0);
+        a.mov(x86::qword_ptr(x86::rsp, off_bc), 0);
+        a.mov(x86::qword_ptr(x86::rsp, off_vm), 0);
+        a.mov(x86::qword_ptr(x86::rsp, off_ib), 0);
         a.push(x86::rax);
         a.popfq();
         for (int i : rest_order) {
@@ -435,7 +531,7 @@ bool Ent8Engine::vm_virtualize_sequence(vector<CodeUnit>::iterator& func, vector
             a.mov(x86::qword_ptr(x86::rsp, slot_off), 0);
         }
         a.mov(x86::qword_ptr(x86::rsp, (int)outer.reg_perm[4] * 8), 0);
-        a.lea(x86::rsp, x86::ptr(x86::rsp, 152));
+        emit_frame_free();
     }
 
     const uint8_t* bytes = ch.textSection()->buffer().data();

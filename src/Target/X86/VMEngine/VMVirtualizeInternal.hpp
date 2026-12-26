@@ -92,6 +92,7 @@ namespace ent8_vm {
         VM_NOT32_R,
         VM_LEA_DISP,
         VM_LEA_SIB,
+        VM_LEA_RVA,
         VM_LOAD64,
         VM_LOAD32,
         VM_LOAD16_ZX,
@@ -233,6 +234,12 @@ namespace ent8_vm {
         uint64_t xfer_mask = 0ULL;
         uint64_t vreg_mask = 0ULL;
         uint64_t vreg_stride = 0ULL;
+        uint16_t frame_size = 160u;
+        uint16_t off_vflags = 128u;
+        uint16_t off_bc_base = 136u;
+        uint16_t off_vreg_mask = 144u;
+        uint16_t off_img_base = 152u;
+        uint32_t branch_seed_salt = 0u;
         bool is_multiblock = false;
 
         struct BlockKeyReset {
@@ -263,16 +270,22 @@ namespace ent8_vm {
                             const VmImmBlind& ib, vector<uint8_t>& bc, array<bool, VM_OP_COUNT>& used_ops);
     bool encode_vm_insn(const Ent8Engine::CodeInsn& ins, const array<uint8_t, VM_OP_COUNT>& op_map,
                         const array<uint8_t, 16>& reg_perm, const VmImmBlind& ib, vector<uint8_t>& bc,
-                        array<bool, VM_OP_COUNT>& used_ops);
+                        array<bool, VM_OP_COUNT>& used_ops, uint64_t img_buf_base = 0ULL,
+                        uint64_t img_buf_size = 0ULL, bool allow_rip_lea = false,
+                        const vector<pair<uint32_t, uint32_t>>* lazy_str_spans = nullptr,
+                        const vector<pair<uint32_t, uint32_t>>* nonexec_ranges = nullptr);
     uint32_t vm_rotl32(uint32_t x, uint8_t r);
     void init_vm_site_keys(VmSite& s, Ent8FastRng& rng);
-    bool encode_vm_slice(const vector<Ent8Engine::CodeInsn>& insns, size_t lo, size_t hi, VmSite& s, Ent8FastRng& rng);
+    bool encode_vm_slice(const vector<Ent8Engine::CodeInsn>& insns, size_t lo, size_t hi, VmSite& s, Ent8FastRng& rng,
+                         uint64_t img_buf_base = 0ULL, uint64_t img_buf_size = 0ULL, bool allow_rip_lea = false,
+                         const vector<pair<uint32_t, uint32_t>>* lazy_str_spans = nullptr,
+                         const vector<pair<uint32_t, uint32_t>>* nonexec_ranges = nullptr);
     void finalize_vm_site(VmSite& s, Ent8FastRng& rng);
     vector<uint8_t> make_vm_desync_gadget(Ent8FastRng& rng, bool unreachable_sp);
     void emit_vm_core(VmSite& site, VmSite* nested_inner, bool seal_bind, bool anti_dbg, x86::Assembler& a,
                       asmjit::CodeHolder& ch, asmjit::Label loop_lbl, asmjit::Label done_lbl, asmjit::Label trap_lbl,
                       vector<pair<size_t, size_t>>& bc_spans, vector<const vector<uint8_t>*>& bc_blobs,
                       deque<vector<uint8_t>>& raw_storage, vector<size_t>& seal_lea_offs, Ent8FastRng& rng,
-                      uint32_t cookie_ok);
+                      uint32_t cookie_ok, uint32_t ndata_seal_rva = 0u);
 
 } // namespace ent8_vm

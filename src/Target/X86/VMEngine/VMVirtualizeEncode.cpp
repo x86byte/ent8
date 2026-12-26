@@ -608,14 +608,56 @@ namespace ent8_vm {
 
     bool encode_vm_insn(const Ent8Engine::CodeInsn& ins, const array<uint8_t, VM_OP_COUNT>& op_map,
                         const array<uint8_t, 16>& reg_perm, const VmImmBlind& ib, vector<uint8_t>& bc,
-                        array<bool, VM_OP_COUNT>& used_ops) {
+                        array<bool, VM_OP_COUNT>& used_ops, uint64_t img_buf_base, uint64_t img_buf_size,
+                        bool allow_rip_lea, const vector<pair<uint32_t, uint32_t>>* lazy_str_spans,
+                        const vector<pair<uint32_t, uint32_t>>* nonexec_ranges) {
         auto emit_op = [&](VmOpKind k) {
             bc.push_back(op_map[k]);
             used_ops[k] = true;
         };
         auto rp = [&](int logical_idx) -> uint8_t { return reg_perm[(size_t)logical_idx]; };
-        if (ins.is_first_instruction || ins.has_reloc || ins.is_ctrl_xfer)
+        if (ins.is_first_instruction || ins.is_ctrl_xfer)
             return false;
+        if (ins.has_reloc) {
+            if (!allow_rip_lea || !ins.decoded || ins.decoded->info.mnemonic != ZYDIS_MNEMONIC_LEA ||
+                ins.decoded->info.operand_count_visible != 2 || img_buf_base == 0ULL || img_buf_size == 0ULL)
+                return false;
+            const auto& op0 = ins.decoded->operands[0];
+            const auto& op1 = ins.decoded->operands[1];
+            if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_MEMORY ||
+                op1.mem.base != ZYDIS_REGISTER_RIP || op1.mem.index != ZYDIS_REGISTER_NONE)
+                return false;
+            bool d32 = false;
+            int dst = zyreg_to_vm_idx(op0.reg.value, d32);
+            if (d32 || dst < 0 || dst == 4)
+                return false;
+            if (ins.data_target_va <= img_buf_base || (ins.data_target_va - img_buf_base) >= img_buf_size)
+                return false;
+            const uint32_t data_rva = static_cast<uint32_t>(ins.data_target_va - img_buf_base);
+            if (nonexec_ranges) {
+                bool in_data = false;
+                for (const auto& nr : *nonexec_ranges) {
+                    if (data_rva >= nr.first && data_rva < nr.second) {
+                        in_data = true;
+                        break;
+                    }
+                }
+                if (!in_data)
+                    return false;
+            } else {
+                return false;
+            }
+            if (lazy_str_spans) {
+                for (const auto& ls : *lazy_str_spans) {
+                    if (data_rva >= ls.first && data_rva < ls.second)
+                        return false;
+                }
+            }
+            emit_op(VM_LEA_RVA);
+            bc.push_back(rp(dst));
+            push_u32(bc, data_rva, ib);
+            return true;
+        }
 
         const auto& zy = *ins.decoded;
         auto mn = zy.info.mnemonic;
@@ -1289,9 +1331,22 @@ namespace ent8_vm {
         s.vreg_stride = (((uint64_t)rng() << 32) | (uint64_t)rng()) | 1ULL;
         if (s.vreg_stride == 1ULL)
             s.vreg_stride = 0x9E3779B97F4A7C15ULL;
+        s.frame_size = static_cast<uint16_t>(160u + (rng() % 8u) * 8u);
+        vector<uint16_t> meta_slots;
+        for (uint16_t off = 128u; off < s.frame_size; off += 8u)
+            meta_slots.push_back(off);
+        shuffle(meta_slots.begin(), meta_slots.end(), rng);
+        s.off_vflags = meta_slots[0];
+        s.off_bc_base = meta_slots[1];
+        s.off_vreg_mask = meta_slots[2];
+        s.off_img_base = meta_slots[3];
+        s.branch_seed_salt = rng() | 0x01010101u;
     }
 
-    bool encode_vm_slice(const vector<Ent8Engine::CodeInsn>& insns, size_t lo, size_t hi, VmSite& s, Ent8FastRng& rng) {
+    bool encode_vm_slice(const vector<Ent8Engine::CodeInsn>& insns, size_t lo, size_t hi, VmSite& s, Ent8FastRng& rng,
+                         uint64_t img_buf_base, uint64_t img_buf_size, bool allow_rip_lea,
+                         const vector<pair<uint32_t, uint32_t>>* lazy_str_spans,
+                         const vector<pair<uint32_t, uint32_t>>* nonexec_ranges) {
         for (size_t idx = lo; idx < hi && s.plain_bc.size() < 440;) {
             if ((rng() % 4u) == 0u && s.plain_bc.size() < 420u) {
                 const uint8_t skip_n = (uint8_t)(2u + (rng() % 4u));
@@ -1310,7 +1365,8 @@ namespace ent8_vm {
                 }
             }
             if (!fused) {
-                if (!encode_vm_insn(insns[idx], s.op_map, s.reg_perm, s.imm_blind, s.plain_bc, s.used_ops))
+                if (!encode_vm_insn(insns[idx], s.op_map, s.reg_perm, s.imm_blind, s.plain_bc, s.used_ops,
+                                    img_buf_base, img_buf_size, allow_rip_lea, lazy_str_spans, nonexec_ranges))
                     return false;
                 ++idx;
             }

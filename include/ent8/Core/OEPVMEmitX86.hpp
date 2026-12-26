@@ -20,7 +20,8 @@
 namespace ent8::oep {
 
     inline EmittedEngine Plan::emit_x86(asmjit::JitRuntime&, const ScatteredSlots& slots, bool is_native,
-                                        bool allow_wipe, bool seal_tls_slots, uint32_t cookie_ok) const {
+                                        bool allow_wipe, bool seal_tls_slots, uint32_t cookie_ok,
+                                        uint32_t preinit_cookie_poison) const {
         namespace x = asmjit::x86;
         asmjit::CodeHolder ch;
         ch.init(asmjit::Environment(asmjit::Arch::kX86));
@@ -60,14 +61,37 @@ namespace ent8::oep {
         a.mov(x::ebp, x::ecx); // ebp = ndata_base
 
         // Independent seal-header verification (blocks direct VM call bypassing init_go).
-        a.mov(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_INIT_FLAG_OFF)));
-        a.xor_(x::eax, 1);
-        a.or_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_STRIKE_OFF)));
-        a.mov(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 16u)));
-        a.xor_(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 0u)));
-        a.xor_(x::edx, static_cast<int32_t>(cookie_ok));
-        a.or_(x::eax, x::edx);
-        a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::eax);
+        if (preinit_cookie_poison != 0u) {
+            // Mode 1 runs inside init_go prior to arming tamper_cookie/init_flag=1.
+            asmjit::Label sh_post = a.newLabel(), sh_chk = a.newLabel();
+            a.cmp(x::dword_ptr(x::esp, frame::kMode), 1);
+            a.jne(sh_post);
+            a.mov(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_INIT_FLAG_OFF)));
+            a.xor_(x::eax, 2);
+            a.mov(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 16u)));
+            a.xor_(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 0u)));
+            a.xor_(x::edx, static_cast<int32_t>(cookie_ok ^ preinit_cookie_poison));
+            a.jmp(sh_chk);
+            a.bind(sh_post);
+            a.mov(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_INIT_FLAG_OFF)));
+            a.xor_(x::eax, 1);
+            a.mov(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 16u)));
+            a.xor_(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 0u)));
+            a.xor_(x::edx, static_cast<int32_t>(cookie_ok));
+            a.bind(sh_chk);
+            a.or_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_STRIKE_OFF)));
+            a.or_(x::eax, x::edx);
+            a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::eax);
+        } else {
+            a.mov(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_INIT_FLAG_OFF)));
+            a.xor_(x::eax, 1);
+            a.or_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_STRIKE_OFF)));
+            a.mov(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 16u)));
+            a.xor_(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(PE_NDATA_SEAL_OFFSET + 0u)));
+            a.xor_(x::edx, static_cast<int32_t>(cookie_ok));
+            a.or_(x::eax, x::edx);
+            a.or_(x::dword_ptr(x::esp, frame::kBadDelta), x::eax);
+        }
 
         if (!is_native) {
             x::Mem peb_m = x::dword_ptr(0x30);
@@ -860,8 +884,13 @@ namespace ent8::oep {
 
         if (allow_wipe) {
             asmjit::Label skip_wipe32 = a.newLabel();
-            a.cmp(x::dword_ptr(x::esp, frame::kMode), 2);
-            a.jne(skip_wipe32);
+            if (preinit_cookie_poison != 0u) {
+                a.cmp(x::dword_ptr(x::esp, frame::kMode), 0);
+                a.je(skip_wipe32);
+            } else {
+                a.cmp(x::dword_ptr(x::esp, frame::kMode), 2);
+                a.jne(skip_wipe32);
+            }
             a.mov(x::ebp, x::dword_ptr(x::esp, frame::kNdataBase));
             a.mov(x::ebx, x::dword_ptr(x::esp, frame::kSponge + 0));
             auto wipe32 = [&](uint32_t off) {

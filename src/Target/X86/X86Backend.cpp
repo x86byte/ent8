@@ -257,22 +257,48 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             xf.skip = true;
     }
 
-    // 3. Apply x86-32 obfuscation passes (mutation, opaque predicates, anti-disasm, compact VM).
+    // 3. Apply x86-32 obfuscation passes (multi-block threaded VM, mutation, opaque predicates, lazy/key-chained pack).
     Ent8FastRng rng{};
     uint32_t moved_hl_count = 0;
     unordered_set<uint32_t> replaced_hl_rvas;
     vector<uint32_t> new_hl_rvas;
     uint32_t textx_used = 0;
-    uint32_t stat_vm = 0, stat_mut = 0, stat_op = 0, stat_desync = 0, stat_fns = 0;
+    uint32_t stat_vm = 0, stat_mvm = 0, stat_superop = 0, stat_mut = 0, stat_op = 0, stat_desync = 0, stat_fns = 0;
     uint32_t stat_loop_obf = 0, stat_loop_hoist = 0;
-    const uint32_t code_limit = min<uint32_t>(sec_code->SizeOfRawData, buf_sz - sec_code->VirtualAddress);
+    const uint32_t raw_code_lim = min<uint32_t>(sec_code->SizeOfRawData, buf_sz - sec_code->VirtualAddress);
+    const uint32_t oep_headroom = (raw_code_lim > 0x100000u) ? 0x80000u : min<uint32_t>(raw_code_lim / 4u, 0x10000u);
+    const uint32_t code_limit = (raw_code_lim > oep_headroom) ? (raw_code_lim - oep_headroom) : raw_code_lim;
+    uint32_t mvm_bytes_used = 0u;
+
+    // Master runtime key bound cryptographically to x86_oep_vm's unblinded output (stored only as share ^ oep_digest).
+    const uint32_t rt_key_exp = ent8_rand32() | 0x01010101u;
+    const uint32_t rt_k_mul = (ent8_rand32() | 1u) | 0x01000001u;
+    const uint32_t rt_k_add = ent8_rand32() | 0x01010101u;
+    const uint32_t ephem_tbl_k1 = ent8_rand32() | 0x01010101u;
+    const uint32_t ephem_tbl_mul = (ent8_rand32() | 1u) | 0x01000001u;
+    const uint32_t x86_fn_kmul = (ent8_rand32() | 1u) | 0x01000001u;
+    const uint32_t x86_fn_kadd = ent8_rand32() | 0x01010101u;
+    const uint32_t x86_desc_mask_mul = (ent8_rand32() | 1u) | 0x01000001u;
+    const uint32_t x86_desc_mask_k = ent8_rand32() | 0x01010101u;
+    const bool x86_user_ep = (patch_ep && pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE && pe->entry_rva() != 0u);
+    const bool x86_code_enc_flag = (!config_.no_pack && x86_user_ep);
+
+    // Prepare 5-mode string cipher parameters early so both MVM ephemeral calls and eager strings share them.
+    lazy_str_rot_ = (uint8_t)(5u + (ent8_rand32() % 11u));
+    lazy_str_mul_ = (ent8_rand32() | 1u) | 0x01000001u;
+    lazy_aff_mul_ = (uint8_t)((ent8_rand32() & 0xFEu) | 1u);
+    if (lazy_aff_mul_ == 1u)
+        lazy_aff_mul_ = 0xB5u;
+    lazy_aff_inv_ = 1u;
+    for (int ni = 0; ni < 4; ++ni)
+        lazy_aff_inv_ = (uint8_t)(lazy_aff_inv_ * (uint8_t)(2u - lazy_aff_mul_ * lazy_aff_inv_));
 
     uint32_t x86_tramp_off = 0u, x86_tramp_rva = 0u, x86_tramp_pages_sz = 0u, x86_tramp_cnt = 0u;
     uint32_t x86_tramp_key = 0u, x86_tramp_mul = 0u, x86_tramp_add = 0u;
     vector<uint32_t> x86_tramp_dsts;
     vector<uint32_t> x86_tramp_imm_rvas;
     unordered_map<size_t, uint32_t> x86_fn_to_slot;
-    if (patch_ep && pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE && pe->entry_rva() != 0u) {
+    if (x86_user_ep) {
         vector<size_t> indir_idx;
         indir_idx.reserve(xfuncs.size());
         for (size_t fi = 0; fi < xfuncs.size(); ++fi) {
@@ -302,6 +328,256 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             x86_fn_to_slot.reserve(indir_idx.size());
             for (size_t i = 0; i < indir_idx.size(); ++i)
                 x86_fn_to_slot[indir_idx[i]] = perm[i];
+        }
+    }
+
+    // Reserve runtime slots in sec_keys for rt_vm_key, lazy per-function decryption, MVM pool, & ephemeral strings.
+    const uint32_t ndata_rva = sec_keys->VirtualAddress;
+    const uint32_t x86_nd_limit = (x86_tramp_off > 0u) ? x86_tramp_off : sec_keys->SizeOfRawData;
+    uint32_t x86_rt_off = PE_NDATA_TABLES_OFFSET;
+    uint32_t x86_rt_key_rva = 0u, x86_rt_share_rva = 0u, x86_nt_prot_rva = 0u, x86_bad_delta_rva = 0u;
+    uint32_t x86_call_lock_rva = 0u, x86_pool_rva = 0u, x86_pool_cnt = 0u;
+    uint32_t x86_call_ctx_rva = 0u, x86_call_ctx_cnt = 0u;
+    uint32_t x86_lazy_state_rva = 0u, x86_lazy_dst_rva = 0u, x86_lazy_desc_rva = 0u;
+    uint32_t x86_ephem_tbl_rva = 0u, x86_ephem_cnt_cap = 0u;
+    bool x86_mvm_on = false;
+    bool x86_lazy_on = false;
+    constexpr uint32_t kMvmPoolCnt = 64u;
+    constexpr uint32_t kMvmPoolSz = kMvmPoolCnt * 96u;
+    constexpr uint32_t kMvmCallCtxCnt = 32u;
+    constexpr uint32_t kMvmCallCtxSz = kMvmCallCtxCnt * 72u;
+    if (x86_user_ep && x86_nd_limit > x86_rt_off + 16384u) {
+        x86_rt_key_rva = ndata_rva + x86_rt_off;
+        x86_rt_off += 4u;
+        x86_rt_share_rva = ndata_rva + x86_rt_off;
+        x86_rt_off += 4u;
+        x86_nt_prot_rva = ndata_rva + x86_rt_off;
+        x86_rt_off += 4u;
+        x86_bad_delta_rva = ndata_rva + x86_rt_off;
+        x86_rt_off += 4u;
+        x86_call_lock_rva = ndata_rva + x86_rt_off;
+        x86_rt_off += 4u;
+        x86_pool_rva = ndata_rva + x86_rt_off;
+        x86_pool_cnt = kMvmPoolCnt;
+        x86_rt_off += kMvmPoolSz;
+        x86_call_ctx_rva = ndata_rva + x86_rt_off;
+        x86_call_ctx_cnt = kMvmCallCtxCnt;
+        x86_rt_off += kMvmCallCtxSz;
+        memset(buf + x86_rt_key_rva, 0, x86_rt_off - PE_NDATA_TABLES_OFFSET);
+        x86_mvm_on = true;
+    }
+    const uint32_t x86_lazy_state_sz = x86_tramp_cnt * 4u;
+    const uint32_t x86_lazy_dst_sz = x86_tramp_cnt * 4u;
+    const uint32_t x86_lazy_desc_sz = x86_tramp_cnt * 28u; // 7 x uint32_t
+    if (x86_mvm_on && x86_code_enc_flag && x86_tramp_cnt > 0u && x86_tramp_cnt <= 128u &&
+        x86_nd_limit > x86_rt_off + x86_lazy_state_sz + x86_lazy_dst_sz + x86_lazy_desc_sz + 4096u) {
+        x86_lazy_state_rva = ndata_rva + x86_rt_off;
+        x86_rt_off += x86_lazy_state_sz;
+        x86_lazy_dst_rva = ndata_rva + x86_rt_off;
+        x86_rt_off += x86_lazy_dst_sz;
+        x86_lazy_desc_rva = ndata_rva + x86_rt_off;
+        x86_rt_off += x86_lazy_desc_sz;
+        memset(buf + x86_lazy_state_rva, 0, x86_lazy_state_sz + x86_lazy_dst_sz + x86_lazy_desc_sz);
+        x86_lazy_on = true;
+    }
+
+    // Reserve ephem_tbl slots (up to 64 ephemeral strings) so MVM knows ephem_tbl_rva before emitting blobs.
+    constexpr uint32_t kMaxEphemStrs = 64u;
+    if (x86_mvm_on && x86_nd_limit > x86_rt_off + kMaxEphemStrs * 16u + 4096u) {
+        x86_ephem_tbl_rva = ndata_rva + x86_rt_off;
+        x86_ephem_cnt_cap = kMaxEphemStrs;
+        x86_rt_off += kMaxEphemStrs * 16u;
+        memset(buf + x86_ephem_tbl_rva, 0, kMaxEphemStrs * 16u);
+    }
+
+    // Helper slot RVAs in sec_stub[0x4000..] (filled after .reloc size is known, offset fixed at 0x4000 if reloc fits).
+    // Note: X86Backend emits ephem_helper + lazy_fn_stub + lazy_thunks cleanly right after .reloc (offset >= 8192).
+    // For MVM, reserve a fixed helper entry offset at sec_stub + 0x4000 (16 KB) when sec_stub >= 32 KB.
+    constexpr uint32_t kX86HelperOff = 0x2000u;
+    constexpr uint32_t kX86RelocOutOff = 0x6000u;
+    const uint32_t x86_ephem_helper_rva =
+        (x86_mvm_on && x86_ephem_tbl_rva != 0u && sec_stub->SizeOfRawData >= kX86RelocOutOff)
+            ? (sec_stub->VirtualAddress + kX86HelperOff)
+            : 0u;
+
+    // Pre-scan .rdata ASCII strings eligible for call-site ephemeral stack decryption inside MVM calls.
+    unordered_map<uint32_t, X86EphemStrMeta> ephem_meta_by_rva;
+    unordered_map<uint32_t, uint32_t> ephem_rva_to_idx;
+    unordered_map<uint32_t, uint32_t> call_ephem_info;
+    unordered_map<uint32_t, uint32_t> push_rva_to_ephem_rva;
+    unordered_map<uint32_t, uint32_t> str_ref_count;
+    unordered_set<uint32_t> ephem_mvm_used;
+    unordered_set<uint32_t> ephem_native_used;
+    vector<X86EphemStrMeta> ephem_strs;
+    if (x86_ephem_helper_rva != 0u) {
+        if (auto* sec_rd = pe->section(".rdata")) {
+            const uint32_t rd_s = sec_rd->VirtualAddress;
+            const uint32_t rd_e = min<uint32_t>(buf_sz, rd_s + min(sec_rd->Misc.VirtualSize, sec_rd->SizeOfRawData));
+            auto is_rd_ascii = [&](uint32_t rva, uint32_t& out_blen) -> bool {
+                if (rva < rd_s || rva >= rd_e)
+                    return false;
+                uint32_t len = 0u;
+                int alpha = 0;
+                while (rva + len < rd_e && len < 120u) {
+                    uint8_t c = buf[rva + len];
+                    if (!c)
+                        break;
+                    if (!x86_is_printable(c))
+                        return false;
+                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'))
+                        ++alpha;
+                    ++len;
+                }
+                if (len < 4u || alpha < 1 || rva + len >= rd_e || buf[rva + len] != 0u)
+                    return false;
+                out_blen = len + 1u;
+                return true;
+            };
+            // Count every HIGHLOW reference targeting .rdata string RVAs across the whole image.
+            for (uint32_t rr : orig_hl_rvas) {
+                if (rr + 4u > buf_sz)
+                    continue;
+                uint32_t va = 0u;
+                memcpy(&va, buf + rr, 4u);
+                if (va >= img_base32 && (va - img_base32) >= rd_s && (va - img_base32) < rd_e)
+                    ++str_ref_count[va - img_base32];
+            }
+            // Identify safe cdecl push-str ... call; add esp, N sites inside xfuncs.
+            unordered_map<uint32_t, uint32_t> safe_str_refs;
+
+            struct PendingCall {
+                uint32_t call_rva;
+                uint8_t argc;
+                uint8_t amask;
+                vector<uint32_t> str_rvas;
+            };
+
+            vector<PendingCall> cand_calls;
+            for (const auto& xf : xfuncs) {
+                if (xf.skip)
+                    continue;
+                for (size_t k = 0; k < xf.insns.size(); ++k) {
+                    const auto& ci = xf.insns[k];
+                    if (ci.info.mnemonic != ZYDIS_MNEMONIC_CALL || k + 1u >= xf.insns.size())
+                        continue;
+                    size_t add_idx = xf.insns.size();
+                    for (size_t skip = 1u; skip <= 3u && k + skip < xf.insns.size(); ++skip) {
+                        const auto& nx = xf.insns[k + skip];
+                        if (nx.is_branch)
+                            break;
+                        if (nx.info.mnemonic == ZYDIS_MNEMONIC_ADD && nx.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                            nx.ops[0].reg.value == ZYDIS_REGISTER_ESP &&
+                            nx.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                            add_idx = k + skip;
+                            break;
+                        }
+                        const bool ok_mid =
+                            ((nx.info.mnemonic == ZYDIS_MNEMONIC_MOV && nx.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                              nx.ops[0].reg.value != ZYDIS_REGISTER_ESP &&
+                              nx.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
+                             (nx.info.mnemonic == ZYDIS_MNEMONIC_XOR && nx.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                              nx.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                              nx.ops[0].reg.value == nx.ops[1].reg.value && nx.ops[0].reg.value != ZYDIS_REGISTER_ESP));
+                        if (!ok_mid)
+                            break;
+                    }
+                    if (add_idx >= xf.insns.size())
+                        continue;
+                    const auto& nx = xf.insns[add_idx];
+                    const uint32_t cleanup = static_cast<uint32_t>(nx.ops[1].imm.value.u);
+                    if (cleanup == 0u || (cleanup & 3u) != 0u || cleanup > 32u)
+                        continue;
+                    const uint8_t argc = static_cast<uint8_t>(cleanup / 4u);
+                    uint8_t pushed = 0u;
+                    uint8_t amask = 0u;
+                    vector<uint32_t> srvas;
+                    bool ok = true;
+                    for (ptrdiff_t j = static_cast<ptrdiff_t>(k) - 1; j >= 0 && pushed < argc; --j) {
+                        const auto& pi = xf.insns[(size_t)j];
+                        if (pi.is_branch || pi.info.mnemonic == ZYDIS_MNEMONIC_CALL ||
+                            pi.info.mnemonic == ZYDIS_MNEMONIC_RET || pi.info.mnemonic == ZYDIS_MNEMONIC_POP) {
+                            ok = false;
+                            break;
+                        }
+                        if (pi.info.mnemonic == ZYDIS_MNEMONIC_PUSH) {
+                            if (pi.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && pi.has_hl_reloc) {
+                                const uint32_t va = static_cast<uint32_t>(pi.ops[0].imm.value.u);
+                                uint32_t blen = 0u;
+                                if (va >= img_base32 && is_rd_ascii(va - img_base32, blen)) {
+                                    const uint32_t srva = va - img_base32;
+                                    amask |= static_cast<uint8_t>(1u << pushed);
+                                    srvas.push_back(srva);
+                                    push_rva_to_ephem_rva[pi.orig_rva] = srva;
+                                }
+                            }
+                            ++pushed;
+                        } else if (pi.info.mnemonic == ZYDIS_MNEMONIC_SUB &&
+                                   pi.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                                   pi.ops[0].reg.value == ZYDIS_REGISTER_ESP) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok && pushed == argc && amask != 0u)
+                        cand_calls.push_back({ci.orig_rva, argc, amask, move(srvas)});
+                }
+            }
+            for (const auto& pc : cand_calls) {
+                for (uint32_t srva : pc.str_rvas)
+                    ++safe_str_refs[srva];
+            }
+            for (const auto& pc : cand_calls) {
+                uint8_t real_mask = 0u;
+                bool any = false;
+                for (uint32_t srva : pc.str_rvas) {
+                    if (str_ref_count[srva] > 0u && safe_str_refs[srva] == str_ref_count[srva] &&
+                        ephem_meta_by_rva.size() < x86_ephem_cnt_cap) {
+                        if (!ephem_meta_by_rva.count(srva)) {
+                            uint32_t blen = 0u;
+                            if (is_rd_ascii(srva, blen)) {
+                                const uint8_t cmode = static_cast<uint8_t>(ephem_strs.size() % 5u);
+                                X86EphemStrMeta em{};
+                                em.rva = srva;
+                                em.len_mode = (blen & 0x00FFFFFFu) | (static_cast<uint32_t>(cmode) << 24);
+                                em.key0 = ent8_rand32() | 0x01010101u;
+                                em.key1 = ent8_rand32() | 0x02040811u;
+                                ephem_rva_to_idx[srva] = static_cast<uint32_t>(ephem_strs.size());
+                                ephem_meta_by_rva[srva] = em;
+                                ephem_strs.push_back(em);
+                            }
+                        }
+                        any = true;
+                    }
+                }
+                if (any) {
+                    real_mask = 0u;
+                    for (const auto& xf : xfuncs) {
+                        if (xf.skip)
+                            continue;
+                        for (size_t k = 0; k < xf.insns.size(); ++k) {
+                            if (xf.insns[k].orig_rva != pc.call_rva)
+                                continue;
+                            uint8_t pushed = 0u;
+                            for (ptrdiff_t jj = static_cast<ptrdiff_t>(k) - 1; jj >= 0 && pushed < pc.argc; --jj) {
+                                const auto& pi = xf.insns[(size_t)jj];
+                                if (pi.info.mnemonic == ZYDIS_MNEMONIC_PUSH) {
+                                    if (pi.ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && pi.has_hl_reloc) {
+                                        const uint32_t va = static_cast<uint32_t>(pi.ops[0].imm.value.u);
+                                        if (va >= img_base32 && ephem_meta_by_rva.count(va - img_base32) != 0u)
+                                            real_mask |= static_cast<uint8_t>(1u << pushed);
+                                    }
+                                    ++pushed;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if (real_mask != 0u) {
+                        call_ephem_info[pc.call_rva] =
+                            static_cast<uint32_t>(pc.argc) | (static_cast<uint32_t>(real_mask) << 8);
+                    }
+                }
+            }
         }
     }
 
@@ -403,6 +679,23 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             dst[pos++] = static_cast<uint8_t>(ent8_rand32() & 0xFFu);
     };
 
+    // Per-function lazy encryption metadata (each relocated function gets dedicated 4 KB page(s) when x86_lazy_on).
+    struct X86LazyFnRec {
+        uint32_t slot = 0u;
+        uint32_t orig_rva = 0u;
+        uint32_t fn_rva = 0u;
+        uint32_t fn_size = 0u;
+        uint32_t page_rva = 0u;
+        uint32_t page_sz = 0u;
+        uint32_t fn_key_salt = 0u;
+        vector<uint32_t> rel_offs; // offsets relative to fn_rva
+    };
+
+    vector<X86LazyFnRec> x86_lazy_recs;
+    vector<uint32_t> x86_slot_to_lazy_idx(x86_tramp_cnt, UINT32_MAX);
+    unordered_set<uint32_t> lifted_call_rvas;
+    unordered_set<uint32_t> native_str_push_rvas;
+
     for (size_t fi = 0; fi < xfuncs.size(); ++fi) {
         auto& xf = xfuncs[fi];
         if (xf.skip || xf.insns.empty())
@@ -419,493 +712,562 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                 br_targets.insert(xi.target_id);
         }
 
-        // Detect back-edge loops for tiered flag-safe loop noise and O(1) preheader hoisting.
-        in_loop.assign(xf.insns.size(), false);
-        loop_preheaders.clear();
-        if (do_loops) {
-            for (size_t idx = 0; idx < xf.insns.size(); ++idx) {
-                const auto& bi = xf.insns[idx];
-                if (!bi.is_internal_branch || bi.target_id == -1)
-                    continue;
-                auto tit = id_to_idx.find(bi.target_id);
-                if (tit == id_to_idx.end() || tit->second > idx)
-                    continue;
-                const size_t hdr = tit->second;
-                for (size_t k = hdr; k <= idx; ++k)
-                    in_loop[k] = true;
-                if (hdr > 1u && loop_preheaders.size() < 8u) {
-                    const size_t pre = hdr - 1u;
-                    if (!in_loop[pre] && !xf.insns[pre].is_branch && br_targets.count(xf.insns[pre].id) == 0u)
-                        loop_preheaders.insert(pre);
-                }
+        // Attempt whole-function / multi-block direct-threaded MVM lifting before peephole passes.
+        // Align to dedicated 4 KB page(s) when x86_lazy_on so per-function RX->RW->RX is 100% thread/DEP-safe.
+        if (x86_lazy_on)
+            textx_used = (textx_used + 0xFFFu) & ~0xFFFu;
+        const uint32_t fn_start_off = textx_used;
+        bool mvm_whole_fn = false;
+        X86MvmResult mvm_res{};
+        size_t mvm_hi = 0u;
+        if (x86_mvm_on && do_loops && xf.size >= 16u && xf.insns.size() >= 4u &&
+            xf.insns.size() <= (max_loops ? 160u : 80u) && stat_mvm < (max_loops ? 128u : 48u) &&
+            mvm_bytes_used < code_limit / 2u && textx_used + 32768u < code_limit) {
+            X86MvmEnv menv{};
+            menv.img_base = img_base32;
+            menv.rt_key_rva = x86_rt_key_rva;
+            menv.rt_key_expected = rt_key_exp;
+            menv.pool_rva = x86_pool_rva;
+            menv.pool_cnt = x86_pool_cnt;
+            menv.call_ctx_rva = x86_call_ctx_rva;
+            menv.call_ctx_cnt = x86_call_ctx_cnt;
+            menv.call_lock_rva = x86_call_lock_rva;
+            menv.ephem_helper_rva = x86_ephem_helper_rva;
+            menv.ephem_tbl_rva = x86_ephem_tbl_rva;
+            menv.ephem_tbl_cnt = static_cast<uint32_t>(ephem_strs.size());
+            menv.ephem_tbl_k1 = ephem_tbl_k1;
+            menv.ephem_tbl_mul = ephem_tbl_mul;
+            menv.call_ephem_info = call_ephem_info.empty() ? nullptr : &call_ephem_info;
+            menv.orig_hl_rvas = &orig_hl_rvas;
+            menv.has_exit_target = false;
+            menv.max_mode = max_loops;
+            if (emit_x86_vm_region(xf.insns, 0u, xf.insns.size(), menv, mvm_res, rng)) {
+                mvm_whole_fn = true;
+                mvm_hi = xf.insns.size();
             }
         }
 
-        out_insns.clear();
-        out_insns.reserve(xf.insns.size() * 2u);
-        size_t vm_sites = 0;
-        size_t loop_sites = 0;
-        const size_t loop_cap = max_loops ? 32u : 16u;
-
-        for (size_t i = 0; i < xf.insns.size(); ++i) {
-            const auto& xi = xf.insns[i];
-            const bool is_tgt = (i == 0 || br_targets.count(xi.id) != 0);
-
-            // Hoist one flag/register-neutral check into each loop preheader outside the hot path.
-            if (do_loops && !is_tgt && !in_loop[i] && !xi.is_branch && loop_preheaders.count(i) != 0u) {
-                auto& ch = reset_x86_ch();
-                asmjit::x86::Assembler a(&ch);
-                asmjit::Label ok_l = a.newLabel();
-                asmjit::Label bad_l = a.newLabel();
-                a.pushfd();
-                a.push(asmjit::x86::eax);
-                a.push(asmjit::x86::edx);
-                if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
-                    asmjit::x86::Mem peb_m = asmjit::x86::dword_ptr(0x30);
-                    peb_m.setSegment(asmjit::x86::fs);
-                    a.mov(asmjit::x86::eax, peb_m);
-                    a.cmp(asmjit::x86::byte_ptr(asmjit::x86::eax, 2), 0);
-                    a.jne(bad_l);
-                    a.test(asmjit::x86::dword_ptr(asmjit::x86::eax, 0x68), 0x70);
-                    a.jnz(bad_l);
-                    a.test(asmjit::x86::dword_ptr(asmjit::x86::esp, 8), 0x100);
-                    a.jnz(bad_l);
+        if (mvm_whole_fn) {
+            const uint32_t entry_sz = static_cast<uint32_t>(mvm_res.entry_bytes.size());
+            const uint32_t blob_off_rel = (entry_sz + 15u) & ~15u;
+            const uint32_t total_fn_sz = blob_off_rel + static_cast<uint32_t>(mvm_res.blob_bytes.size());
+            if (static_cast<uint64_t>(textx_used) + total_fn_sz <= code_limit &&
+                static_cast<uint64_t>(sec_code->VirtualAddress) + textx_used + total_fn_sz <= buf_sz) {
+                xf.new_rva = sec_code->VirtualAddress + textx_used;
+                xf.new_size = total_fn_sz;
+                const uint32_t blob_rva = xf.new_rva + blob_off_rel;
+                int32_t jdisp = static_cast<int32_t>(blob_rva - (xf.new_rva + mvm_res.entry_to_blob_off + 4u));
+                memcpy(mvm_res.entry_bytes.data() + mvm_res.entry_to_blob_off, &jdisp, 4u);
+                for (uint32_t po : mvm_res.blob_rva_patch_offs) {
+                    if (po + 4u <= mvm_res.blob_bytes.size())
+                        memcpy(mvm_res.blob_bytes.data() + po, &blob_rva, 4u);
                 }
-                a.lea(asmjit::x86::edx, asmjit::x86::ptr(asmjit::x86::eax, 1));
-                a.imul(asmjit::x86::eax, asmjit::x86::edx);
-                a.test(asmjit::x86::eax, 1);
-                a.jz(ok_l);
-                a.bind(bad_l);
-                a.ud2();
-                a.bind(ok_l);
-                a.pop(asmjit::x86::edx);
-                a.pop(asmjit::x86::eax);
-                a.popfd();
-                X86Insn hi_op{};
-                const auto& hb = ch.textSection()->buffer();
-                hi_op.bytes.assign(hb.data(), hb.data() + hb.size());
-                out_insns.push_back(move(hi_op));
-                ++stat_loop_hoist;
-                ++stat_op;
+                memcpy(buf + xf.new_rva, mvm_res.entry_bytes.data(), entry_sz);
+                if (blob_off_rel > entry_sz)
+                    fill_prng_decoy(buf + xf.new_rva + entry_sz, blob_off_rel - entry_sz);
+                memcpy(buf + blob_rva, mvm_res.blob_bytes.data(), mvm_res.blob_bytes.size());
+                textx_used += total_fn_sz;
+                mvm_bytes_used += total_fn_sz;
+                ++stat_mvm;
+                ++stat_vm;
+                stat_superop += mvm_res.superops_fused;
+                for (size_t k = 0; k < mvm_hi; ++k) {
+                    if (xf.insns[k].info.mnemonic == ZYDIS_MNEMONIC_CALL)
+                        lifted_call_rvas.insert(xf.insns[k].orig_rva);
+                    if (xf.insns[k].has_hl_reloc) {
+                        for (uint8_t b = 0; b < 16u; ++b) {
+                            if ((xf.insns[k].hl_rel_mask & static_cast<uint16_t>(1u << b)) != 0u)
+                                replaced_hl_rvas.insert(xf.insns[k].orig_rva + b);
+                        }
+                    }
+                }
+                auto slot_it_m = x86_fn_to_slot.find(fi);
+                if (x86_lazy_on && slot_it_m != x86_fn_to_slot.end()) {
+                    const uint32_t page_sz = (total_fn_sz + 0xFFFu) & ~0xFFFu;
+                    if (static_cast<uint64_t>(fn_start_off) + page_sz <= code_limit) {
+                        if (page_sz > total_fn_sz)
+                            fill_prng_decoy(buf + xf.new_rva + total_fn_sz, page_sz - total_fn_sz);
+                        textx_used = fn_start_off + page_sz;
+                        X86LazyFnRec rec{};
+                        rec.slot = slot_it_m->second;
+                        rec.orig_rva = xf.orig_rva;
+                        rec.fn_rva = xf.new_rva;
+                        rec.fn_size = total_fn_sz;
+                        rec.page_rva = xf.new_rva;
+                        rec.page_sz = page_sz;
+                        rec.fn_key_salt = ent8_rand32() | 0x01010101u;
+                        x86_slot_to_lazy_idx[rec.slot] = static_cast<uint32_t>(x86_lazy_recs.size());
+                        x86_lazy_recs.push_back(move(rec));
+                    }
+                }
+                goto x86_patch_tramp;
             }
+        }
 
-            // Emit compact flag-preserving loop noise without pushfd/popfd microcode stalls.
-            if (do_loops && in_loop[i] && !is_tgt && !xi.is_branch && !xi.has_hl_reloc && loop_sites < loop_cap &&
-                (rng() % (max_loops ? 2u : 3u)) == 0u) {
-                static const int kSafeRegs[7] = {0, 1, 2, 3, 5, 6, 7};
-                const auto r = x86_gp32(kSafeRegs[rng() % 7u]);
-                auto& ch = reset_x86_ch();
-                asmjit::x86::Assembler a(&ch);
-                const uint32_t k_add = static_cast<int32_t>(rng() | 1u);
-                const uint32_t pat = rng() % 3u;
-                a.push(r);
-                if (pat == 0u) {
-                    a.lea(r, asmjit::x86::ptr(r, static_cast<int32_t>(k_add)));
-                    a.bswap(r);
-                } else if (pat == 1u) {
-                    a.not_(r);
-                    a.lea(r, asmjit::x86::ptr(r, r, 0, static_cast<int32_t>(k_add)));
-                } else {
-                    a.bswap(r);
-                    a.lea(r, asmjit::x86::ptr(r, r, 2, static_cast<int32_t>(k_add)));
-                }
-                if (max_loops)
-                    a.bswap(r);
-                a.pop(r);
-                X86Insn li{};
-                const auto& lb = ch.textSection()->buffer();
-                li.bytes.assign(lb.data(), lb.data() + lb.size());
-                out_insns.push_back(move(li));
-                ++stat_loop_obf;
-                ++loop_sites;
-            }
-
-            // Try compact x86-32 VM lifting on straight-line 2..N instruction sequences (branch targets allowed at
-            // entry because vi.id preserves xi.id).
-            if (vm_sites < x86_vm_cap && textx_used + 65536u < code_limit && i + 1u < xf.insns.size() &&
-                (rng() % x86_vm_gate) == 0u) {
-                size_t hi = i;
-                while (hi < xf.insns.size() && (hi - i) < x86_vm_max_seq) {
-                    if (hi > i && br_targets.count(xf.insns[hi].id))
-                        break;
-                    if (xf.insns[hi].is_branch || xf.insns[hi].has_hl_reloc)
-                        break;
-                    array<bool, X86VM_COUNT> pu{};
-                    array<uint8_t, X86VM_COUNT> pm{};
-                    array<uint8_t, 8> pr = {0, 1, 2, 3, 4, 5, 6, 7};
-                    X86VmImmBlind pb{};
-                    vector<uint8_t> pbc;
-                    if (!x86_encode_vm_insn(xf.insns[hi], pm, pr, pb, pbc, pu))
-                        break;
-                    ++hi;
-                }
-                if (hi - i >= 2u) {
-                    vector<uint8_t> vm_bytes;
-                    if (emit_x86_vm_sequence(xf.insns, i, hi, vm_bytes, rng)) {
-                        X86Insn vi{};
-                        vi.bytes = move(vm_bytes);
-                        vi.id = xi.id;
-                        out_insns.push_back(move(vi));
-                        ++stat_vm;
-                        ++vm_sites;
-                        i = hi - 1u;
+        if (!mvm_whole_fn) {
+            // Detect back-edge loops for tiered flag-safe loop noise and O(1) preheader hoisting.
+            in_loop.assign(xf.insns.size(), false);
+            loop_preheaders.clear();
+            if (do_loops) {
+                for (size_t idx = 0; idx < xf.insns.size(); ++idx) {
+                    const auto& bi = xf.insns[idx];
+                    if (!bi.is_internal_branch || bi.target_id == -1)
                         continue;
+                    auto tit = id_to_idx.find(bi.target_id);
+                    if (tit == id_to_idx.end() || tit->second > idx)
+                        continue;
+                    const size_t hdr = tit->second;
+                    for (size_t k = hdr; k <= idx; ++k)
+                        in_loop[k] = true;
+                    if (hdr > 1u && loop_preheaders.size() < 8u) {
+                        const size_t pre = hdr - 1u;
+                        if (!in_loop[pre] && !xf.insns[pre].is_branch && br_targets.count(xf.insns[pre].id) == 0u)
+                            loop_preheaders.insert(pre);
                     }
                 }
             }
 
-            // Anti-disasm overlapping desync gadget before non-target instructions.
-            if (!is_tgt && !xi.is_branch && (rng() % 10u) == 0u) {
-                static const uint8_t kPairs[4][2] = {{0x74, 0x75}, {0x72, 0x73}, {0x7A, 0x7B}, {0x70, 0x71}};
-                static const uint8_t kRogues[4][2] = {{0xE8, 0x01}, {0xE9, 0x02}, {0xFF, 0x25}, {0x0F, 0x84}};
-                const auto& p = kPairs[rng() % 4u];
-                const auto& r = kRogues[rng() % 4u];
-                X86Insn gi{};
-                gi.bytes = {p[0], 0x04, p[1], 0x02, r[0], r[1]};
-                out_insns.push_back(move(gi));
-                ++stat_desync;
-            }
+            out_insns.clear();
+            out_insns.reserve(xf.insns.size() * 2u);
+            size_t vm_sites = 0;
+            size_t loop_sites = 0;
+            const size_t loop_cap = max_loops ? 32u : 16u;
 
-            // Flag/register-neutral x86-32 quadratic opaque predicate (hoisted out of loops in Balanced).
-            if (!is_tgt && !xi.is_branch && (!in_loop[i] || max_loops) && (rng() % 14u) == 0u) {
-                auto& ch = reset_x86_ch();
-                asmjit::x86::Assembler a(&ch);
-                asmjit::Label ok_l = a.newLabel();
-                asmjit::Label bad_l = a.newLabel();
-                a.pushfd();
-                a.push(asmjit::x86::eax);
-                a.push(asmjit::x86::edx);
-                if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
-                    asmjit::x86::Mem peb_m = asmjit::x86::dword_ptr(0x30);
-                    peb_m.setSegment(asmjit::x86::fs);
-                    a.mov(asmjit::x86::eax, peb_m);
-                    a.cmp(asmjit::x86::byte_ptr(asmjit::x86::eax, 2), 0);
-                    a.jne(bad_l);
-                    a.test(asmjit::x86::dword_ptr(asmjit::x86::eax, 0x68), 0x70);
-                    a.jnz(bad_l);
-                    a.test(asmjit::x86::dword_ptr(asmjit::x86::esp, 8), 0x100);
-                    a.jnz(bad_l);
+            for (size_t i = 0; i < xf.insns.size(); ++i) {
+                const auto& xi = xf.insns[i];
+                const bool is_tgt = (i == 0 || br_targets.count(xi.id) != 0);
+
+                // Hoist one clean algebraic opaque predicate into each loop preheader outside the hot path.
+                if (do_loops && !is_tgt && !in_loop[i] && !xi.is_branch && loop_preheaders.count(i) != 0u) {
+                    auto& ch = reset_x86_ch();
+                    asmjit::x86::Assembler a(&ch);
+                    asmjit::Label ok_l = a.newLabel();
+                    a.pushfd();
+                    a.push(asmjit::x86::eax);
+                    a.push(asmjit::x86::edx);
+                    a.lea(asmjit::x86::edx, asmjit::x86::ptr(asmjit::x86::eax, 1));
+                    a.imul(asmjit::x86::eax, asmjit::x86::edx);
+                    a.test(asmjit::x86::eax, 1);
+                    a.jz(ok_l);
+                    a.ud2();
+                    a.bind(ok_l);
+                    a.pop(asmjit::x86::edx);
+                    a.pop(asmjit::x86::eax);
+                    a.popfd();
+                    X86Insn hi_op{};
+                    const auto& hb = ch.textSection()->buffer();
+                    hi_op.bytes.assign(hb.data(), hb.data() + hb.size());
+                    out_insns.push_back(move(hi_op));
+                    ++stat_loop_hoist;
+                    ++stat_op;
                 }
-                a.lea(asmjit::x86::edx, asmjit::x86::ptr(asmjit::x86::eax, 1));
-                a.imul(asmjit::x86::eax, asmjit::x86::edx);
-                a.test(asmjit::x86::eax, 1);
-                a.jz(ok_l);
-                a.bind(bad_l);
-                a.ud2();
-                a.bind(ok_l);
-                a.pop(asmjit::x86::edx);
-                a.pop(asmjit::x86::eax);
-                a.popfd();
-                X86Insn oi{};
-                const auto& ob = ch.textSection()->buffer();
-                oi.bytes.assign(ob.data(), ob.data() + ob.size());
-                out_insns.push_back(move(oi));
-                ++stat_op;
-            }
 
-            // Inline post-init x86 anti-debug (PEB.BeingDebugged, NtGlobalFlag, pushfd TF); hoisted in Balanced.
-            if (!is_tgt && !xi.is_branch && (!in_loop[i] || max_loops) && pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE &&
-                (rng() % 24u) == 0u) {
-                auto& ch = reset_x86_ch();
-                asmjit::x86::Assembler a(&ch);
-                asmjit::Label ok_l = a.newLabel(), bad_l = a.newLabel();
-                asmjit::x86::Mem peb_m = asmjit::x86::dword_ptr(0x30);
-                peb_m.setSegment(asmjit::x86::fs);
-                a.pushfd();
-                a.push(asmjit::x86::eax);
-                a.mov(asmjit::x86::eax, peb_m);
-                a.cmp(asmjit::x86::byte_ptr(asmjit::x86::eax, 2), 0);
-                a.jne(bad_l);
-                a.test(asmjit::x86::dword_ptr(asmjit::x86::eax, 0x68), 0x70);
-                a.jnz(bad_l);
-                a.pushfd();
-                a.pop(asmjit::x86::eax);
-                a.test(asmjit::x86::eax, 0x100);
-                a.jz(ok_l);
-                a.bind(bad_l);
-                a.ud2();
-                a.bind(ok_l);
-                a.pop(asmjit::x86::eax);
-                a.popfd();
-                X86Insn ai{};
-                const auto& ab = ch.textSection()->buffer();
-                ai.bytes.assign(ab.data(), ab.data() + ab.size());
-                out_insns.push_back(move(ai));
-            }
+                // Emit compact flag-preserving loop noise without pushfd/popfd microcode stalls.
+                if (do_loops && in_loop[i] && !is_tgt && !xi.is_branch && !xi.has_hl_reloc && loop_sites < loop_cap &&
+                    (rng() % (max_loops ? 2u : 3u)) == 0u) {
+                    static const int kSafeRegs[7] = {0, 1, 2, 3, 5, 6, 7};
+                    const auto r = x86_gp32(kSafeRegs[rng() % 7u]);
+                    auto& ch = reset_x86_ch();
+                    asmjit::x86::Assembler a(&ch);
+                    const uint32_t k_add = static_cast<int32_t>(rng() | 1u);
+                    const uint32_t pat = rng() % 3u;
+                    a.push(r);
+                    if (pat == 0u) {
+                        a.lea(r, asmjit::x86::ptr(r, static_cast<int32_t>(k_add)));
+                        a.bswap(r);
+                    } else if (pat == 1u) {
+                        a.not_(r);
+                        a.lea(r, asmjit::x86::ptr(r, r, 0, static_cast<int32_t>(k_add)));
+                    } else {
+                        a.bswap(r);
+                        a.lea(r, asmjit::x86::ptr(r, r, 2, static_cast<int32_t>(k_add)));
+                    }
+                    if (max_loops)
+                        a.bswap(r);
+                    a.pop(r);
+                    X86Insn li{};
+                    const auto& lb = ch.textSection()->buffer();
+                    li.bytes.assign(lb.data(), lb.data() + lb.size());
+                    out_insns.push_back(move(li));
+                    ++stat_loop_obf;
+                    ++loop_sites;
+                }
 
-            // Comprehensive x86-32 immediate encoding & MBA mutation (zero plaintext constants on Max).
-            if (!xi.is_branch && !xi.has_hl_reloc && (rng() % x86_mut_gate) == 0u) {
-                const auto mn = xi.info.mnemonic;
-                const uint8_t nvis = xi.info.operand_count_visible;
-                const auto& op0 = xi.ops[0];
-                const auto& op1 = xi.ops[1];
-                const auto& op2 = xi.ops[2];
-                bool mutated = false;
-                auto& ch = reset_x86_ch();
-                asmjit::x86::Assembler a(&ch);
-
-                // 3-op IMUL dst32, src32, imm32 (and 2-op IMUL dst32, imm32).
-                if (mn == ZYDIS_MNEMONIC_IMUL &&
-                    ((nvis == 3 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER && op1.type == ZYDIS_OPERAND_TYPE_REGISTER &&
-                      op2.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
-                     (nvis == 2 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER &&
-                      op1.type == ZYDIS_OPERAND_TYPE_IMMEDIATE)) &&
-                    op0.size == 32) {
-                    const int r0 = x86_reg_idx(op0.reg.value);
-                    const int r1 = (nvis == 3) ? x86_reg_idx(op1.reg.value) : r0;
-                    const int sc = x86_pick_scratch32(r0, r1);
-                    if (r0 >= 0 && r0 != 4 && r1 >= 0 && r1 != 4 && sc >= 0) {
-                        const auto& imm_op = (nvis == 3) ? op2 : op1;
-                        const uint32_t imm =
-                            imm_op.imm.is_signed ? (uint32_t)(int32_t)imm_op.imm.value.s : (uint32_t)imm_op.imm.value.u;
-                        const auto d = x86_gp32(r0);
-                        const auto s = x86_gp32(r1);
-                        const auto t = x86_gp32(sc);
-                        a.push(t);
-                        x86_emit_enc_imm32(a, t, imm);
-                        if (r0 != r1)
-                            a.mov(d, s);
-                        a.imul(d, t);
-                        a.pop(t);
-                        mutated = true;
+                // Try compact x86-32 VM lifting on straight-line 2..N instruction sequences (branch targets allowed at
+                // entry because vi.id preserves xi.id).
+                if (vm_sites < x86_vm_cap && textx_used + 65536u < code_limit && i + 1u < xf.insns.size() &&
+                    (rng() % x86_vm_gate) == 0u) {
+                    size_t hi = i;
+                    while (hi < xf.insns.size() && (hi - i) < x86_vm_max_seq) {
+                        if (hi > i && br_targets.count(xf.insns[hi].id))
+                            break;
+                        if (xf.insns[hi].is_branch || xf.insns[hi].has_hl_reloc)
+                            break;
+                        array<bool, X86VM_COUNT> pu{};
+                        array<uint8_t, X86VM_COUNT> pm{};
+                        array<uint8_t, 8> pr = {0, 1, 2, 3, 4, 5, 6, 7};
+                        X86VmImmBlind pb{};
+                        vector<uint8_t> pbc;
+                        if (!x86_encode_vm_insn(xf.insns[hi], pm, pr, pb, pbc, pu))
+                            break;
+                        ++hi;
+                    }
+                    if (hi - i >= 2u) {
+                        vector<uint8_t> vm_bytes;
+                        if (emit_x86_vm_sequence(xf.insns, i, hi, vm_bytes, rng)) {
+                            X86Insn vi{};
+                            vi.bytes = move(vm_bytes);
+                            vi.id = xi.id;
+                            out_insns.push_back(move(vi));
+                            ++stat_vm;
+                            ++vm_sites;
+                            i = hi - 1u;
+                            continue;
+                        }
                     }
                 }
-                // 2-op MOV/ADD/SUB/XOR/AND/OR/CMP/TEST r32/r16, imm.
-                else if (nvis == 2 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER &&
-                         op1.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !op1.imm.is_relative &&
-                         (op0.size == 32 || op0.size == 16)) {
-                    const bool is16 = (op0.size == 16);
-                    const int r0 = is16 ? x86_reg16_idx(op0.reg.value) : x86_reg_idx(op0.reg.value);
-                    const uint32_t imm =
-                        op1.imm.is_signed ? (uint32_t)(int32_t)op1.imm.value.s : (uint32_t)op1.imm.value.u;
-                    if (r0 >= 0 && r0 != 4) {
-                        if (mn == ZYDIS_MNEMONIC_MOV && !is16) {
-                            const bool keep_f = !x86_flags_dead_from(xf.insns, i + 1u);
-                            if (keep_f)
-                                a.pushfd();
-                            x86_emit_enc_imm32(a, x86_gp32(r0), imm);
-                            if (keep_f)
-                                a.popfd();
+
+                // Anti-disasm overlapping desync gadget before non-target instructions.
+                if (!is_tgt && !xi.is_branch && (rng() % 10u) == 0u) {
+                    static const uint8_t kPairs[4][2] = {{0x74, 0x75}, {0x72, 0x73}, {0x7A, 0x7B}, {0x70, 0x71}};
+                    static const uint8_t kRogues[4][2] = {{0xE8, 0x01}, {0xE9, 0x02}, {0xFF, 0x25}, {0x0F, 0x84}};
+                    const auto& p = kPairs[rng() % 4u];
+                    const auto& r = kRogues[rng() % 4u];
+                    X86Insn gi{};
+                    gi.bytes = {p[0], 0x04, p[1], 0x02, r[0], r[1]};
+                    out_insns.push_back(move(gi));
+                    ++stat_desync;
+                }
+
+                // Track any push of an ephemeral string candidate left in native code so init_go keeps it readable.
+                if (xi.has_hl_reloc && push_rva_to_ephem_rva.count(xi.orig_rva) != 0u)
+                    native_str_push_rvas.insert(push_rva_to_ephem_rva[xi.orig_rva]);
+
+                // Flag/register-neutral x86-32 quadratic opaque predicate (hoisted out of loops in Balanced).
+                if (!is_tgt && !xi.is_branch && (!in_loop[i] || max_loops) && (rng() % 20u) == 0u) {
+                    auto& ch = reset_x86_ch();
+                    asmjit::x86::Assembler a(&ch);
+                    asmjit::Label ok_l = a.newLabel();
+                    a.pushfd();
+                    a.push(asmjit::x86::eax);
+                    a.push(asmjit::x86::edx);
+                    a.lea(asmjit::x86::edx, asmjit::x86::ptr(asmjit::x86::eax, 1));
+                    a.imul(asmjit::x86::eax, asmjit::x86::edx);
+                    a.test(asmjit::x86::eax, 1);
+                    a.jz(ok_l);
+                    a.ud2();
+                    a.bind(ok_l);
+                    a.pop(asmjit::x86::edx);
+                    a.pop(asmjit::x86::eax);
+                    a.popfd();
+                    X86Insn oi{};
+                    const auto& ob = ch.textSection()->buffer();
+                    oi.bytes.assign(ob.data(), ob.data() + ob.size());
+                    out_insns.push_back(move(oi));
+                    ++stat_op;
+                }
+
+                // Comprehensive x86-32 immediate encoding & MBA mutation (zero plaintext constants on Max).
+                if (!xi.is_branch && !xi.has_hl_reloc && (rng() % x86_mut_gate) == 0u) {
+                    const auto mn = xi.info.mnemonic;
+                    const uint8_t nvis = xi.info.operand_count_visible;
+                    const auto& op0 = xi.ops[0];
+                    const auto& op1 = xi.ops[1];
+                    const auto& op2 = xi.ops[2];
+                    bool mutated = false;
+                    auto& ch = reset_x86_ch();
+                    asmjit::x86::Assembler a(&ch);
+
+                    // 3-op IMUL dst32, src32, imm32 (and 2-op IMUL dst32, imm32).
+                    if (mn == ZYDIS_MNEMONIC_IMUL &&
+                        ((nvis == 3 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                          op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op2.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) ||
+                         (nvis == 2 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                          op1.type == ZYDIS_OPERAND_TYPE_IMMEDIATE)) &&
+                        op0.size == 32) {
+                        const int r0 = x86_reg_idx(op0.reg.value);
+                        const int r1 = (nvis == 3) ? x86_reg_idx(op1.reg.value) : r0;
+                        const int sc = x86_pick_scratch32(r0, r1);
+                        if (r0 >= 0 && r0 != 4 && r1 >= 0 && r1 != 4 && sc >= 0) {
+                            const auto& imm_op = (nvis == 3) ? op2 : op1;
+                            const uint32_t imm = imm_op.imm.is_signed ? (uint32_t)(int32_t)imm_op.imm.value.s
+                                                                      : (uint32_t)imm_op.imm.value.u;
+                            const auto d = x86_gp32(r0);
+                            const auto s = x86_gp32(r1);
+                            const auto t = x86_gp32(sc);
+                            a.push(t);
+                            x86_emit_enc_imm32(a, t, imm);
+                            if (r0 != r1)
+                                a.mov(d, s);
+                            a.imul(d, t);
+                            a.pop(t);
                             mutated = true;
-                        } else if (mn == ZYDIS_MNEMONIC_MOV || mn == ZYDIS_MNEMONIC_ADD || mn == ZYDIS_MNEMONIC_SUB ||
-                                   mn == ZYDIS_MNEMONIC_XOR || mn == ZYDIS_MNEMONIC_AND || mn == ZYDIS_MNEMONIC_OR ||
-                                   mn == ZYDIS_MNEMONIC_CMP || mn == ZYDIS_MNEMONIC_TEST) {
-                            const int sc = x86_pick_scratch32(r0, -1);
-                            if (sc >= 0) {
-                                const auto d = is16 ? x86_gp32(r0).r16() : x86_gp32(r0);
-                                const auto t32 = x86_gp32(sc);
-                                const auto t = is16 ? t32.r16() : t32;
-                                const bool keep_f =
-                                    (mn == ZYDIS_MNEMONIC_MOV) && !x86_flags_dead_from(xf.insns, i + 1u);
+                        }
+                    }
+                    // 2-op MOV/ADD/SUB/XOR/AND/OR/CMP/TEST r32/r16, imm.
+                    else if (nvis == 2 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                             op1.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !op1.imm.is_relative &&
+                             (op0.size == 32 || op0.size == 16)) {
+                        const bool is16 = (op0.size == 16);
+                        const int r0 = is16 ? x86_reg16_idx(op0.reg.value) : x86_reg_idx(op0.reg.value);
+                        const uint32_t imm =
+                            op1.imm.is_signed ? (uint32_t)(int32_t)op1.imm.value.s : (uint32_t)op1.imm.value.u;
+                        if (r0 >= 0 && r0 != 4) {
+                            if (mn == ZYDIS_MNEMONIC_MOV && !is16) {
+                                const bool keep_f = !x86_flags_dead_from(xf.insns, i + 1u);
                                 if (keep_f)
                                     a.pushfd();
-                                a.push(t32);
-                                x86_emit_enc_imm32(a, t32, is16 ? (imm & 0xFFFFu) : imm);
-                                if (mn == ZYDIS_MNEMONIC_MOV)
-                                    a.mov(d, t);
-                                else if (mn == ZYDIS_MNEMONIC_ADD)
-                                    a.add(d, t);
-                                else if (mn == ZYDIS_MNEMONIC_SUB)
-                                    a.sub(d, t);
-                                else if (mn == ZYDIS_MNEMONIC_XOR)
-                                    a.xor_(d, t);
-                                else if (mn == ZYDIS_MNEMONIC_AND)
-                                    a.and_(d, t);
-                                else if (mn == ZYDIS_MNEMONIC_OR)
-                                    a.or_(d, t);
-                                else if (mn == ZYDIS_MNEMONIC_CMP)
-                                    a.cmp(d, t);
-                                else
-                                    a.test(d, t);
-                                a.pop(t32);
+                                x86_emit_enc_imm32(a, x86_gp32(r0), imm);
                                 if (keep_f)
                                     a.popfd();
                                 mutated = true;
+                            } else if (mn == ZYDIS_MNEMONIC_MOV || mn == ZYDIS_MNEMONIC_ADD ||
+                                       mn == ZYDIS_MNEMONIC_SUB || mn == ZYDIS_MNEMONIC_XOR ||
+                                       mn == ZYDIS_MNEMONIC_AND || mn == ZYDIS_MNEMONIC_OR ||
+                                       mn == ZYDIS_MNEMONIC_CMP || mn == ZYDIS_MNEMONIC_TEST) {
+                                const int sc = x86_pick_scratch32(r0, -1);
+                                if (sc >= 0) {
+                                    const auto d = is16 ? x86_gp32(r0).r16() : x86_gp32(r0);
+                                    const auto t32 = x86_gp32(sc);
+                                    const auto t = is16 ? t32.r16() : t32;
+                                    const bool keep_f =
+                                        (mn == ZYDIS_MNEMONIC_MOV) && !x86_flags_dead_from(xf.insns, i + 1u);
+                                    if (keep_f)
+                                        a.pushfd();
+                                    a.push(t32);
+                                    x86_emit_enc_imm32(a, t32, is16 ? (imm & 0xFFFFu) : imm);
+                                    if (mn == ZYDIS_MNEMONIC_MOV)
+                                        a.mov(d, t);
+                                    else if (mn == ZYDIS_MNEMONIC_ADD)
+                                        a.add(d, t);
+                                    else if (mn == ZYDIS_MNEMONIC_SUB)
+                                        a.sub(d, t);
+                                    else if (mn == ZYDIS_MNEMONIC_XOR)
+                                        a.xor_(d, t);
+                                    else if (mn == ZYDIS_MNEMONIC_AND)
+                                        a.and_(d, t);
+                                    else if (mn == ZYDIS_MNEMONIC_OR)
+                                        a.or_(d, t);
+                                    else if (mn == ZYDIS_MNEMONIC_CMP)
+                                        a.cmp(d, t);
+                                    else
+                                        a.test(d, t);
+                                    a.pop(t32);
+                                    if (keep_f)
+                                        a.popfd();
+                                    mutated = true;
+                                }
+                            } else if ((mn == ZYDIS_MNEMONIC_SHL || mn == ZYDIS_MNEMONIC_SHR ||
+                                        mn == ZYDIS_MNEMONIC_SAR || mn == ZYDIS_MNEMONIC_ROL ||
+                                        mn == ZYDIS_MNEMONIC_ROR) &&
+                                       r0 != 1 && (imm & 0x1Fu) != 0u) {
+                                const auto d = is16 ? x86_gp32(r0).r16() : x86_gp32(r0);
+                                a.push(asmjit::x86::ecx);
+                                x86_emit_enc_imm32(a, asmjit::x86::ecx, imm & 0x1Fu);
+                                if (mn == ZYDIS_MNEMONIC_SHL)
+                                    a.shl(d, asmjit::x86::cl);
+                                else if (mn == ZYDIS_MNEMONIC_SHR)
+                                    a.shr(d, asmjit::x86::cl);
+                                else if (mn == ZYDIS_MNEMONIC_SAR)
+                                    a.sar(d, asmjit::x86::cl);
+                                else if (mn == ZYDIS_MNEMONIC_ROL)
+                                    a.rol(d, asmjit::x86::cl);
+                                else
+                                    a.ror(d, asmjit::x86::cl);
+                                a.pop(asmjit::x86::ecx);
+                                mutated = true;
                             }
-                        } else if ((mn == ZYDIS_MNEMONIC_SHL || mn == ZYDIS_MNEMONIC_SHR || mn == ZYDIS_MNEMONIC_SAR ||
-                                    mn == ZYDIS_MNEMONIC_ROL || mn == ZYDIS_MNEMONIC_ROR) &&
-                                   r0 != 1 && (imm & 0x1Fu) != 0u) {
-                            const auto d = is16 ? x86_gp32(r0).r16() : x86_gp32(r0);
-                            a.push(asmjit::x86::ecx);
-                            x86_emit_enc_imm32(a, asmjit::x86::ecx, imm & 0x1Fu);
-                            if (mn == ZYDIS_MNEMONIC_SHL)
-                                a.shl(d, asmjit::x86::cl);
-                            else if (mn == ZYDIS_MNEMONIC_SHR)
-                                a.shr(d, asmjit::x86::cl);
-                            else if (mn == ZYDIS_MNEMONIC_SAR)
-                                a.sar(d, asmjit::x86::cl);
-                            else if (mn == ZYDIS_MNEMONIC_ROL)
-                                a.rol(d, asmjit::x86::cl);
-                            else
-                                a.ror(d, asmjit::x86::cl);
-                            a.pop(asmjit::x86::ecx);
-                            mutated = true;
                         }
                     }
-                }
-                // 2-op reg-reg MBA (ADD/SUB/XOR/AND/OR/IMUL r32, r32) when flags are dead.
-                else if (nvis == 2 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER &&
-                         op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op0.size == 32 && op1.size == 32 &&
-                         x86_flags_dead_from(xf.insns, i + 1u)) {
-                    const int r0 = x86_reg_idx(op0.reg.value);
-                    const int r1 = x86_reg_idx(op1.reg.value);
-                    const int sc = x86_pick_scratch32(r0, r1);
-                    if (r0 >= 0 && r0 != 4 && r1 >= 0 && r1 != 4 && r0 != r1 && sc >= 0) {
-                        const auto x = x86_gp32(r0);
-                        const auto y = x86_gp32(r1);
-                        const auto t = x86_gp32(sc);
-                        const uint32_t v = rng() % 2u;
-                        if (mn == ZYDIS_MNEMONIC_ADD) {
-                            a.push(t);
-                            a.mov(t, x);
-                            a.and_(t, y);
-                            if (v == 0u) {
-                                a.xor_(x, y);
-                                a.shl(t, 1);
-                            } else {
-                                a.or_(x, y);
-                            }
-                            a.add(x, t);
-                            a.pop(t);
-                            mutated = true;
-                        } else if (mn == ZYDIS_MNEMONIC_SUB) {
-                            a.push(t);
-                            if (v == 0u) {
+                    // 2-op reg-reg MBA (ADD/SUB/XOR/AND/OR/IMUL r32, r32) when flags are dead.
+                    else if (nvis == 2 && op0.type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                             op1.type == ZYDIS_OPERAND_TYPE_REGISTER && op0.size == 32 && op1.size == 32 &&
+                             x86_flags_dead_from(xf.insns, i + 1u)) {
+                        const int r0 = x86_reg_idx(op0.reg.value);
+                        const int r1 = x86_reg_idx(op1.reg.value);
+                        const int sc = x86_pick_scratch32(r0, r1);
+                        if (r0 >= 0 && r0 != 4 && r1 >= 0 && r1 != 4 && r0 != r1 && sc >= 0) {
+                            const auto x = x86_gp32(r0);
+                            const auto y = x86_gp32(r1);
+                            const auto t = x86_gp32(sc);
+                            const uint32_t v = rng() % 2u;
+                            if (mn == ZYDIS_MNEMONIC_ADD) {
+                                a.push(t);
                                 a.mov(t, x);
-                                a.not_(t);
                                 a.and_(t, y);
-                                a.xor_(x, y);
-                                a.shl(t, 1);
+                                if (v == 0u) {
+                                    a.xor_(x, y);
+                                    a.shl(t, 1);
+                                } else {
+                                    a.or_(x, y);
+                                }
+                                a.add(x, t);
+                                a.pop(t);
+                                mutated = true;
+                            } else if (mn == ZYDIS_MNEMONIC_SUB) {
+                                a.push(t);
+                                if (v == 0u) {
+                                    a.mov(t, x);
+                                    a.not_(t);
+                                    a.and_(t, y);
+                                    a.xor_(x, y);
+                                    a.shl(t, 1);
+                                    a.sub(x, t);
+                                } else {
+                                    a.not_(x);
+                                    a.add(x, y);
+                                    a.not_(x);
+                                }
+                                a.pop(t);
+                                mutated = true;
+                            } else if (mn == ZYDIS_MNEMONIC_XOR) {
+                                a.push(t);
+                                a.mov(t, x);
+                                a.and_(t, y);
+                                if (v == 0u) {
+                                    a.or_(x, y);
+                                } else {
+                                    a.add(x, y);
+                                    a.shl(t, 1);
+                                }
                                 a.sub(x, t);
-                            } else {
-                                a.not_(x);
+                                a.pop(t);
+                                mutated = true;
+                            } else if (mn == ZYDIS_MNEMONIC_AND) {
+                                a.push(t);
+                                a.mov(t, x);
+                                a.or_(t, y);
                                 a.add(x, y);
-                                a.not_(x);
-                            }
-                            a.pop(t);
-                            mutated = true;
-                        } else if (mn == ZYDIS_MNEMONIC_XOR) {
-                            a.push(t);
-                            a.mov(t, x);
-                            a.and_(t, y);
-                            if (v == 0u) {
-                                a.or_(x, y);
-                            } else {
+                                a.sub(x, t);
+                                a.pop(t);
+                                mutated = true;
+                            } else if (mn == ZYDIS_MNEMONIC_OR) {
+                                a.push(t);
+                                a.mov(t, x);
+                                a.and_(t, y);
                                 a.add(x, y);
-                                a.shl(t, 1);
+                                a.sub(x, t);
+                                a.pop(t);
+                                mutated = true;
+                            } else if (mn == ZYDIS_MNEMONIC_IMUL) {
+                                const int32_t k = static_cast<int32_t>((rng() & 0x7FFFu) | 0x135u);
+                                a.push(t);
+                                a.mov(t, y);
+                                a.imul(t, t, k);
+                                a.add(x, k);
+                                a.imul(x, y);
+                                a.sub(x, t);
+                                a.pop(t);
+                                mutated = true;
                             }
-                            a.sub(x, t);
-                            a.pop(t);
-                            mutated = true;
-                        } else if (mn == ZYDIS_MNEMONIC_AND) {
-                            a.push(t);
-                            a.mov(t, x);
-                            a.or_(t, y);
-                            a.add(x, y);
-                            a.sub(x, t);
-                            a.pop(t);
-                            mutated = true;
-                        } else if (mn == ZYDIS_MNEMONIC_OR) {
-                            a.push(t);
-                            a.mov(t, x);
-                            a.and_(t, y);
-                            a.add(x, y);
-                            a.sub(x, t);
-                            a.pop(t);
-                            mutated = true;
-                        } else if (mn == ZYDIS_MNEMONIC_IMUL) {
-                            const int32_t k = static_cast<int32_t>((rng() & 0x7FFFu) | 0x135u);
-                            a.push(t);
-                            a.mov(t, y);
-                            a.imul(t, t, k);
-                            a.add(x, k);
-                            a.imul(x, y);
-                            a.sub(x, t);
-                            a.pop(t);
-                            mutated = true;
+                        }
+                    }
+
+                    if (mutated) {
+                        const auto& mb = ch.textSection()->buffer();
+                        if (!mb.empty()) {
+                            X86Insn mi = xi;
+                            mi.bytes.assign(mb.data(), mb.data() + mb.size());
+                            out_insns.push_back(move(mi));
+                            ++stat_mut;
+                            continue;
                         }
                     }
                 }
 
-                if (mutated) {
-                    const auto& mb = ch.textSection()->buffer();
-                    if (!mb.empty()) {
-                        X86Insn mi = xi;
-                        mi.bytes.assign(mb.data(), mb.data() + mb.size());
-                        out_insns.push_back(move(mi));
-                        ++stat_mut;
+                // Widen short rel8 branches to rel32 so relocation distance is never limited.
+                if (xi.is_branch && xi.rel_size == 8u) {
+                    X86Insn wi = xi;
+                    if (xi.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
+                        wi.bytes = {0xE9, 0, 0, 0, 0};
+                        wi.rel_off = 1;
+                        wi.rel_size = 32;
+                        out_insns.push_back(move(wi));
+                        continue;
+                    }
+                    uint16_t jcc_op = x86_expand_jcc_opcode(xi.info.mnemonic);
+                    if (jcc_op != 0u) {
+                        wi.bytes = {(uint8_t)(jcc_op & 0xFFu), (uint8_t)(jcc_op >> 8), 0, 0, 0, 0};
+                        wi.rel_off = 2;
+                        wi.rel_size = 32;
+                        out_insns.push_back(move(wi));
                         continue;
                     }
                 }
+                out_insns.push_back(xi);
             }
 
-            // Widen short rel8 branches to rel32 so relocation distance is never limited.
-            if (xi.is_branch && xi.rel_size == 8u) {
-                X86Insn wi = xi;
-                if (xi.info.mnemonic == ZYDIS_MNEMONIC_JMP) {
-                    wi.bytes = {0xE9, 0, 0, 0, 0};
-                    wi.rel_off = 1;
-                    wi.rel_size = 32;
-                    out_insns.push_back(move(wi));
-                    continue;
-                }
-                uint16_t jcc_op = x86_expand_jcc_opcode(xi.info.mnemonic);
-                if (jcc_op != 0u) {
-                    wi.bytes = {(uint8_t)(jcc_op & 0xFFu), (uint8_t)(jcc_op >> 8), 0, 0, 0, 0};
-                    wi.rel_off = 2;
-                    wi.rel_size = 32;
-                    out_insns.push_back(move(wi));
-                    continue;
-                }
+            // Compute function layout in sec_code.
+            uint32_t fn_bytes = 0;
+            id_to_off.clear();
+            for (auto& oi : out_insns) {
+                oi.new_off = fn_bytes;
+                if (oi.id != -1)
+                    id_to_off[oi.id] = fn_bytes;
+                fn_bytes += (uint32_t)oi.bytes.size();
             }
-            out_insns.push_back(xi);
-        }
-
-        // Compute function layout in sec_code.
-        uint32_t fn_bytes = 0;
-        id_to_off.clear();
-        for (auto& oi : out_insns) {
-            oi.new_off = fn_bytes;
-            if (oi.id != -1)
-                id_to_off[oi.id] = fn_bytes;
-            fn_bytes += (uint32_t)oi.bytes.size();
-        }
-        if ((uint64_t)textx_used + fn_bytes > code_limit) {
-            xf.skip = true;
-            continue;
-        }
-        xf.new_rva = sec_code->VirtualAddress + textx_used;
-        xf.new_size = fn_bytes;
-
-        for (auto& oi : out_insns) {
-            const uint32_t ins_rva = xf.new_rva + oi.new_off;
-            if (oi.is_branch && oi.rel_size == 32u && (uint32_t)oi.rel_off + 4u <= oi.bytes.size()) {
-                uint32_t tgt_rva = oi.target_rva;
-                if (oi.is_internal_branch) {
-                    auto it = id_to_off.find(oi.target_id);
-                    if (it != id_to_off.end())
-                        tgt_rva = xf.new_rva + it->second;
-                }
-                int32_t disp = (int32_t)(tgt_rva - (ins_rva + (uint32_t)oi.bytes.size()));
-                memcpy(oi.bytes.data() + oi.rel_off, &disp, sizeof(disp));
+            if ((uint64_t)textx_used + fn_bytes > code_limit) {
+                xf.skip = true;
+                continue;
             }
-            memcpy(buf + ins_rva, oi.bytes.data(), oi.bytes.size());
-            if (oi.has_hl_reloc) {
-                for (uint8_t k = 0; k < 16u; ++k) {
-                    if ((oi.hl_rel_mask & (uint16_t)(1u << k)) == 0u)
-                        continue;
-                    const uint32_t old_r = oi.orig_rva + k;
-                    const uint32_t new_r = ins_rva + k;
-                    if (orig_hl_rvas.count(old_r)) {
-                        replaced_hl_rvas.insert(old_r);
-                        new_hl_rvas.push_back(new_r);
-                        ++moved_hl_count;
+            xf.new_rva = sec_code->VirtualAddress + textx_used;
+            xf.new_size = fn_bytes;
+
+            vector<uint32_t> fn_hl_rel_offs;
+            for (auto& oi : out_insns) {
+                const uint32_t ins_rva = xf.new_rva + oi.new_off;
+                if (oi.is_branch && oi.rel_size == 32u && (uint32_t)oi.rel_off + 4u <= oi.bytes.size()) {
+                    uint32_t tgt_rva = oi.target_rva;
+                    if (oi.is_internal_branch) {
+                        auto it = id_to_off.find(oi.target_id);
+                        if (it != id_to_off.end())
+                            tgt_rva = xf.new_rva + it->second;
+                    }
+                    int32_t disp = (int32_t)(tgt_rva - (ins_rva + (uint32_t)oi.bytes.size()));
+                    memcpy(oi.bytes.data() + oi.rel_off, &disp, sizeof(disp));
+                }
+                memcpy(buf + ins_rva, oi.bytes.data(), oi.bytes.size());
+                if (oi.has_hl_reloc) {
+                    for (uint8_t k = 0; k < 16u; ++k) {
+                        if ((oi.hl_rel_mask & (uint16_t)(1u << k)) == 0u)
+                            continue;
+                        const uint32_t old_r = oi.orig_rva + k;
+                        const uint32_t new_r = ins_rva + k;
+                        if (orig_hl_rvas.count(old_r)) {
+                            replaced_hl_rvas.insert(old_r);
+                            fn_hl_rel_offs.push_back(new_r - xf.new_rva);
+                            new_hl_rvas.push_back(new_r);
+                            ++moved_hl_count;
+                        }
                     }
                 }
             }
-        }
-        textx_used += fn_bytes;
+            textx_used += fn_bytes;
+            {
+                auto slot_it_n = x86_fn_to_slot.find(fi);
+                if (x86_lazy_on && slot_it_n != x86_fn_to_slot.end()) {
+                    const uint32_t page_sz = (fn_bytes + 0xFFFu) & ~0xFFFu;
+                    if (static_cast<uint64_t>(fn_start_off) + page_sz <= code_limit) {
+                        if (page_sz > fn_bytes)
+                            fill_prng_decoy(buf + xf.new_rva + fn_bytes, page_sz - fn_bytes);
+                        textx_used = fn_start_off + page_sz;
+                        X86LazyFnRec rec{};
+                        rec.slot = slot_it_n->second;
+                        rec.orig_rva = xf.orig_rva;
+                        rec.fn_rva = xf.new_rva;
+                        rec.fn_size = fn_bytes;
+                        rec.page_rva = xf.new_rva;
+                        rec.page_sz = page_sz;
+                        rec.fn_key_salt = ent8_rand32() | 0x01010101u;
+                        rec.rel_offs = move(fn_hl_rel_offs);
+                        x86_slot_to_lazy_idx[rec.slot] = static_cast<uint32_t>(x86_lazy_recs.size());
+                        x86_lazy_recs.push_back(move(rec));
+                    }
+                }
+            }
+        } // end if (!mvm_whole_fn)
 
+    x86_patch_tramp:
         auto x86_fill_code_decoys = [&](uint32_t from, uint32_t to) {
             static const uint8_t kX86Decoys[][4] = {
                 {3, 0x83, 0xEC, 0x00}, // sub esp, imm8
@@ -1066,14 +1428,37 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     total_size_used = textx_used;
 
     // 4. Rebuild PE32 .reloc table in sec_stub[8192..] if any HIGHLOW entries moved into .textx.
-    //    When encrypting sec_code (!no_pack, user-mode), strip sec_code HIGHLOW entries from .reloc and store
-    //    them in x86_code_rel_offs so the Windows loader never corrupts ciphertext.
+    //    When using lazy per-function encryption or bulk encryption, strip sec_code HIGHLOW entries from .reloc
+    //    and store them in x86_code_rel_offs so the Windows loader never corrupts ciphertext.
     const uint32_t x86_funcs_end_off = textx_used;
-    const bool x86_code_enc_on =
-        (!config_.no_pack && pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE && x86_funcs_end_off >= 32u);
+    const bool x86_use_lazy_enc = (x86_lazy_on && !x86_lazy_recs.empty());
+    const bool x86_code_enc_on = (!config_.no_pack && pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE &&
+                                  x86_funcs_end_off >= 32u && !x86_use_lazy_enc);
     vector<uint32_t> x86_code_rel_offs;
+    vector<pair<uint32_t, uint32_t>> x86_lazy_rel_slices(x86_lazy_recs.size(), {0u, 0u});
     uint32_t x86_reloc_out_sz = 0u;
-    if (has_relocs && !new_hl_rvas.empty()) {
+    if (x86_use_lazy_enc) {
+        unordered_set<uint32_t> stripped_lazy_rvas;
+        for (size_t ri = 0; ri < x86_lazy_recs.size(); ++ri) {
+            auto& rec = x86_lazy_recs[ri];
+            const uint32_t roff = static_cast<uint32_t>(x86_code_rel_offs.size());
+            for (uint32_t o : rec.rel_offs) {
+                x86_code_rel_offs.push_back(o);
+                stripped_lazy_rvas.insert(rec.fn_rva + o);
+            }
+            x86_lazy_rel_slices[ri] = {roff, static_cast<uint32_t>(rec.rel_offs.size())};
+        }
+        if (has_relocs && !new_hl_rvas.empty()) {
+            for (uint32_t rva : orig_hl_rvas) {
+                if (!replaced_hl_rvas.count(rva))
+                    kept_hl_rvas.push_back(rva);
+            }
+            for (uint32_t rva : new_hl_rvas) {
+                if (!stripped_lazy_rvas.count(rva))
+                    kept_hl_rvas.push_back(rva);
+            }
+        }
+    } else if (has_relocs && !new_hl_rvas.empty()) {
         for (uint32_t rva : orig_hl_rvas) {
             if (!replaced_hl_rvas.count(rva))
                 kept_hl_rvas.push_back(rva);
@@ -1088,10 +1473,18 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         }
         sort(x86_code_rel_offs.begin(), x86_code_rel_offs.end());
         x86_code_rel_offs.erase(unique(x86_code_rel_offs.begin(), x86_code_rel_offs.end()), x86_code_rel_offs.end());
+    }
+    if (has_relocs && (!new_hl_rvas.empty() || !replaced_hl_rvas.empty())) {
+        if (kept_hl_rvas.empty()) {
+            for (uint32_t rva : orig_hl_rvas) {
+                if (!replaced_hl_rvas.count(rva))
+                    kept_hl_rvas.push_back(rva);
+            }
+        }
         sort(kept_hl_rvas.begin(), kept_hl_rvas.end());
         kept_hl_rvas.erase(unique(kept_hl_rvas.begin(), kept_hl_rvas.end()), kept_hl_rvas.end());
 
-        constexpr uint32_t kRelocOutOff = 8192u;
+        constexpr uint32_t kRelocOutOff = kX86RelocOutOff;
         vector<uint8_t> reloc_blob;
         size_t idx = 0;
         while (idx < kept_hl_rvas.size()) {
@@ -1316,16 +1709,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         }
     }
 
-    // 8. Encrypt .rdata ASCII strings referenced by HIGHLOW pointers (all 5 cipher modes).
-    lazy_str_rot_ = (uint8_t)(5u + (ent8_rand32() % 11u));
-    lazy_str_mul_ = (ent8_rand32() | 1u) | 0x01000001u;
-    lazy_aff_mul_ = (uint8_t)((ent8_rand32() & 0xFEu) | 1u);
-    if (lazy_aff_mul_ == 1u)
-        lazy_aff_mul_ = 0xB5u;
-    lazy_aff_inv_ = 1u;
-    for (int ni = 0; ni < 4; ++ni)
-        lazy_aff_inv_ = (uint8_t)(lazy_aff_inv_ * (uint8_t)(2u - lazy_aff_mul_ * lazy_aff_inv_));
-
+    // 8. Encrypt .rdata strings (ephemeral call-site stack strings for MVM-only refs + rt_vm_key-bound eager strings).
     struct EncStrEntry {
         uint32_t rva;
         uint32_t len_mode;
@@ -1333,6 +1717,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         uint32_t key1;
     };
 
+    vector<X86EphemStrMeta> ephem_final;
     vector<EncStrEntry> enc_strings;
     if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
         if (auto* sec_rdata = pe->section(".rdata")) {
@@ -1356,11 +1741,54 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             };
             unordered_set<uint32_t> seen;
             vector<pair<uint32_t, uint32_t>> chosen;
-            const uint32_t x86_keys_limit = (x86_tramp_off > 0u) ? x86_tramp_off : sec_keys->SizeOfRawData;
-            const uint32_t max_caps =
-                (x86_keys_limit > PE_NDATA_TABLES_OFFSET + (uint32_t)hidden_iats.size() * 8u)
-                    ? ((x86_keys_limit - PE_NDATA_TABLES_OFFSET - (uint32_t)hidden_iats.size() * 8u) / 16u)
-                    : 0u;
+            // Finalize ephemeral strings whose every call site was lifted into MVM (remain ciphertext in .rdata!).
+            if (x86_ephem_helper_rva != 0u && !ephem_strs.empty()) {
+                unordered_set<uint32_t> mvm_safe_srvas;
+                for (const auto& kv : call_ephem_info) {
+                    if (!lifted_call_rvas.count(kv.first))
+                        continue;
+                    const uint8_t argc = static_cast<uint8_t>(kv.second & 0xFFu);
+                    const uint8_t amask = static_cast<uint8_t>((kv.second >> 8) & 0xFFu);
+                    for (const auto& xf : xfuncs) {
+                        if (xf.skip)
+                            continue;
+                        for (size_t k = 0; k < xf.insns.size(); ++k) {
+                            if (xf.insns[k].orig_rva != kv.first)
+                                continue;
+                            uint8_t pushed = 0u;
+                            for (ptrdiff_t jj = static_cast<ptrdiff_t>(k) - 1; jj >= 0 && pushed < argc; --jj) {
+                                const auto& pi = xf.insns[(size_t)jj];
+                                if (pi.info.mnemonic == ZYDIS_MNEMONIC_PUSH) {
+                                    if ((amask & static_cast<uint8_t>(1u << pushed)) != 0u && pi.has_hl_reloc) {
+                                        const uint32_t va = static_cast<uint32_t>(pi.ops[0].imm.value.u);
+                                        if (va >= img_base32)
+                                            mvm_safe_srvas.insert(va - img_base32);
+                                    }
+                                    ++pushed;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                for (const auto& em : ephem_strs) {
+                    const uint32_t blen = em.len_mode & 0x00FFFFFFu;
+                    const uint8_t cmode = static_cast<uint8_t>(em.len_mode >> 24);
+                    if (!mvm_safe_srvas.count(em.rva) || native_str_push_rvas.count(em.rva))
+                        continue;
+                    if (em.rva + blen > rd_e || bad_span(em.rva, em.rva + blen))
+                        continue;
+                    seen.insert(em.rva);
+                    chosen.push_back({em.rva, em.rva + blen});
+                    vector<uint8_t> tmp(blen);
+                    memcpy(tmp.data(), buf + em.rva, blen);
+                    encrypt_str_bytes(buf + em.rva, tmp.data(), blen, cmode, em.key0, em.key1);
+                    ephem_final.push_back(em);
+                }
+            }
+            const uint32_t max_caps = (x86_nd_limit > x86_rt_off + (uint32_t)hidden_iats.size() * 8u)
+                                          ? ((x86_nd_limit - x86_rt_off - (uint32_t)hidden_iats.size() * 8u) / 16u)
+                                          : 0u;
 
             // Collect ASCII and UTF-16LE candidates sorted longest-first so interior HIGHLOW pointers
             // (e.g., inlined memcpy tails) never shadow the start of a longer string.
@@ -1491,7 +1919,6 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     }
 
     // 9. Populate scattered .ndata key & OEP VM shares (zero plaintext EP/keys).
-    const uint32_t ndata_rva = sec_keys->VirtualAddress;
     for (uint32_t d = 0; d < 256u; d += 4u) {
         uint32_t junk = ent8_rand32() ^ (d * 0x9E3779B9u);
         memcpy(buf + ndata_rva + d, &junk, sizeof(junk));
@@ -1507,7 +1934,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     x86_oep_vm.init_random();
     const bool x86_is_dll = (pe->file_hdr()->Characteristics & IMAGE_FILE_DLL) != 0;
     auto x86_oep_eng = x86_oep_vm.emit_x86(x86_oep_rt, x86_oep_slots, pe->subsystem() == IMAGE_SUBSYSTEM_NATIVE,
-                                           !x86_is_dll, true, cookie_ok_);
+                                           !x86_is_dll, true, cookie_ok_, x86_mvm_on ? cookie_poison_ : 0u);
     const uint32_t x86_vm_code_sz = x86_oep_eng.code_sz();
     const uint32_t x86_vm_htab_sz = 256u * 4u;
     const uint32_t x86_vm_sbox_sz = 512u;
@@ -1531,14 +1958,23 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     memset(buf + ndata_seal_rva_, 0, PE_NDATA_TABLES_OFFSET - PE_NDATA_SEAL_OFFSET);
     const uint32_t tbl_k1 = ent8_rand32() | 0x01010101u;
     const uint32_t tbl_mul = (ent8_rand32() | 1u) | 0x01000001u;
-    uint32_t nd_off = PE_NDATA_TABLES_OFFSET;
-    const uint32_t x86_nd_limit = (x86_tramp_off > 0u) ? x86_tramp_off : sec_keys->SizeOfRawData;
+    uint32_t nd_off = x86_rt_off;
     uint32_t iat_tbl_rva = 0, iat_cnt = (uint32_t)hidden_iats.size();
     uint32_t str_tbl_rva = 0, str_cnt = (uint32_t)enc_strings.size();
+    const uint32_t ephem_cnt = static_cast<uint32_t>(ephem_final.size());
+    const uint32_t tbl_rt_mask = x86_mvm_on ? rt_key_exp : 0u;
+    if (x86_ephem_tbl_rva != 0u && ephem_cnt > 0u) {
+        for (uint32_t i = 0; i < ephem_cnt; ++i) {
+            const uint32_t m = (ephem_tbl_k1 ^ tbl_rt_mask ^ (i * ephem_tbl_mul));
+            EncStrEntry e{ephem_final[i].rva ^ m, ephem_final[i].len_mode ^ m, ephem_final[i].key0 ^ m,
+                          ephem_final[i].key1 ^ m};
+            memcpy(buf + x86_ephem_tbl_rva + i * 16u, &e, 16u);
+        }
+    }
     if (iat_cnt > 0 && nd_off + iat_cnt * 8u <= x86_nd_limit) {
         iat_tbl_rva = ndata_rva + nd_off;
         for (uint32_t i = 0; i < iat_cnt; ++i) {
-            uint32_t m = (tbl_k1 ^ (i * tbl_mul));
+            uint32_t m = ((tbl_k1 ^ tbl_rt_mask) ^ (i * tbl_mul));
             HiddenIatEntry e{hidden_iats[i].iat_rva ^ m, hidden_iats[i].fnv_hash ^ m};
             memcpy(buf + iat_tbl_rva + i * 8u, &e, 8u);
         }
@@ -1549,7 +1985,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     if (str_cnt > 0 && nd_off + str_cnt * 16u <= x86_nd_limit) {
         str_tbl_rva = ndata_rva + nd_off;
         for (uint32_t i = 0; i < str_cnt; ++i) {
-            uint32_t m = (tbl_k1 ^ (i * tbl_mul));
+            uint32_t m = ((tbl_k1 ^ tbl_rt_mask) ^ (i * tbl_mul));
             EncStrEntry e{enc_strings[i].rva ^ m, enc_strings[i].len_mode ^ m, enc_strings[i].key0 ^ m,
                           enc_strings[i].key1 ^ m};
             memcpy(buf + str_tbl_rva + i * 16u, &e, 16u);
@@ -1665,10 +2101,652 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                                          ? x86_fnv1a_span(buf + x86_hdr_pad_start, x86_hdr_pad_len, seal_hash_basis_,
                                                           seal_hash_prime_, seal_hash_rot_)
                                          : 0u;
+    // Emit ephemeral call-site stack string decrypt helper + lazy per-function decrypt stub & thunks
+    // into sec_stub[0x4000..] BEFORE sealing x86_e81_tail_fnv so all helper code is integrity-checked.
+    uint32_t x86_lazy_stub_rva = 0u;
+    uint32_t x86_lazy_thunks_base_rva = 0u;
+    uint32_t x86_code_rel_rva = 0u;
+    uint32_t x86_code_rel_cnt = 0u;
+    if (x86_use_lazy_enc && !x86_code_rel_offs.empty()) {
+        const uint32_t cr_off = (total_size_used + 15u) & ~15u;
+        const uint32_t cr_bytes = static_cast<uint32_t>(x86_code_rel_offs.size() * sizeof(uint32_t));
+        if (cr_off + cr_bytes <= sec_code->SizeOfRawData &&
+            static_cast<uint64_t>(sec_code->VirtualAddress) + cr_off + cr_bytes <= buf_sz) {
+            x86_code_rel_rva = sec_code->VirtualAddress + cr_off;
+            x86_code_rel_cnt = static_cast<uint32_t>(x86_code_rel_offs.size());
+            memcpy(buf + x86_code_rel_rva, x86_code_rel_offs.data(), cr_bytes);
+            total_size_used = cr_off + cr_bytes;
+        }
+    }
+    if (x86_ephem_helper_rva != 0u || x86_use_lazy_enc) {
+        const uint32_t helper_off = kX86HelperOff;
+        if (sec_stub->SizeOfRawData >= kX86RelocOutOff) {
+            asmjit::Environment henv(asmjit::Arch::kX86);
+            asmjit::CodeHolder hch;
+            hch.init(henv);
+            asmjit::x86::Assembler ha(&hch);
+            namespace hx = asmjit::x86;
+
+            // Helper 1: x86_ephem_helper (at helper_off + 0).
+            // In: eax=target_va, ecx=argc, edx=amask, ebp=img_base, esi=slot_ptr (kSlotRtKey=+0x34), [esp]=ret,
+            // [esp+4..]=args Out: eax/edx/eflags from target; preserves exact caller esp and callee-saved regs.
+            if (x86_ephem_helper_rva != 0u) {
+                asmjit::Label eh_arg_lp = ha.newLabel(), eh_arg_nx = ha.newLabel(), eh_call = ha.newLabel();
+                asmjit::Label eh_tbl_lp = ha.newLabel(), eh_tbl_miss = ha.newLabel();
+                asmjit::Label eh_cp_lp = ha.newLabel(), eh_cp_dn = ha.newLabel();
+                asmjit::Label em0 = ha.newLabel(), em1 = ha.newLabel(), em1_l = ha.newLabel(), em1_r = ha.newLabel();
+                asmjit::Label em2 = ha.newLabel(), em2_l = ha.newLabel();
+                asmjit::Label em3 = ha.newLabel(), em3_l = ha.newLabel();
+                asmjit::Label em4 = ha.newLabel(), em4_l = ha.newLabel(), em4_r = ha.newLabel();
+                asmjit::Label eh_dec_dn = ha.newLabel();
+
+                ha.push(hx::ebx);
+                ha.push(hx::esi);
+                ha.push(hx::edi);
+                ha.push(hx::ebp);
+                // Frame layout on stack: save orig_esp in [ebp_frame]; 0x800 scratch buf + up to 32B args.
+                ha.push(hx::esp); // saved_esp_ptr at [esp]
+                ha.mov(hx::ebx, hx::esp);
+                // Local meta at [ebx - 32 .. ebx):
+                //   -4:  target_va
+                //   -8:  argc
+                //   -12: amask
+                //   -16: img_base
+                //   -20: rt_key
+                //   -24: buf_base
+                //   -28: buf_cur
+                //   -32: orig_args_ptr (ebx + 24)
+                ha.sub(hx::esp, 32);
+                ha.mov(hx::dword_ptr(hx::ebx, -4), hx::eax);
+                ha.mov(hx::dword_ptr(hx::ebx, -8), hx::ecx);
+                ha.mov(hx::dword_ptr(hx::ebx, -12), hx::edx);
+                ha.mov(hx::dword_ptr(hx::ebx, -16), hx::ebp);
+                ha.mov(hx::eax, hx::dword_ptr(hx::esi, 0x34));
+                ha.mov(hx::dword_ptr(hx::ebx, -20), hx::eax);
+                ha.lea(hx::eax, hx::dword_ptr(hx::ebx, 24));
+                ha.mov(hx::dword_ptr(hx::ebx, -32), hx::eax);
+                ha.sub(hx::esp, 0x800);
+                ha.mov(hx::dword_ptr(hx::ebx, -24), hx::esp);
+                ha.mov(hx::dword_ptr(hx::ebx, -28), hx::esp);
+                // Copy argc dwords below scratch buffer for callee.
+                ha.mov(hx::ecx, hx::dword_ptr(hx::ebx, -8));
+                ha.shl(hx::ecx, 2);
+                ha.sub(hx::esp, hx::ecx);
+                ha.mov(hx::esi, hx::dword_ptr(hx::ebx, -32));
+                ha.mov(hx::edi, hx::esp);
+                ha.mov(hx::ecx, hx::dword_ptr(hx::ebx, -8));
+                ha.cld();
+                ha.rep().movsd();
+                ha.mov(hx::ebp, hx::ebx); // ebp = frame pointer
+
+                // Scan arg k=0..argc-1 for set bits in amask.
+                ha.xor_(hx::ebx, hx::ebx);
+                ha.bind(eh_arg_lp);
+                ha.cmp(hx::ebx, hx::dword_ptr(hx::ebp, -8));
+                ha.jae(eh_call);
+                ha.mov(hx::eax, hx::dword_ptr(hx::ebp, -12));
+                ha.bt(hx::eax, hx::ebx);
+                ha.jnc(eh_arg_nx);
+                if (ephem_cnt > 0u && x86_ephem_tbl_rva != 0u) {
+                    ha.mov(hx::edx, hx::dword_ptr(hx::esp, hx::ebx, 2)); // str_va
+                    ha.sub(hx::edx, hx::dword_ptr(hx::ebp, -16));        // str_rva
+                    ha.xor_(hx::ecx, hx::ecx);                           // tbl idx
+                    ha.bind(eh_tbl_lp);
+                    ha.cmp(hx::ecx, static_cast<int32_t>(ephem_cnt));
+                    ha.jae(eh_tbl_miss);
+                    ha.imul(hx::eax, hx::ecx, static_cast<int32_t>(ephem_tbl_mul));
+                    ha.xor_(hx::eax, static_cast<int32_t>(ephem_tbl_k1));
+                    ha.xor_(hx::eax, hx::dword_ptr(hx::ebp, -20)); // mask m
+                    ha.mov(hx::esi, hx::ecx);
+                    ha.shl(hx::esi, 4);
+                    ha.add(hx::esi, hx::dword_ptr(hx::ebp, -16));
+                    ha.add(hx::esi, static_cast<int32_t>(x86_ephem_tbl_rva));
+                    ha.mov(hx::edi, hx::dword_ptr(hx::esi, 0));
+                    ha.xor_(hx::edi, hx::eax);
+                    ha.cmp(hx::edi, hx::edx);
+                    ha.je(eh_cp_lp);
+                    ha.inc(hx::ecx);
+                    ha.jmp(eh_tbl_lp);
+
+                    ha.bind(eh_cp_lp);
+                    // Found! Extract len_mode, k0, k1.
+                    ha.mov(hx::edx, hx::dword_ptr(hx::esi, 4));
+                    ha.xor_(hx::edx, hx::eax); // len_mode
+                    ha.push(hx::ebx);          // save arg k
+                    ha.push(hx::ebp);          // save frame ptr
+                    ha.mov(hx::ecx, hx::dword_ptr(hx::esi, 8));
+                    ha.xor_(hx::ecx, hx::eax); // k0
+                    ha.mov(hx::esi, hx::dword_ptr(hx::esi, 12));
+                    ha.xor_(hx::esi, hx::eax); // k1
+                    ha.mov(hx::eax, hx::edx);
+                    ha.shr(hx::eax, 24);          // mode
+                    ha.and_(hx::edx, 0x00FFFFFF); // blen
+                    // Check scratch overflow (max 0x7F0 total).
+                    ha.push(hx::eax); // mode
+                    ha.push(hx::esi); // k1
+                    ha.push(hx::ecx); // k0
+                    ha.push(hx::edx); // blen
+                    // Copy ciphertext [img_base + str_rva .. +blen) -> buf_cur.
+                    ha.mov(hx::esi, hx::edi);
+                    ha.add(hx::esi, hx::dword_ptr(hx::ebp, -16));
+                    ha.mov(hx::edi, hx::dword_ptr(hx::ebp, -28)); // buf_cur
+                    ha.mov(hx::ecx, hx::edx);
+                    ha.cld();
+                    ha.rep().movsb();
+                    ha.mov(hx::edi, hx::dword_ptr(hx::ebp, -28)); // dst = buf_cur
+                    ha.mov(hx::eax, hx::dword_ptr(hx::esp, 12));  // mode
+                    // Stack: [0]=blen [4]=k0 [8]=k1 [12]=mode [16]=frame [20]=arg_k
+                    ha.cmp(hx::eax, 1);
+                    ha.je(em1);
+                    ha.cmp(hx::eax, 2);
+                    ha.je(em2);
+                    ha.cmp(hx::eax, 3);
+                    ha.je(em3);
+                    ha.cmp(hx::eax, 4);
+                    ha.je(em4);
+
+                    // Mode 0
+                    ha.xor_(hx::ebx, hx::ebx);
+                    ha.bind(em0);
+                    ha.cmp(hx::ebx, hx::dword_ptr(hx::esp, 0));
+                    ha.jae(eh_dec_dn);
+                    ha.imul(hx::eax, hx::ebx, static_cast<int32_t>(0x9E3779B1u));
+                    ha.add(hx::eax, hx::dword_ptr(hx::esp, 4));
+                    ha.xor_(hx::eax, hx::dword_ptr(hx::esp, 8));
+                    ha.rol(hx::eax, lazy_str_rot_);
+                    ha.imul(hx::eax, hx::eax, static_cast<int32_t>(lazy_str_mul_));
+                    ha.mov(hx::ecx, hx::eax);
+                    ha.shr(hx::ecx, 16);
+                    ha.xor_(hx::eax, hx::ecx);
+                    ha.mov(hx::ecx, hx::eax);
+                    ha.shr(hx::ecx, 8);
+                    ha.xor_(hx::eax, hx::ecx);
+                    ha.xor_(hx::byte_ptr(hx::edi, hx::ebx), hx::al);
+                    ha.inc(hx::ebx);
+                    ha.jmp(em0);
+
+                    // Mode 1 (3-round XTEA)
+                    ha.bind(em1);
+                    ha.xor_(hx::ebx, hx::ebx);
+                    ha.bind(em1_l);
+                    ha.cmp(hx::ebx, hx::dword_ptr(hx::esp, 0));
+                    ha.jae(eh_dec_dn);
+                    ha.imul(hx::eax, hx::ebx, static_cast<int32_t>(0x85EBCA6Bu));
+                    ha.xor_(hx::eax, hx::dword_ptr(hx::esp, 4));
+                    ha.imul(hx::ecx, hx::ebx, static_cast<int32_t>(0xC2B2AE35u));
+                    ha.add(hx::ecx, hx::dword_ptr(hx::esp, 8));
+                    ha.push(hx::ebx);
+                    ha.push(hx::edi);
+                    ha.mov(hx::ebp, static_cast<int32_t>(0x9E3779B9u));
+                    ha.mov(hx::esi, 3);
+                    ha.bind(em1_r);
+                    ha.mov(hx::edx, hx::ecx);
+                    ha.shl(hx::edx, 4);
+                    ha.mov(hx::ebx, hx::ecx);
+                    ha.shr(hx::ebx, 5);
+                    ha.xor_(hx::edx, hx::ebx);
+                    ha.add(hx::edx, hx::ecx);
+                    ha.mov(hx::ebx, hx::ebp);
+                    ha.add(hx::ebx, hx::dword_ptr(hx::esp, 12));
+                    ha.xor_(hx::edx, hx::ebx);
+                    ha.add(hx::eax, hx::edx);
+                    ha.add(hx::ebp, static_cast<int32_t>(0x9E3779B9u));
+                    ha.mov(hx::edx, hx::eax);
+                    ha.shl(hx::edx, 4);
+                    ha.mov(hx::ebx, hx::eax);
+                    ha.shr(hx::ebx, 5);
+                    ha.xor_(hx::edx, hx::ebx);
+                    ha.add(hx::edx, hx::eax);
+                    ha.mov(hx::ebx, hx::ebp);
+                    ha.add(hx::ebx, hx::dword_ptr(hx::esp, 16));
+                    ha.xor_(hx::edx, hx::ebx);
+                    ha.add(hx::ecx, hx::edx);
+                    ha.dec(hx::esi);
+                    ha.jnz(em1_r);
+                    ha.pop(hx::edi);
+                    ha.pop(hx::ebx);
+                    ha.mov(hx::edx, hx::eax);
+                    ha.shr(hx::edx, 16);
+                    ha.xor_(hx::eax, hx::ecx);
+                    ha.xor_(hx::eax, hx::edx);
+                    ha.xor_(hx::byte_ptr(hx::edi, hx::ebx), hx::al);
+                    ha.inc(hx::ebx);
+                    ha.jmp(em1_l);
+
+                    // Mode 2 (affine)
+                    ha.bind(em2);
+                    ha.xor_(hx::ebx, hx::ebx);
+                    ha.bind(em2_l);
+                    ha.cmp(hx::ebx, hx::dword_ptr(hx::esp, 0));
+                    ha.jae(eh_dec_dn);
+                    ha.imul(hx::eax, hx::ebx, static_cast<int32_t>(0x27D4EB2Du));
+                    ha.add(hx::eax, hx::dword_ptr(hx::esp, 4));
+                    ha.mov(hx::ecx, hx::eax);
+                    ha.shr(hx::ecx, 16);
+                    ha.xor_(hx::ecx, hx::eax);
+                    ha.imul(hx::eax, hx::ebx, static_cast<int32_t>(0x165667B1u));
+                    ha.xor_(hx::eax, hx::dword_ptr(hx::esp, 8));
+                    ha.mov(hx::edx, hx::eax);
+                    ha.shr(hx::edx, 13);
+                    ha.xor_(hx::edx, hx::eax);
+                    ha.movzx(hx::eax, hx::byte_ptr(hx::edi, hx::ebx));
+                    ha.imul(hx::eax, hx::eax, static_cast<int32_t>(static_cast<uint32_t>(lazy_aff_inv_)));
+                    ha.sub(hx::al, hx::cl);
+                    ha.xor_(hx::al, hx::dl);
+                    ha.mov(hx::byte_ptr(hx::edi, hx::ebx), hx::al);
+                    ha.inc(hx::ebx);
+                    ha.jmp(em2_l);
+
+                    // Mode 3 (ARX feedback)
+                    ha.bind(em3);
+                    ha.mov(hx::ebp, hx::dword_ptr(hx::esp, 8));
+                    ha.rol(hx::ebp, 13);
+                    ha.xor_(hx::ebp, hx::dword_ptr(hx::esp, 4));
+                    ha.xor_(hx::ebx, hx::ebx);
+                    ha.bind(em3_l);
+                    ha.cmp(hx::ebx, hx::dword_ptr(hx::esp, 0));
+                    ha.jae(eh_dec_dn);
+                    ha.mov(hx::eax, hx::ebp);
+                    ha.add(hx::eax, hx::ebx);
+                    ha.add(hx::eax, static_cast<int32_t>(0x85EBCA6Bu));
+                    ha.rol(hx::eax, 7);
+                    ha.imul(hx::eax, hx::eax, static_cast<int32_t>(0xC2B2AE35u));
+                    ha.mov(hx::ecx, hx::eax);
+                    ha.shr(hx::ecx, 16);
+                    ha.xor_(hx::ecx, hx::eax);
+                    ha.mov(hx::edx, hx::ebp);
+                    ha.shr(hx::edx, 8);
+                    ha.movzx(hx::eax, hx::byte_ptr(hx::edi, hx::ebx));
+                    ha.push(hx::eax);
+                    ha.xor_(hx::al, hx::dl);
+                    ha.sub(hx::al, hx::cl);
+                    ha.mov(hx::byte_ptr(hx::edi, hx::ebx), hx::al);
+                    ha.pop(hx::eax);
+                    ha.xor_(hx::ebp, hx::eax);
+                    ha.rol(hx::ebp, 5);
+                    ha.add(hx::ebp, hx::dword_ptr(hx::esp, 8));
+                    ha.inc(hx::ebx);
+                    ha.jmp(em3_l);
+
+                    // Mode 4 (4-round ARX Feistel)
+                    ha.bind(em4);
+                    ha.mov(hx::ebp, hx::dword_ptr(hx::esp, 4));
+                    ha.xor_(hx::ebp, static_cast<int32_t>(0xA5A55A5Au));
+                    ha.mov(hx::esi, hx::dword_ptr(hx::esp, 8));
+                    ha.add(hx::esi, static_cast<int32_t>(0x3C6EF372u));
+                    ha.xor_(hx::ebx, hx::ebx);
+                    ha.bind(em4_l);
+                    ha.cmp(hx::ebx, hx::dword_ptr(hx::esp, 0));
+                    ha.jae(eh_dec_dn);
+                    ha.push(hx::ebp);
+                    ha.push(hx::esi);
+                    ha.push(hx::ebx);
+                    ha.push(hx::edi);
+                    ha.imul(hx::edx, hx::ebx, static_cast<int32_t>(0x9E3779B1u));
+                    ha.add(hx::edx, hx::ebp);
+                    ha.imul(hx::ebp, hx::ebx, static_cast<int32_t>(0x85EBCA6Bu));
+                    ha.xor_(hx::ebp, hx::esi);
+                    ha.mov(hx::ecx, 4);
+                    ha.bind(em4_r);
+                    ha.mov(hx::eax, hx::ebp);
+                    ha.rol(hx::eax, 7);
+                    ha.imul(hx::eax, hx::eax, static_cast<int32_t>(0xC2B2AE35u));
+                    ha.add(hx::eax, hx::ebp);
+                    ha.xor_(hx::edx, hx::eax);
+                    ha.xchg(hx::edx, hx::ebp);
+                    ha.dec(hx::ecx);
+                    ha.jnz(em4_r);
+                    ha.mov(hx::eax, hx::edx);
+                    ha.shr(hx::eax, 16);
+                    ha.xor_(hx::eax, hx::edx);
+                    ha.mov(hx::ecx, hx::ebp);
+                    ha.shr(hx::ecx, 8);
+                    ha.xor_(hx::eax, hx::ecx);
+                    ha.pop(hx::edi);
+                    ha.pop(hx::ebx);
+                    ha.movzx(hx::ecx, hx::byte_ptr(hx::edi, hx::ebx));
+                    ha.push(hx::ecx);
+                    ha.imul(hx::ecx, hx::ecx, static_cast<int32_t>(static_cast<uint32_t>(lazy_aff_inv_)));
+                    ha.xor_(hx::cl, hx::al);
+                    ha.mov(hx::byte_ptr(hx::edi, hx::ebx), hx::cl);
+                    ha.pop(hx::eax);
+                    ha.pop(hx::esi);
+                    ha.pop(hx::ebp);
+                    ha.rol(hx::ebp, 9);
+                    ha.add(hx::ebp, hx::eax);
+                    ha.imul(hx::eax, hx::ebp, static_cast<int32_t>(0x27D4EB2Du));
+                    ha.ror(hx::esi, 7);
+                    ha.xor_(hx::esi, hx::eax);
+                    ha.inc(hx::ebx);
+                    ha.jmp(em4_l);
+
+                    ha.bind(eh_dec_dn);
+                    ha.pop(hx::edx); // blen
+                    ha.add(hx::esp, 12);
+                    ha.pop(hx::ebp); // frame ptr
+                    ha.pop(hx::ebx); // arg k
+                    ha.mov(hx::eax, hx::dword_ptr(hx::ebp, -28));
+                    ha.mov(hx::dword_ptr(hx::esp, hx::ebx, 2), hx::eax); // replace arg[k] with stack plaintext ptr!
+                    ha.add(hx::edx, 3);
+                    ha.and_(hx::edx, ~3);
+                    ha.add(hx::dword_ptr(hx::ebp, -28), hx::edx);
+                    ha.bind(eh_tbl_miss);
+                }
+                ha.bind(eh_arg_nx);
+                ha.inc(hx::ebx);
+                ha.jmp(eh_arg_lp);
+
+                ha.bind(eh_call);
+                ha.mov(hx::eax, hx::dword_ptr(hx::ebp, -4));
+                ha.call(hx::eax);
+                // Save cdecl return value (eax, edx) & eflags, zero stack buffers, restore esp & callee-saved regs.
+                ha.pushfd();
+                ha.push(hx::eax);
+                ha.push(hx::edx);
+                ha.mov(hx::edi, hx::dword_ptr(hx::ebp, -24));
+                ha.mov(hx::ecx, hx::dword_ptr(hx::ebp, -28));
+                ha.sub(hx::ecx, hx::edi);
+                ha.xor_(hx::eax, hx::eax);
+                ha.cld();
+                ha.rep().stosb();
+                ha.pop(hx::edx);
+                ha.pop(hx::eax);
+                ha.popfd();
+                ha.mov(hx::esp, hx::ebp);
+                ha.add(hx::esp, 4); // drop saved_esp slot
+                ha.pop(hx::ebp);
+                ha.pop(hx::edi);
+                ha.pop(hx::esi);
+                ha.pop(hx::ebx);
+                ha.ret();
+            }
+
+            // Helper 2: x86_lazy_fn_stub + per-slot thunks (when x86_use_lazy_enc).
+            asmjit::Label lazy_stub_lbl = ha.newLabel();
+            vector<asmjit::Label> thunk_lbls(x86_lazy_recs.size());
+            if (x86_use_lazy_enc) {
+                ha.align(asmjit::AlignMode::kCode, 16);
+                ha.bind(lazy_stub_lbl);
+                // Entry from thunk: [esp]=slot_idx, [esp+4]=caller ret_addr.
+                ha.pushfd();
+                ha.pushad();
+                asmjit::Label lpic = ha.newLabel(), lfast = ha.newLabel(), lspin = ha.newLabel();
+                asmjit::Label lown = ha.newLabel(), lwait = ha.newLabel(), ldec_lp = ha.newLabel();
+                asmjit::Label ldec_dn = ha.newLabel(), lrel_lp = ha.newLabel(), lrel_dn = ha.newLabel();
+                asmjit::Label lbad = ha.newLabel();
+                ha.call(lpic);
+                ha.bind(lpic);
+                const uint32_t lpic_rva =
+                    sec_stub->VirtualAddress + helper_off + static_cast<uint32_t>(hch.textSection()->buffer().size());
+                ha.pop(hx::ebp);
+                ha.sub(hx::ebp, static_cast<int32_t>(lpic_rva)); // ebp = img_base
+                ha.mov(hx::ebx, hx::dword_ptr(hx::esp, 36));     // slot_idx
+
+                ha.bind(lspin);
+                ha.mov(hx::eax, hx::dword_ptr(hx::ebp, hx::ebx, 2, static_cast<int32_t>(x86_lazy_state_rva)));
+                ha.cmp(hx::eax, 2);
+                ha.je(lfast);
+                ha.xor_(hx::eax, hx::eax);
+                ha.mov(hx::ecx, 1);
+                ha.lock().cmpxchg(hx::dword_ptr(hx::ebp, hx::ebx, 2, static_cast<int32_t>(x86_lazy_state_rva)),
+                                  hx::ecx);
+                ha.jz(lown);
+                ha.cmp(hx::eax, 2);
+                ha.je(lfast);
+                ha.bind(lwait);
+                ha.pause();
+                ha.jmp(lspin);
+
+                ha.bind(lown);
+                // Decrypt 7-dword X86LazyFnDesc[slot] on stack frame [esp..esp+64).
+                ha.sub(hx::esp, 64);
+                ha.mov(hx::edi, hx::dword_ptr(hx::ebp, static_cast<int32_t>(x86_rt_key_rva)));
+                ha.mov(hx::dword_ptr(hx::esp, 48), hx::edi); // rt_key
+                ha.mov(hx::eax, hx::dword_ptr(hx::ebp, static_cast<int32_t>(x86_nt_prot_rva)));
+                ha.xor_(hx::eax, hx::edi);
+                ha.mov(hx::dword_ptr(hx::esp, 44), hx::eax); // NtProtectVirtualMemory
+                ha.test(hx::eax, hx::eax);
+                ha.jz(lbad);
+                // Compute descriptor base mask m = rotl((rt_key ^ (slot * mul)) + k, 7).
+                ha.imul(hx::eax, hx::ebx, static_cast<int32_t>(x86_desc_mask_mul));
+                ha.xor_(hx::eax, hx::edi);
+                ha.add(hx::eax, static_cast<int32_t>(x86_desc_mask_k));
+                ha.rol(hx::eax, 7);
+                ha.imul(hx::esi, hx::ebx, 28);
+                ha.add(hx::esi, hx::ebp);
+                ha.add(hx::esi, static_cast<int32_t>(x86_lazy_desc_rva));
+                for (int d = 0; d < 7; ++d) {
+                    ha.mov(hx::ecx, hx::dword_ptr(hx::esi, d * 4));
+                    ha.xor_(hx::ecx, hx::eax);
+                    ha.mov(hx::dword_ptr(hx::esp, d * 4), hx::ecx);
+                    ha.add(hx::eax, static_cast<int32_t>(0x9E3779B1u));
+                }
+                // [0]=fn_rva [4]=fn_size [8]=page_rva [12]=page_sz [16]=fn_key [20]=rel_off [24]=rel_cnt
+                // Flip page RX -> RW.
+                ha.mov(hx::eax, hx::dword_ptr(hx::esp, 8));
+                ha.add(hx::eax, hx::ebp);
+                ha.mov(hx::dword_ptr(hx::esp, 28), hx::eax); // BaseAddress
+                ha.mov(hx::eax, hx::dword_ptr(hx::esp, 12));
+                ha.mov(hx::dword_ptr(hx::esp, 32), hx::eax); // RegionSize
+                ha.lea(hx::eax, hx::dword_ptr(hx::esp, 36));
+                ha.lea(hx::ecx, hx::dword_ptr(hx::esp, 32));
+                ha.lea(hx::edx, hx::dword_ptr(hx::esp, 28));
+                ha.push(hx::eax);
+                ha.push(0x04); // PAGE_READWRITE
+                ha.push(hx::ecx);
+                ha.push(hx::edx);
+                ha.push(-1);
+                ha.call(hx::dword_ptr(hx::esp, 44 + 20));
+                ha.test(hx::eax, hx::eax);
+                ha.jnz(lbad);
+
+                // Inline 4-round ARX-Feistel decrypt (exact match to x86_arx_feistel_crypt).
+                // Save ebp/ebx/esi in [esp+52, 56, 60].
+                ha.mov(hx::dword_ptr(hx::esp, 52), hx::ebp);
+                ha.mov(hx::dword_ptr(hx::esp, 56), hx::ebx);
+                ha.mov(hx::dword_ptr(hx::esp, 60), hx::esi);
+                ha.mov(hx::edi, hx::dword_ptr(hx::esp, 0));
+                ha.add(hx::edi, hx::ebp);                    // data = img_base + fn_rva
+                ha.mov(hx::eax, hx::dword_ptr(hx::esp, 16)); // fn_key
+                ha.mov(hx::esi, hx::eax);
+                ha.xor_(hx::esi, static_cast<int32_t>(0xA53C9E37u)); // s0
+                ha.rol(hx::eax, 11);
+                ha.add(hx::eax, static_cast<int32_t>(x86_fn_kadd)); // s1
+                ha.push(hx::eax);                                   // [esp+0]=s1
+                ha.push(hx::esi);                                   // [esp+4]=s0 (wait: push order -> [0]=s0 [4]=s1)
+                ha.pop(hx::eax);                                    // keep clean: allocate 16B!
+                ha.pop(hx::eax);
+                ha.sub(hx::esp, 16); // [0]=s0 [4]=s1 [8]=off [12]=len
+                // Re-init properly (offset shifted by +16!):
+                ha.mov(hx::eax, hx::dword_ptr(hx::esp, 16 + 16)); // fn_key
+                ha.mov(hx::ecx, hx::eax);
+                ha.xor_(hx::ecx, static_cast<int32_t>(0xA53C9E37u));
+                ha.mov(hx::dword_ptr(hx::esp, 0), hx::ecx); // s0
+                ha.rol(hx::eax, 11);
+                ha.add(hx::eax, static_cast<int32_t>(x86_fn_kadd));
+                ha.mov(hx::dword_ptr(hx::esp, 4), hx::eax); // s1
+                ha.mov(hx::dword_ptr(hx::esp, 8), 0);       // off
+                ha.mov(hx::eax, hx::dword_ptr(hx::esp, 16 + 4));
+                ha.mov(hx::dword_ptr(hx::esp, 12), hx::eax); // len
+                ha.bind(ldec_lp);
+                ha.mov(hx::ebx, hx::dword_ptr(hx::esp, 8)); // off
+                ha.cmp(hx::ebx, hx::dword_ptr(hx::esp, 12));
+                ha.jae(ldec_dn);
+                // l = s0 + off * mul, r = s1 ^ (off * 0x85EBCA6B)
+                ha.imul(hx::eax, hx::ebx, static_cast<int32_t>(x86_fn_kmul));
+                ha.add(hx::eax, hx::dword_ptr(hx::esp, 0)); // l
+                ha.imul(hx::edx, hx::ebx, static_cast<int32_t>(0x85EBCA6Bu));
+                ha.xor_(hx::edx, hx::dword_ptr(hx::esp, 4)); // r
+                ha.mov(hx::ebp, 4);
+                asmjit::Label lrd_lp = ha.newLabel();
+                ha.bind(lrd_lp);
+                ha.mov(hx::ecx, hx::edx);
+                ha.imul(hx::ecx, hx::ecx, static_cast<int32_t>(x86_fn_kmul));
+                ha.add(hx::ecx, static_cast<int32_t>(x86_fn_kadd));
+                ha.rol(hx::ecx, 7);
+                ha.mov(hx::esi, hx::edx);
+                ha.shr(hx::esi, 3);
+                ha.xor_(hx::ecx, hx::esi); // f
+                ha.xor_(hx::eax, hx::ecx); // new_r = l ^ f
+                ha.xchg(hx::eax, hx::edx); // l = old_r, r = new_r
+                ha.dec(hx::ebp);
+                ha.jnz(lrd_lp);
+                // ks = l ^ rotl(r, 13); update s0 = rotl(s0+ks, 5) ^ mul, s1 = rotr(s1^l, 9) + add
+                ha.mov(hx::esi, hx::edx);
+                ha.rol(hx::esi, 13);
+                ha.xor_(hx::esi, hx::eax); // ks
+                ha.mov(hx::ecx, hx::dword_ptr(hx::esp, 0));
+                ha.add(hx::ecx, hx::esi);
+                ha.rol(hx::ecx, 5);
+                ha.xor_(hx::ecx, static_cast<int32_t>(x86_fn_kmul));
+                ha.mov(hx::dword_ptr(hx::esp, 0), hx::ecx); // s0
+                ha.mov(hx::ecx, hx::dword_ptr(hx::esp, 4));
+                ha.xor_(hx::ecx, hx::eax);
+                ha.ror(hx::ecx, 9);
+                ha.add(hx::ecx, static_cast<int32_t>(x86_fn_kadd));
+                ha.mov(hx::dword_ptr(hx::esp, 4), hx::ecx); // s1
+                // XOR up to 4 bytes at [edi + off].
+                ha.mov(hx::ecx, hx::dword_ptr(hx::esp, 12));
+                ha.sub(hx::ecx, hx::ebx);
+                ha.cmp(hx::ecx, 4);
+                asmjit::Label ltake_ok = ha.newLabel(), lxor_lp = ha.newLabel();
+                ha.jbe(ltake_ok);
+                ha.mov(hx::ecx, 4);
+                ha.bind(ltake_ok);
+                ha.add(hx::dword_ptr(hx::esp, 8), hx::ecx);
+                ha.bind(lxor_lp);
+                ha.mov(hx::eax, hx::esi);
+                ha.xor_(hx::byte_ptr(hx::edi, hx::ebx), hx::al);
+                ha.shr(hx::esi, 8);
+                ha.inc(hx::ebx);
+                ha.dec(hx::ecx);
+                ha.jnz(lxor_lp);
+                ha.jmp(ldec_lp);
+                ha.bind(ldec_dn);
+                ha.add(hx::esp, 16);
+                ha.mov(hx::ebp, hx::dword_ptr(hx::esp, 52));
+                ha.mov(hx::ebx, hx::dword_ptr(hx::esp, 56));
+                ha.mov(hx::esi, hx::dword_ptr(hx::esp, 60));
+
+                // Apply stripped per-function HIGHLOW relocs relative to runtime image base.
+                if (x86_code_rel_cnt > 0u && x86_code_rel_rva != 0u) {
+                    ha.mov(hx::ecx, hx::dword_ptr(hx::esp, 24)); // rel_cnt
+                    ha.test(hx::ecx, hx::ecx);
+                    ha.jz(lrel_dn);
+                    ha.mov(hx::edx, hx::ebp);
+                    ha.sub(hx::edx, static_cast<int32_t>(img_base32));
+                    ha.test(hx::edx, hx::edx);
+                    ha.jz(lrel_dn);
+                    ha.mov(hx::eax, hx::dword_ptr(hx::esp, 20)); // rel_off
+                    ha.lea(hx::edi, hx::dword_ptr(hx::ebp, hx::eax, 2, static_cast<int32_t>(x86_code_rel_rva)));
+                    ha.mov(hx::eax, hx::dword_ptr(hx::esp, 0));
+                    ha.add(hx::eax, hx::ebp); // fn_va
+                    ha.bind(lrel_lp);
+                    ha.push(hx::esi);
+                    ha.mov(hx::esi, hx::dword_ptr(hx::edi));
+                    ha.add(hx::dword_ptr(hx::eax, hx::esi), hx::edx);
+                    ha.pop(hx::esi);
+                    ha.add(hx::edi, 4);
+                    ha.dec(hx::ecx);
+                    ha.jnz(lrel_lp);
+                    ha.bind(lrel_dn);
+                }
+
+                // Flip page RW -> RX (strict zero RWX).
+                ha.mov(hx::eax, hx::dword_ptr(hx::esp, 8));
+                ha.add(hx::eax, hx::ebp);
+                ha.mov(hx::dword_ptr(hx::esp, 28), hx::eax);
+                ha.mov(hx::eax, hx::dword_ptr(hx::esp, 12));
+                ha.mov(hx::dword_ptr(hx::esp, 32), hx::eax);
+                ha.lea(hx::eax, hx::dword_ptr(hx::esp, 36));
+                ha.lea(hx::ecx, hx::dword_ptr(hx::esp, 32));
+                ha.lea(hx::edx, hx::dword_ptr(hx::esp, 28));
+                ha.push(hx::eax);
+                ha.push(0x20); // PAGE_EXECUTE_READ
+                ha.push(hx::ecx);
+                ha.push(hx::edx);
+                ha.push(-1);
+                ha.call(hx::dword_ptr(hx::esp, 44 + 20));
+                ha.test(hx::eax, hx::eax);
+                ha.jnz(lbad);
+
+                // Wipe X86LazyFnDesc[slot], publish lazy_dst[slot], flip state -> 2.
+                ha.xor_(hx::eax, hx::eax);
+                for (int d = 0; d < 7; ++d)
+                    ha.mov(hx::dword_ptr(hx::esi, d * 4), hx::eax);
+                ha.mov(hx::eax, hx::dword_ptr(hx::esp, 0));
+                ha.add(hx::eax, hx::ebp);
+                ha.mov(hx::dword_ptr(hx::ebp, hx::ebx, 2, static_cast<int32_t>(x86_lazy_dst_rva)), hx::eax);
+                ha.mov(hx::dword_ptr(hx::ebp, hx::ebx, 2, static_cast<int32_t>(x86_lazy_state_rva)), 2);
+                ha.add(hx::esp, 64);
+
+                ha.bind(lfast);
+                ha.mov(hx::eax, hx::dword_ptr(hx::ebp, hx::ebx, 2, static_cast<int32_t>(x86_lazy_dst_rva)));
+                ha.mov(hx::dword_ptr(hx::esp, 36), hx::eax);
+                ha.popad();
+                ha.popfd();
+                ha.ret();
+                ha.bind(lbad);
+                ha.ud2();
+
+                // Emit per-function 10-byte lazy thunks: push slot_idx; jmp lazy_stub_lbl.
+                for (size_t ri = 0; ri < x86_lazy_recs.size(); ++ri) {
+                    thunk_lbls[ri] = ha.newLabel();
+                    ha.bind(thunk_lbls[ri]);
+                    ha.push(static_cast<int32_t>(x86_lazy_recs[ri].slot));
+                    ha.jmp(lazy_stub_lbl);
+                }
+            }
+
+            if (hch.textSection()) {
+                const auto& hb = hch.textSection()->buffer();
+                if (helper_off + hb.size() <= kX86RelocOutOff &&
+                    static_cast<uint64_t>(sec_stub->VirtualAddress) + helper_off + hb.size() <= buf_sz) {
+                    memcpy(buf + sec_stub->VirtualAddress + helper_off, hb.data(), hb.size());
+                    if (x86_use_lazy_enc) {
+                        x86_lazy_stub_rva = sec_stub->VirtualAddress + helper_off +
+                                            static_cast<uint32_t>(hch.labelOffset(lazy_stub_lbl));
+                        x86_lazy_thunks_base_rva = sec_stub->VirtualAddress + helper_off;
+                        for (size_t ri = 0; ri < x86_lazy_recs.size(); ++ri) {
+                            auto& rec = x86_lazy_recs[ri];
+                            const uint32_t thunk_rva = sec_stub->VirtualAddress + helper_off +
+                                                       static_cast<uint32_t>(hch.labelOffset(thunk_lbls[ri]));
+                            x86_tramp_dsts[rec.slot] = thunk_rva;
+                            const uint32_t fn_key =
+                                _rotl((rt_key_exp ^ rec.fn_key_salt) * x86_fn_kmul, 9) + rec.orig_rva;
+                            x86_arx_feistel_crypt(buf + rec.fn_rva, rec.fn_size, fn_key, x86_fn_kmul, x86_fn_kadd);
+                            uint32_t dm = _rotl((rt_key_exp ^ (rec.slot * x86_desc_mask_mul)) + x86_desc_mask_k, 7);
+                            uint32_t desc[7] = {rec.fn_rva,
+                                                rec.fn_size,
+                                                rec.page_rva,
+                                                rec.page_sz,
+                                                fn_key,
+                                                x86_lazy_rel_slices[ri].first,
+                                                x86_lazy_rel_slices[ri].second};
+                            for (int d = 0; d < 7; ++d) {
+                                desc[d] ^= dm;
+                                dm += 0x9E3779B1u;
+                            }
+                            memcpy(buf + x86_lazy_desc_rva + rec.slot * 28u, desc, 28u);
+                        }
+                    }
+                    // Fill unused helper slot padding [helper_off + hb.size(), kX86RelocOutOff) with decoys.
+                    const uint32_t helper_end = helper_off + static_cast<uint32_t>(hb.size());
+                    if (helper_end < kX86RelocOutOff)
+                        fill_prng_decoy(buf + sec_stub->VirtualAddress + helper_end, kX86RelocOutOff - helper_end);
+                } else {
+                    throw runtime_error("x86: helper stub exceeded reserved 16 KB slot");
+                }
+            }
+        }
+    }
+    (void)x86_lazy_stub_rva;
+    (void)x86_lazy_thunks_base_rva;
+
     uint32_t x86_tramp_fnv = seal_hash_basis_;
     uint32_t x86_tramp_key_obf = 0u;
     if (x86_tramp_rva != 0u && x86_tramp_cnt > 0u) {
-        x86_tramp_key_obf = x86_tramp_key ^ x86_dos_hash;
+        x86_tramp_key_obf = x86_tramp_key ^ x86_dos_hash ^ tbl_rt_mask;
         for (uint32_t ti = 0; ti < x86_tramp_cnt; ++ti) {
             const uint32_t m = _rotl((x86_tramp_key ^ (ti * x86_tramp_mul)) + x86_tramp_add, 11);
             const uint32_t enc = x86_tramp_dsts[ti] ^ m;
@@ -1776,10 +2854,10 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     const uint32_t x86_gap_len = PE_NDATA_TABLES_OFFSET - PE_NDATA_EXT_SEAL_OFF;
     const uint32_t x86_gap_fnv =
         x86_fnv1a_span(buf + x86_gap_off, x86_gap_len, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
-    const uint32_t x86_tbl_chk_len =
-        (x86_nd_limit > PE_NDATA_TABLES_OFFSET) ? (x86_nd_limit - PE_NDATA_TABLES_OFFSET) : 0u;
+    const uint32_t x86_tbl_chk_off = x86_mvm_on ? (PE_NDATA_TABLES_OFFSET + 16u) : PE_NDATA_TABLES_OFFSET;
+    const uint32_t x86_tbl_chk_len = (x86_nd_limit > x86_tbl_chk_off) ? (x86_nd_limit - x86_tbl_chk_off) : 0u;
     const uint32_t x86_tbl_chk_fnv = (x86_tbl_chk_len > 0u)
-                                         ? x86_fnv1a_span(buf + ndata_rva + PE_NDATA_TABLES_OFFSET, x86_tbl_chk_len,
+                                         ? x86_fnv1a_span(buf + ndata_rva + x86_tbl_chk_off, x86_tbl_chk_len,
                                                           seal_hash_basis_, seal_hash_prime_, seal_hash_rot_)
                                          : 0u;
     uint32_t x86_e80_tail_off = 0u, x86_e80_tail_len = 0u, x86_e80_tail_fnv = 0u;
@@ -1795,9 +2873,10 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         }
     }
     const uint32_t x86_e81_tail_len = (sec_stub->SizeOfRawData > 8192u) ? (sec_stub->SizeOfRawData - 8192u) : 0u;
-    if (x86_e81_tail_len > x86_reloc_out_sz &&
+    if (sec_stub->SizeOfRawData > kX86RelocOutOff + x86_reloc_out_sz &&
         static_cast<uint64_t>(sec_stub->VirtualAddress) + sec_stub->SizeOfRawData <= buf_sz) {
-        fill_prng_decoy(buf + sec_stub->VirtualAddress + 8192u + x86_reloc_out_sz, x86_e81_tail_len - x86_reloc_out_sz);
+        fill_prng_decoy(buf + sec_stub->VirtualAddress + kX86RelocOutOff + x86_reloc_out_sz,
+                        sec_stub->SizeOfRawData - kX86RelocOutOff - x86_reloc_out_sz);
     }
     const uint32_t x86_e81_tail_fnv =
         (x86_e81_tail_len > 0u && static_cast<uint64_t>(sec_stub->VirtualAddress) + sec_stub->SizeOfRawData <= buf_sz)
@@ -1805,16 +2884,14 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
                              seal_hash_prime_, seal_hash_rot_)
             : 0u;
 
-    // Encrypt relocated x86 functions in sec_code[0..x86_funcs_end_off) on disk (bound to x86_dos_hash).
+    // Encrypt relocated x86 functions in sec_code[0..x86_funcs_end_off) on disk (bulk fallback only when !lazy).
     uint32_t x86_code_enc_fnv = 0u;
     uint32_t x86_code_key_obf = 0u;
     uint32_t x86_code_ks_mul = 0u;
     uint32_t x86_code_ks_add = 0u;
-    uint32_t x86_code_rel_rva = 0u;
-    uint32_t x86_code_rel_cnt = 0u;
     if (x86_code_enc_on && static_cast<uint64_t>(sec_code->VirtualAddress) + x86_funcs_end_off <= buf_sz) {
         const uint32_t code_key = ent8_rand32() | 0x01010101u;
-        x86_code_key_obf = code_key ^ x86_dos_hash;
+        x86_code_key_obf = code_key ^ x86_dos_hash ^ tbl_rt_mask;
         x86_code_ks_mul = (ent8_rand32() | 1u) | 0x01000001u;
         x86_code_ks_add = ent8_rand32() | 0x01010101u;
         uint32_t ek = code_key;
@@ -1978,45 +3055,35 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     a.sub(x::ebp, (int32_t)(stub_rva + pic_off)); // ebp = runtime image_base
 
     asmjit::Label nt_find_lbl = a.newLabel();
-    // Anti-debug via fs:[0x30] PEB.BeingDebugged (+0x02), NtGlobalFlag (+0x68),
-    // NtQueryInformationProcess (7, 0x1E, 0x1F), NtGetContextThread(-2) DR0..DR3, and inline-hook checks.
-    asmjit::Label dbg_ok = a.newLabel();
-    asmjit::Label bad_trap = a.newLabel();
-    if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
+    asmjit::Label x86_run_oep_lbl = a.newLabel();
+    asmjit::Label x86_oep_done_lbl = a.newLabel();
+    // Silent branchless anti-debug: fold PEB, NtQueryInformationProcess (7, 0x1E, 0x1F), and DR0..DR3
+    // into x86_bad_delta_rva (fed directly into OEP VM -> poisons orig_ep AND rt_vm_key without ud2 signposts).
+    if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE && x86_mvm_on) {
+        a.push(x::ebp);
+        a.mov(x::dword_ptr(x::ebp, static_cast<int32_t>(x86_bad_delta_rva)), 0);
         asmjit::x86::Mem peb_m = x::dword_ptr(0x30);
         peb_m.setSegment(x::fs);
         a.mov(x::eax, peb_m);
-        a.cmp(x::byte_ptr(x::eax, 2), 0);
-        a.jne(bad_trap);
-        a.mov(x::eax, x::dword_ptr(x::eax, 0x68));
-        a.test(x::eax, 0x70);
-        a.jnz(bad_trap);
+        a.movzx(x::edx, x::byte_ptr(x::eax, 2));
+        a.or_(x::dword_ptr(x::ebp, static_cast<int32_t>(x86_bad_delta_rva)), x::edx);
+        a.mov(x::edx, x::dword_ptr(x::eax, 0x68));
+        a.and_(x::edx, 0x70);
+        a.or_(x::dword_ptr(x::ebp, static_cast<int32_t>(x86_bad_delta_rva)), x::edx);
 
-        auto x86_hook_chk = [&](const x::Gp& fn_reg) {
-            a.cmp(x::byte_ptr(fn_reg), static_cast<int8_t>(0xCC));
-            a.je(bad_trap);
-            a.cmp(x::byte_ptr(fn_reg), static_cast<int8_t>(0xE9));
-            a.je(bad_trap);
-            a.cmp(x::byte_ptr(fn_reg), static_cast<int8_t>(0xEB));
-            a.je(bad_trap);
-            a.cmp(x::word_ptr(fn_reg), static_cast<int16_t>(0x25FF));
-            a.je(bad_trap);
-        };
         const uint32_t h_nqip =
             x86_fnv1a_cstr("NtQueryInformationProcess", seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
         const uint32_t h_ngct =
             x86_fnv1a_cstr("NtGetContextThread", seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
-
+        asmjit::Label ad_nq_miss = a.newLabel(), ad_ng_miss = a.newLabel(), ad_dgo_ok = a.newLabel();
         a.push(x::ebp);
         a.mov(x::ecx, static_cast<int32_t>(h_nqip));
         a.call(nt_find_lbl);
         a.pop(x::ebp);
         a.test(x::eax, x::eax);
-        a.jz(bad_trap);
-        x86_hook_chk(x::eax);
+        a.jz(ad_nq_miss);
         a.mov(x::esi, x::eax);
-        a.sub(x::esp, 8); // [esp]=out_val
-
+        a.sub(x::esp, 8);
         // Class 7: ProcessDebugPort (0 expected)
         a.mov(x::dword_ptr(x::esp), 0);
         a.lea(x::edx, x::dword_ptr(x::esp));
@@ -2026,13 +3093,9 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.push(7);
         a.push(-1);
         a.call(x::esi);
-        a.test(x::eax, x::eax);
-        a.jnz(bad_trap);
-        a.cmp(x::dword_ptr(x::esp), 0);
-        a.jne(bad_trap);
-
+        a.or_(x::eax, x::dword_ptr(x::esp));
+        a.or_(x::dword_ptr(x::ebp, static_cast<int32_t>(x86_bad_delta_rva)), x::eax);
         // Class 0x1E: ProcessDebugObjectHandle (STATUS_PORT_NOT_SET expected)
-        asmjit::Label dgo_ok = a.newLabel();
         a.mov(x::dword_ptr(x::esp), 0);
         a.lea(x::edx, x::dword_ptr(x::esp));
         a.push(0);
@@ -2042,13 +3105,10 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.push(-1);
         a.call(x::esi);
         a.cmp(x::eax, static_cast<int32_t>(0xC0000353u));
-        a.je(dgo_ok);
-        a.test(x::eax, x::eax);
-        a.jnz(bad_trap);
-        a.cmp(x::dword_ptr(x::esp), 0);
-        a.jne(bad_trap);
-        a.bind(dgo_ok);
-
+        a.je(ad_dgo_ok);
+        a.or_(x::eax, x::dword_ptr(x::esp));
+        a.or_(x::dword_ptr(x::ebp, static_cast<int32_t>(x86_bad_delta_rva)), x::eax);
+        a.bind(ad_dgo_ok);
         // Class 0x1F: ProcessDebugFlags (non-zero expected)
         a.mov(x::dword_ptr(x::esp), 0);
         a.lea(x::edx, x::dword_ptr(x::esp));
@@ -2058,20 +3118,22 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.push(0x1F);
         a.push(-1);
         a.call(x::esi);
-        a.test(x::eax, x::eax);
-        a.jnz(bad_trap);
         a.cmp(x::dword_ptr(x::esp), 0);
-        a.je(bad_trap);
+        asmjit::Label ad_df_ok = a.newLabel();
+        a.jne(ad_df_ok);
+        a.or_(x::dword_ptr(x::ebp, static_cast<int32_t>(x86_bad_delta_rva)), 0x1Fu);
+        a.bind(ad_df_ok);
+        a.or_(x::dword_ptr(x::ebp, static_cast<int32_t>(x86_bad_delta_rva)), x::eax);
         a.add(x::esp, 8);
+        a.bind(ad_nq_miss);
 
-        // NtGetContextThread(-2, &ctx32) DR0..DR3 check (CONTEXT_i386 | CONTEXT_DEBUG_REGISTERS = 0x10010).
+        // NtGetContextThread(-2, &ctx32) DR0..DR3 folded branchlessly into bad_delta.
         a.push(x::ebp);
         a.mov(x::ecx, static_cast<int32_t>(h_ngct));
         a.call(nt_find_lbl);
         a.pop(x::ebp);
         a.test(x::eax, x::eax);
-        a.jz(bad_trap);
-        x86_hook_chk(x::eax);
+        a.jz(ad_ng_miss);
         a.sub(x::esp, 0x2D0);
         a.mov(x::dword_ptr(x::esp, 0x00), 0x00010010);
         a.xor_(x::edx, x::edx);
@@ -2083,18 +3145,14 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.push(x::edx);
         a.push(-2);
         a.call(x::eax);
-        a.test(x::eax, x::eax);
-        a.jnz(bad_trap);
-        a.mov(x::eax, x::dword_ptr(x::esp, 0x04));
+        a.or_(x::eax, x::dword_ptr(x::esp, 0x04));
         a.or_(x::eax, x::dword_ptr(x::esp, 0x08));
         a.or_(x::eax, x::dword_ptr(x::esp, 0x0C));
         a.or_(x::eax, x::dword_ptr(x::esp, 0x10));
         a.add(x::esp, 0x2D0);
-        a.test(x::eax, x::eax);
-        a.jz(dbg_ok);
-        a.bind(bad_trap);
-        a.ud2();
-        a.bind(dbg_ok);
+        a.or_(x::dword_ptr(x::ebp, static_cast<int32_t>(x86_bad_delta_rva)), x::eax);
+        a.bind(ad_ng_miss);
+        a.pop(x::ebp);
     }
 
     // Atomic 0 -> 2 -> 1 init guard (safe for EXE/DLL re-entry; rejects corrupt states & bounds spin).
@@ -2248,7 +3306,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     x86_emit_span_check(x86_wins_off, x86_wins_len, x86_wins_fnv);
     x86_emit_span_check(x86_gap_off, x86_gap_len, x86_gap_fnv);
     if (x86_tbl_chk_len > 0u)
-        x86_emit_span_check(ndata_rva + PE_NDATA_TABLES_OFFSET, x86_tbl_chk_len, x86_tbl_chk_fnv);
+        x86_emit_span_check(ndata_rva + x86_tbl_chk_off, x86_tbl_chk_len, x86_tbl_chk_fnv);
     if (x86_e80_tail_len > 0u)
         x86_emit_span_check(ndata_rva + x86_e80_tail_off, x86_e80_tail_len, x86_e80_tail_fnv);
     if (x86_e81_tail_len > 0u)
@@ -2366,7 +3424,44 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.bind(rm_ok);
     }
 
-    // Verify and decrypt indirect trampoline slot table before exposing pointers.
+    // Verify encrypted .ndata descriptor tables once before invoking OEP VM or decryption/wiping.
+    {
+        const uint32_t tbl_chk_len2 =
+            min<uint32_t>(x86_nd_limit - x86_tbl_chk_off, max<uint32_t>(nd_off - x86_tbl_chk_off, 64u));
+        const uint32_t tbl_chk_fnv2 = x86_fnv1a_span(buf + ndata_rva + x86_tbl_chk_off, tbl_chk_len2, seal_hash_basis_,
+                                                     seal_hash_prime_, seal_hash_rot_);
+        asmjit::Label tb_l = a.newLabel(), tb_ok = a.newLabel();
+        a.lea(x::esi, x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_rva + x86_tbl_chk_off)));
+        a.mov(x::ecx, static_cast<int32_t>(tbl_chk_len2));
+        a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
+        a.bind(tb_l);
+        a.movzx(x::edx, x::byte_ptr(x::esi));
+        a.xor_(x::eax, x::edx);
+        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
+        a.rol(x::eax, seal_hash_rot_);
+        a.inc(x::esi);
+        a.dec(x::ecx);
+        a.jnz(tb_l);
+        a.xor_(x::eax,
+               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+        a.cmp(x::eax, static_cast<int32_t>(tbl_chk_fnv2 ^ hdr.session_salt));
+        a.je(tb_ok);
+        a.ud2();
+        a.bind(tb_ok);
+    }
+
+    // Run OEP VM FIRST inside init_go to unlock rt_vm_key (and orig_ep -> [esp+36]) BEFORE decrypting any
+    // trampoline slot, string, hidden IAT entry, or code page.
+    if (x86_mvm_on) {
+        a.push(x::ebp);
+        a.push(1);
+        a.call(x86_run_oep_lbl);
+        a.add(x::esp, 4);
+        a.pop(x::ebp);
+        a.mov(x::dword_ptr(x::esp, 36), x::eax);
+    }
+
+    // Verify and decrypt indirect trampoline slot table (keyed by rt_vm_key from OEP VM).
     if (x86_tramp_rva != 0u && x86_tramp_cnt > 0u) {
         asmjit::Label xt_h = a.newLabel(), xt_ok = a.newLabel(), xt_d = a.newLabel();
         a.lea(x::esi, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_tramp_rva)));
@@ -2395,6 +3490,8 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.xor_(x::ebx,
                x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
         a.xor_(x::ebx, static_cast<int32_t>(x86_tramp_key_obf));
+        if (x86_mvm_on)
+            a.xor_(x::ebx, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_rt_key_rva)));
         a.xor_(x::edi, x::edi);
         a.bind(xt_d);
         a.imul(x::eax, x::edi, static_cast<int32_t>(x86_tramp_mul));
@@ -2408,32 +3505,6 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.inc(x::edi);
         a.cmp(x::edi, static_cast<int32_t>(x86_tramp_cnt));
         a.jb(xt_d);
-    }
-
-    // Verify encrypted .ndata descriptor tables once before decryption/wiping.
-    {
-        const uint32_t tbl_chk_len =
-            min<uint32_t>(x86_nd_limit - PE_NDATA_TABLES_OFFSET, max<uint32_t>(nd_off - PE_NDATA_TABLES_OFFSET, 64u));
-        const uint32_t tbl_chk_fnv = x86_fnv1a_span(buf + ndata_rva + PE_NDATA_TABLES_OFFSET, tbl_chk_len,
-                                                    seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
-        asmjit::Label tb_l = a.newLabel(), tb_ok = a.newLabel();
-        a.lea(x::esi, x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_rva + PE_NDATA_TABLES_OFFSET)));
-        a.mov(x::ecx, static_cast<int32_t>(tbl_chk_len));
-        a.mov(x::eax, static_cast<int32_t>(seal_hash_basis_));
-        a.bind(tb_l);
-        a.movzx(x::edx, x::byte_ptr(x::esi));
-        a.xor_(x::eax, x::edx);
-        a.imul(x::eax, x::eax, static_cast<int32_t>(seal_hash_prime_));
-        a.rol(x::eax, seal_hash_rot_);
-        a.inc(x::esi);
-        a.dec(x::ecx);
-        a.jnz(tb_l);
-        a.xor_(x::eax,
-               x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
-        a.cmp(x::eax, static_cast<int32_t>(tbl_chk_fnv ^ hdr.session_salt));
-        a.je(tb_ok);
-        a.ud2();
-        a.bind(tb_ok);
     }
 
     // Verify pre-decrypt .rdata window(s) once before eager string decryption.
@@ -2475,6 +3546,8 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.mov(x::ebp, x::dword_ptr(x::esp));
         a.imul(x::eax, x::ebx, (int32_t)tbl_mul);
         a.xor_(x::eax, (int32_t)tbl_k1);
+        if (x86_mvm_on)
+            a.xor_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_rt_key_rva)));
         a.mov(x::esi, x::ebx);
         a.shl(x::esi, 4);
         a.add(x::esi, x::ebp);
@@ -2698,6 +3771,8 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.bind(iloop);
         a.imul(x::eax, x::ebx, (int32_t)tbl_mul);
         a.xor_(x::eax, (int32_t)tbl_k1);
+        if (x86_mvm_on)
+            a.xor_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_rt_key_rva)));
         a.lea(x::esi, x::dword_ptr(x::ebp, x::ebx, 3, (int32_t)iat_tbl_rva));
         a.mov(x::edi, x::dword_ptr(x::esi, 0));
         a.xor_(x::edi, x::eax);
@@ -2735,8 +3810,8 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.rep().stosb();
     }
 
-    // Restore PAGE_READONLY on originally read-only non-exec sections via ntdll!NtProtectVirtualMemory (stdcall).
-    if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE && !ro_restore_ranges.empty()) {
+    // Restore PAGE_READONLY on originally read-only non-exec sections and cache NtProtectVirtualMemory ^ rt_key.
+    if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE && (!ro_restore_ranges.empty() || x86_use_lazy_enc)) {
         const uint32_t h_nt_prot =
             x86_fnv1a_cstr("NtProtectVirtualMemory", seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
         asmjit::Label skip_prot = a.newLabel();
@@ -2746,23 +3821,30 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.pop(x::ebp);
         a.test(x::eax, x::eax);
         a.jz(skip_prot);
-        a.mov(x::esi, x::eax);
-        a.sub(x::esp, 12); // [0]=base, [4]=size, [8]=old_prot
-        for (const auto& rr : ro_restore_ranges) {
-            a.lea(x::eax, x::dword_ptr(x::ebp, (int32_t)rr.first));
-            a.mov(x::dword_ptr(x::esp, 0), x::eax);
-            a.mov(x::dword_ptr(x::esp, 4), (int32_t)rr.second);
-            a.lea(x::eax, x::dword_ptr(x::esp, 8));
-            a.lea(x::ecx, x::dword_ptr(x::esp, 4));
-            a.lea(x::edx, x::dword_ptr(x::esp, 0));
-            a.push(x::eax); // OldAccessProtection
-            a.push(2);      // PAGE_READONLY
-            a.push(x::ecx); // NumberOfBytesToProtect
-            a.push(x::edx); // BaseAddress
-            a.push(-1);     // ProcessHandle
-            a.call(x::esi);
+        if (x86_mvm_on) {
+            a.mov(x::edx, x::eax);
+            a.xor_(x::edx, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_rt_key_rva)));
+            a.mov(x::dword_ptr(x::ebp, static_cast<int32_t>(x86_nt_prot_rva)), x::edx);
         }
-        a.add(x::esp, 12);
+        a.mov(x::esi, x::eax);
+        if (!ro_restore_ranges.empty()) {
+            a.sub(x::esp, 12); // [0]=base, [4]=size, [8]=old_prot
+            for (const auto& rr : ro_restore_ranges) {
+                a.lea(x::eax, x::dword_ptr(x::ebp, (int32_t)rr.first));
+                a.mov(x::dword_ptr(x::esp, 0), x::eax);
+                a.mov(x::dword_ptr(x::esp, 4), (int32_t)rr.second);
+                a.lea(x::eax, x::dword_ptr(x::esp, 8));
+                a.lea(x::ecx, x::dword_ptr(x::esp, 4));
+                a.lea(x::edx, x::dword_ptr(x::esp, 0));
+                a.push(x::eax); // OldAccessProtection
+                a.push(2);      // PAGE_READONLY
+                a.push(x::ecx); // NumberOfBytesToProtect
+                a.push(x::edx); // BaseAddress
+                a.push(-1);     // ProcessHandle
+                a.call(x::esi);
+            }
+            a.add(x::esp, 12);
+        }
         a.bind(skip_prot);
     }
 
@@ -2804,6 +3886,8 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.xor_(x::ebx,
                x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
         a.xor_(x::ebx, static_cast<int32_t>(x86_code_key_obf));
+        if (x86_mvm_on)
+            a.xor_(x::ebx, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_rt_key_rva)));
         a.xor_(x::edx, x::edx);
         a.bind(cd_lp);
         a.imul(x::ebx, x::ebx, static_cast<int32_t>(x86_code_ks_mul));
@@ -2968,7 +4052,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         const uint32_t te = min<uint32_t>(buf_sz, ts + txt_s->SizeOfRawData);
         x86_append_spans(ts, te);
     }
-    if (!x86_code_enc_on && sec_code && x86_code_off >= 32u) {
+    if (!x86_code_enc_on && !x86_use_lazy_enc && sec_code && x86_code_off >= 32u) {
         const uint32_t cs = sec_code->VirtualAddress;
         const uint32_t ce = min<uint32_t>(buf_sz, cs + x86_code_off);
         x86_append_spans(cs, ce);
@@ -3195,6 +4279,26 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         x86_win_mix = _rotl(x86_win_mix * seal_hash_prime_, seal_hash_rot_);
     }
 
+    if (x86_mvm_on) {
+        asmjit::Label need_oep = a.newLabel();
+        // [esp+36] is 0 on init_skip (re-entry) and orig_ep_va when init_go already ran OEP VM.
+        a.cmp(x::dword_ptr(x::esp, 36), 0);
+        a.je(need_oep);
+        a.jmp(x86_oep_done_lbl);
+        a.bind(need_oep);
+        a.push(x::ebp);
+        a.push(x86_is_dll ? 0 : 2);
+        a.call(x86_run_oep_lbl);
+        a.add(x::esp, 4);
+        a.pop(x::ebp);
+        a.mov(x::dword_ptr(x::esp, 36), x::eax);
+        a.bind(x86_oep_done_lbl);
+        a.popad();
+        a.popfd();
+        a.ret();
+    }
+    a.bind(x86_run_oep_lbl);
+
     // Verify sealed x86 .text windows always (pre-decrypt .rdata checked below only when init_flag==0).
     a.push(x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, sealed_hdr_hash))));
     a.pop(x::edi);
@@ -3267,7 +4371,10 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.jnz(sh2_l);
 
         // Compute branchless anti-debug bad_delta -> [esp-4] via push.
-        a.xor_(x::eax, x::eax);
+        if (x86_mvm_on && pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE)
+            a.mov(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_bad_delta_rva)));
+        else
+            a.xor_(x::eax, x::eax);
         if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
             asmjit::x86::Mem peb_m = x::dword_ptr(0x30);
             peb_m.setSegment(x::fs);
@@ -3404,7 +4511,10 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             // Invoke decrypted OepVm via cdecl.
             a.push(static_cast<int32_t>(ndata_rva));
             a.push(x::dword_ptr(x::esp, 0x20 + 4));
-            a.push(x86_is_dll ? 0 : 2);
+            if (x86_mvm_on)
+                a.push(x::dword_ptr(x::esp, 0x3C + 8));
+            else
+                a.push(x86_is_dll ? 0 : 2);
             a.push(x::dword_ptr(x::esp, 0x2C + 12));
             a.push(x::dword_ptr(x::esp, 0x1C + 16));
             a.push(x::dword_ptr(x::esp, 0x18 + 20));
@@ -3443,6 +4553,9 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             a.mov(x::eax, x::dword_ptr(x::esp, 0x34));
             a.mov(x::edx, x::dword_ptr(x::esp, 0x30));
             a.mov(x::ebp, x::dword_ptr(x::esp, 0x24));
+            a.mov(x::edi, x::dword_ptr(x::esp, 0x18)); // win_mix
+            a.mov(x::esi, x::dword_ptr(x::esp, 0x1C)); // tail_fnv
+            a.mov(x::ebx, x::dword_ptr(x::esp, 0x2C)); // vm_fnv
             a.add(x::esp, 0x38);
             asmjit::Label x86_vm_ok = a.newLabel();
             a.jmp(x86_vm_ok);
@@ -3500,6 +4613,17 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.ud2();
         a.bind(vm32_ok);
         a.xor_(x::eax, x::edx);
+        if (x86_mvm_on) {
+            a.mov(x::ecx, x::eax);
+            a.xor_(x::ecx, x::edi);
+            a.xor_(x::ecx, x::ebx);
+            a.imul(x::ecx, x::ecx, static_cast<int32_t>(rt_k_mul));
+            a.rol(x::ecx, 11);
+            a.xor_(x::esi, static_cast<int32_t>(rt_k_add));
+            a.add(x::ecx, x::esi);
+            a.xor_(x::ecx, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_rt_share_rva)));
+            a.mov(x::dword_ptr(x::ebp, static_cast<int32_t>(x86_rt_key_rva)), x::ecx);
+        }
         a.xor_(x::edx, x::edx);
         a.add(x::eax, x::ebp);
         if (pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE) {
@@ -3509,10 +4633,14 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             a.ud2();
             a.bind(x86_t_ok);
         }
-        a.mov(x::dword_ptr(x::esp, 36), x::eax);
-        a.popad();
-        a.popfd();
-        a.ret();
+        if (x86_mvm_on) {
+            a.ret();
+        } else {
+            a.mov(x::dword_ptr(x::esp, 36), x::eax);
+            a.popad();
+            a.popfd();
+            a.ret();
+        }
     }
     const uint32_t x86_xfer_end_off = static_cast<uint32_t>(ch.textSection()->buffer().size());
 
@@ -3786,6 +4914,12 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     }
     hdr.sealed_stub_fnv = real_hash ^ seal_mask_mul_;
     hdr.tamper_cookie = (cookie_ok_ ^ kPreInitCookiePoison) ^ hdr.session_salt;
+    if (x86_mvm_on && x86_rt_share_rva != 0u) {
+        const uint32_t oep_digest =
+            _rotl((orig_ep ^ x86_win_mix ^ real_vm_hash) * rt_k_mul, 11) + (real_hash ^ rt_k_add);
+        const uint32_t rt_share = rt_key_exp ^ oep_digest;
+        memcpy(buf + x86_rt_share_rva, &rt_share, 4u);
+    }
     memcpy(buf + ndata_seal_rva_, &hdr, sizeof(hdr));
 
     pe->set_entry_rva(stub_rva);
@@ -3798,13 +4932,13 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     summary_.loops_obfuscated = stat_loop_obf;
     summary_.loop_hoisted = stat_loop_hoist;
     summary_.enc_strings = str_cnt;
-    summary_.lazy_strings = 0u;
-    summary_.ephemeral_strings = 0u;
+    summary_.lazy_strings = ephem_cnt;
+    summary_.ephemeral_strings = ephem_cnt;
     summary_.hidden_imports = iat_cnt;
     summary_.seal_windows = hdr.win_count;
     summary_.cfg_cleared = (pe && !pe->has_cfg());
-    dbg_log("[dbg] x86 summary: fns=%u vm=%u mut=%u opaque=%u desync=%u loops=%u hoist=%u hl_moved=%u enc_str=%u "
-            "hidden_iat=%u stub=%zu\n",
-            stat_fns, stat_vm, stat_mut, stat_op, stat_desync, stat_loop_obf, stat_loop_hoist, moved_hl_count, str_cnt,
-            iat_cnt, sb.size());
+    dbg_log("[dbg] x86 summary: fns=%u vm=%u mvm=%u superop=%u mut=%u opaque=%u desync=%u loops=%u hoist=%u "
+            "lazy_fns=%zu hl_moved=%u enc_str=%u ephem_str=%u hidden_iat=%u stub=%zu\n",
+            stat_fns, stat_vm, stat_mvm, stat_superop, stat_mut, stat_op, stat_desync, stat_loop_obf, stat_loop_hoist,
+            x86_lazy_recs.size(), moved_hl_count, str_cnt, ephem_cnt, iat_cnt, sb.size());
 }

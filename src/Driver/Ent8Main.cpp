@@ -136,7 +136,8 @@ static void print_usage() {
 #endif
     println("  -o, --output <path>       Write protected PE to <path>");
     println("  --profile <mode>          Protection profile: light, balanced, max (default: balanced)");
-    println("  --no-pack                 Disable LZ4/ARX code packing and on-disk .text encryption");
+    // Temporarily disabled: --no-pack has an open issue to fix later.
+    // println("  --no-pack                 Disable LZ4/ARX code packing and on-disk .text encryption");
     println("  --include-fn <substr>     Include only functions matching substring (repeatable)");
     println("  --exclude-fn <substr>     Exclude functions matching substring (repeatable)");
     println("  -v, --version             Show version and exit");
@@ -291,10 +292,11 @@ int main(int argc, char* argv[]) {
             }
             continue;
         }
-        if (arg == "--no-pack") {
-            prot_cfg.no_pack = true;
-            continue;
-        }
+        // Temporarily disabled: --no-pack has an open issue to fix later.
+        // if (arg == "--no-pack") {
+        //     prot_cfg.no_pack = true;
+        //     continue;
+        // }
         if (arg == "--include-fn") {
             if (i + 1 >= argc) {
                 println(MSG_ERR_FATAL "Missing pattern after --include-fn");

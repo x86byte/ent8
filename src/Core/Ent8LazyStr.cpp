@@ -1610,7 +1610,7 @@ void Ent8Engine::prepare_lazy_strings(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_SEC
         return elig[a].rva < elig[b].rva;
     });
 
-    const uint32_t max_eh_thunks = min<uint32_t>(256u, (min<uint32_t>(32768u, sec_code->SizeOfRawData / 8u)) / 64u);
+    const uint32_t max_eh_thunks = min<uint32_t>(512u, (min<uint32_t>(65536u, sec_code->SizeOfRawData / 8u)) / 64u);
     uint32_t eh_thunks_used = 0u;
 
     struct PendingEhPatch {

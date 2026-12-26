@@ -80,6 +80,10 @@ namespace ent8_stub {
                                           vector<pair<uint32_t, uint32_t>>& ro_restore_ranges,
                                           const StrCipherParams* preset = nullptr);
 
+    void emit_peb_resolver_asm(asmjit::x86::Assembler& ra, uint32_t seal_hash_basis, uint32_t seal_hash_prime,
+                               uint8_t seal_hash_rot, uint32_t h_k32, uint32_t h_kb, uint32_t h_nt, uint32_t h_ws2,
+                               bool skip_forwarders);
+
     vector<uint8_t> emit_peb_export_resolver(asmjit::JitRuntime& rt, uint32_t seal_hash_basis, uint32_t seal_hash_prime,
                                              uint8_t seal_hash_rot, uint32_t h_k32, uint32_t h_kb, uint32_t h_nt,
                                              uint32_t h_ws2 = 0u);

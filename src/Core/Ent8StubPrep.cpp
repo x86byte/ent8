@@ -18,8 +18,11 @@
 #include "Ent8StubInternal.hpp"
 #include "ent8/Support/Ent8Macros.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
+#include <numeric>
+#include <unordered_map>
 #include <unordered_set>
 
 using namespace std;
@@ -187,6 +190,101 @@ namespace ent8_stub {
             "lstrcmpiW",
             "lstrlenA",
             "lstrlenW",
+            "Beep",
+            "CompareCalendarDates",
+            "CompareStringEx",
+            "ConvertDefaultLocale",
+            "DosDateTimeToFileTime",
+            "EnumCalendarInfoA",
+            "EnumCalendarInfoExA",
+            "EnumCalendarInfoExW",
+            "EnumCalendarInfoW",
+            "EnumDateFormatsA",
+            "EnumDateFormatsExA",
+            "EnumDateFormatsExW",
+            "EnumDateFormatsW",
+            "EnumLanguageGroupLocalesA",
+            "EnumLanguageGroupLocalesW",
+            "EnumResourceLanguagesA",
+            "EnumResourceLanguagesExA",
+            "EnumResourceLanguagesExW",
+            "EnumResourceLanguagesW",
+            "EnumResourceNamesA",
+            "EnumResourceNamesExA",
+            "EnumResourceNamesExW",
+            "EnumResourceNamesW",
+            "EnumResourceTypesA",
+            "EnumResourceTypesExA",
+            "EnumResourceTypesExW",
+            "EnumResourceTypesW",
+            "EnumSystemCodePagesA",
+            "EnumSystemCodePagesW",
+            "EnumSystemGeoID",
+            "EnumSystemLocalesA",
+            "EnumSystemLocalesEx",
+            "EnumSystemLocalesW",
+            "EnumTimeFormatsA",
+            "EnumTimeFormatsEx",
+            "EnumTimeFormatsW",
+            "FileTimeToDosDateTime",
+            "FindFirstVolumeA",
+            "FindFirstVolumeMountPointA",
+            "FindFirstVolumeMountPointW",
+            "FindFirstVolumeW",
+            "FindNextVolumeA",
+            "FindNextVolumeMountPointA",
+            "FindNextVolumeMountPointW",
+            "FindNextVolumeW",
+            "FindVolumeClose",
+            "FoldStringA",
+            "FoldStringW",
+            "GetBinaryType",
+            "GetBinaryTypeA",
+            "GetBinaryTypeW",
+            "GetCPInfoExA",
+            "GetCPInfoExW",
+            "GetCalendarInfoA",
+            "GetCalendarInfoEx",
+            "GetCompressedFileSizeA",
+            "GetCompressedFileSizeW",
+            "GetComputerNameExA",
+            "GetComputerNameExW",
+            "GetCurrencyFormatA",
+            "GetCurrencyFormatEx",
+            "GetDateFormatA",
+            "GetDateFormatEx",
+            "GetDiskFreeSpaceA",
+            "GetDiskFreeSpaceExA",
+            "GetEnvironmentStrings",
+            "GetEnvironmentStringsA",
+            "GetFileAttributesExA",
+            "GetFileAttributesExW",
+            "GetLogicalDriveStringsA",
+            "GetLogicalDriveStringsW",
+            "GetNumberFormatA",
+            "GetNumberFormatEx",
+            "GetPriorityClass",
+            "GetSystemDefaultUILanguage",
+            "GetTimeFormatA",
+            "GetTimeFormatEx",
+            "GetUserDefaultUILanguage",
+            "GetVolumeInformationA",
+            "GetVolumeNameForVolumeMountPointA",
+            "GetVolumeNameForVolumeMountPointW",
+            "GetVolumePathNameA",
+            "GetVolumePathNameW",
+            "GetVolumePathNamesForVolumeNameA",
+            "GetVolumePathNamesForVolumeNameW",
+            "GlobalMemoryStatusEx",
+            "LCMapStringA",
+            "LCMapStringEx",
+            "LCMapStringW",
+            "SearchPathA",
+            "SearchPathW",
+            "SystemTimeToTzSpecificLocalTime",
+            "TzSpecificLocalTimeToSystemTime",
+            "VerLanguageNameA",
+            "VerLanguageNameW",
         };
         static const char* const kNtdll[] = {
             "NtQuerySystemTime",
@@ -395,6 +493,7 @@ namespace ent8_stub {
 #endif
         };
         uint32_t total_imp_count = 0u;
+        unordered_map<string, unordered_set<string>> used_by_dll;
         if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE && opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT &&
             opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress != 0) {
             const uint32_t imp_rva = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
@@ -675,7 +774,10 @@ namespace ent8_stub {
                 };
                 vector<uint64_t> dummy_pool;
                 unordered_set<uint64_t> dummy_set;
-                unordered_set<string> used_lower;
+                string dll_low;
+                for (const char* p = dll_name; *p; ++p)
+                    dll_low.push_back(static_cast<char>(tolower(static_cast<unsigned char>(*p))));
+                unordered_set<string>& used_lower = used_by_dll[dll_low];
                 for (size_t i = 0; i < max_thunks && ilt[i] != 0; ++i) {
                     if (ilt[i] & IMAGE_ORDINAL_FLAG64)
                         continue;
@@ -1422,124 +1524,325 @@ namespace ent8_stub {
         return params;
     }
 
+    void emit_peb_resolver_asm(asmjit::x86::Assembler& ra, uint32_t seal_hash_basis, uint32_t seal_hash_prime,
+                               uint8_t seal_hash_rot, uint32_t h_k32, uint32_t h_kb, uint32_t h_nt, uint32_t h_ws2,
+                               bool skip_forwarders) {
+        // Assign 10 distinct GPR roles randomly per build (excluding rsp/rbp).
+        array<x86::Gp, 14> pool = {x86::rax, x86::rbx, x86::rcx, x86::rdx, x86::rsi, x86::rdi, x86::r8,
+                                   x86::r9,  x86::r10, x86::r11, x86::r12, x86::r13, x86::r14, x86::r15};
+        for (size_t i = pool.size(); i > 1u; --i) {
+            const size_t j = ent8_rand32() % i;
+            swap(pool[i - 1u], pool[j]);
+        }
+        const x86::Gp r_mod = pool[0];
+        const x86::Gp r_head = pool[1];
+        const x86::Gp r_cnt = pool[2];
+        const x86::Gp r_ptr = pool[3];
+        const x86::Gp r_hash = pool[4];
+        const x86::Gp r_ch = pool[5];
+        const x86::Gp r_tgt = pool[6];
+        const x86::Gp r_base = pool[7];
+        const x86::Gp r_exp = pool[8];
+        const x86::Gp r_tmp = pool[9];
+
+        auto is_nonvol = [](const x86::Gp& g) -> bool {
+            const uint32_t id = g.id();
+            return id == x86::rbx.id() || id == x86::rsi.id() || id == x86::rdi.id() || id == x86::r12.id() ||
+                   id == x86::r13.id() || id == x86::r14.id() || id == x86::r15.id();
+        };
+        vector<x86::Gp> saved;
+        saved.reserve(7);
+        for (size_t i = 0; i < 10u; ++i) {
+            if (is_nonvol(pool[i]))
+                saved.push_back(pool[i]);
+        }
+        // Shuffle non-volatile push order (pop in exact reverse order).
+        for (size_t i = saved.size(); i > 1u; --i) {
+            const size_t j = ent8_rand32() % i;
+            swap(saved[i - 1u], saved[j]);
+        }
+
+        auto emit_noise = [&]() {
+            const uint32_t k = ent8_rand32() % 5u;
+            if (k == 0u)
+                ra.nop();
+            else if (k == 1u)
+                ra.mov(r_tmp, r_tmp);
+            else if (k == 2u)
+                ra.lea(r_tmp, x86::qword_ptr(r_tmp, 0));
+            else if (k == 3u)
+                ra.embed("\x66\x90", 2);
+            else
+                ra.embed("\x0F\x1F\x00", 3);
+        };
+        auto emit_zero32 = [&](const x86::Gp& r32) {
+            if (ent8_rand32() & 1u)
+                ra.xor_(r32, r32);
+            else
+                ra.sub(r32, r32);
+        };
+        auto emit_is_zero32 = [&](const x86::Gp& r32) {
+            if (ent8_rand32() & 1u)
+                ra.test(r32, r32);
+            else
+                ra.cmp(r32, 0);
+        };
+        auto emit_is_zero64 = [&](const x86::Gp& r64) {
+            if (ent8_rand32() & 1u)
+                ra.test(r64, r64);
+            else
+                ra.cmp(r64, 0);
+        };
+        auto emit_dec32 = [&](const x86::Gp& r32) {
+            if (ent8_rand32() & 1u)
+                ra.dec(r32);
+            else
+                ra.sub(r32, 1);
+        };
+        auto emit_step_ptr = [&](const x86::Gp& r64, int32_t step) {
+            if (ent8_rand32() & 1u)
+                ra.add(r64, step);
+            else
+                ra.lea(r64, x86::qword_ptr(r64, step));
+        };
+        auto emit_load_off32 = [&](uint32_t off) {
+            const uint32_t mode = ent8_rand32() % 3u;
+            const uint32_t k = 0x11u + (ent8_rand32() & 0x3FFu);
+            if (mode == 0u) {
+                ra.mov(r_tmp.r32(), static_cast<int32_t>(off + k));
+                ra.sub(r_tmp.r32(), static_cast<int32_t>(k));
+            } else if (mode == 1u) {
+                ra.mov(r_tmp.r32(), static_cast<int32_t>(off ^ k));
+                ra.xor_(r_tmp.r32(), static_cast<int32_t>(k));
+            } else {
+                ra.mov(r_tmp.r32(), static_cast<int32_t>(off - k));
+                ra.add(r_tmp.r32(), static_cast<int32_t>(k));
+            }
+        };
+        auto emit_mov_q = [&](const x86::Gp& dst, const x86::Gp& src, uint32_t off) {
+            if ((ent8_rand32() % 5u) != 0u) {
+                ra.mov(dst, x86::qword_ptr(src, static_cast<int32_t>(off)));
+            } else {
+                emit_load_off32(off);
+                ra.mov(dst, x86::qword_ptr(src, r_tmp));
+            }
+        };
+        auto emit_mov_d = [&](const x86::Gp& dst32, const x86::Gp& src64, uint32_t off) {
+            if ((ent8_rand32() % 5u) != 0u) {
+                ra.mov(dst32, x86::dword_ptr(src64, static_cast<int32_t>(off)));
+            } else {
+                emit_load_off32(off);
+                ra.mov(dst32, x86::dword_ptr(src64, r_tmp));
+            }
+        };
+        auto emit_mov_zx_w = [&](const x86::Gp& dst32, const x86::Gp& src64, uint32_t off) {
+            if ((ent8_rand32() % 5u) != 0u) {
+                ra.movzx(dst32, x86::word_ptr(src64, static_cast<int32_t>(off)));
+            } else {
+                emit_load_off32(off);
+                ra.movzx(dst32, x86::word_ptr(src64, r_tmp));
+            }
+        };
+        auto emit_imm32_eq = [&](const x86::Gp& dst32, uint32_t val) {
+            const uint32_t m = ent8_rand32() % 4u;
+            const uint32_t k = ent8_rand32() | 0x01010101u;
+            if (m < 3u) {
+                ra.mov(dst32, static_cast<int32_t>(val));
+            } else {
+                ra.mov(dst32, static_cast<int32_t>(val ^ k));
+                ra.xor_(dst32, static_cast<int32_t>(k));
+            }
+        };
+        auto emit_hash_step = [&](const x86::Gp& h32, const x86::Gp& ch32) {
+            ra.xor_(h32, ch32);
+            ra.imul(h32, h32, static_cast<int32_t>(seal_hash_prime));
+            ra.rol(h32, seal_hash_rot);
+        };
+        auto emit_restore = [&]() {
+            for (auto it = saved.rbegin(); it != saved.rend(); ++it)
+                ra.pop(*it);
+        };
+
+        for (const auto& sv : saved)
+            ra.push(sv);
+        // Save incoming target hash (ecx) before clobbering rcx.
+        if (r_tgt.id() != x86::rcx.id())
+            ra.mov(r_tgt.r32(), x86::ecx);
+        emit_noise();
+
+        // Read PEB -> Ldr -> &InMemoryOrderModuleList.
+        const uint32_t peb_off = 0x60u;
+        const uint32_t peb_k = 0x10u + (ent8_rand32() & 0x7Fu);
+        if (ent8_rand32() & 1u) {
+            asmjit::x86::Mem peb_m = x86::qword_ptr(static_cast<int32_t>(peb_off));
+            peb_m.setSegment(x86::gs);
+            ra.mov(r_head, peb_m);
+        } else {
+            ra.mov(r_tmp.r32(), static_cast<int32_t>(peb_off + peb_k));
+            ra.sub(r_tmp.r32(), static_cast<int32_t>(peb_k));
+            asmjit::x86::Mem peb_m = x86::qword_ptr(r_tmp);
+            peb_m.setSegment(x86::gs);
+            ra.mov(r_head, peb_m);
+        }
+        emit_mov_q(r_head, r_head, 0x18u);
+        if (ent8_rand32() & 1u) {
+            ra.lea(r_head, x86::qword_ptr(r_head, 0x20));
+        } else {
+            emit_load_off32(0x20u);
+            ra.add(r_head, r_tmp);
+        }
+        ra.mov(r_mod, x86::qword_ptr(r_head));
+        emit_noise();
+
+        vector<uint32_t> dll_hashes;
+        if (h_k32 != 0u)
+            dll_hashes.push_back(h_k32);
+        if (h_kb != 0u)
+            dll_hashes.push_back(h_kb);
+        if (h_nt != 0u)
+            dll_hashes.push_back(h_nt);
+        if (h_ws2 != 0u)
+            dll_hashes.push_back(h_ws2);
+        for (size_t i = dll_hashes.size(); i > 1u; --i) {
+            const size_t j = ent8_rand32() % i;
+            swap(dll_hashes[i - 1u], dll_hashes[j]);
+        }
+
+        asmjit::Label rm_lp = ra.newLabel(), rm_hl = ra.newLabel(), rm_lc = ra.newLabel();
+        asmjit::Label rm_next = ra.newLabel(), rm_match = ra.newLabel(), not_found = ra.newLabel();
+        asmjit::Label loop_n = ra.newLabel(), hash_l = ra.newLabel(), hash_done = ra.newLabel();
+
+        ra.bind(rm_lp);
+        ra.cmp(r_mod, r_head);
+        ra.je(not_found);
+        emit_mov_zx_w(r_cnt.r32(), r_mod, 0x48u);
+        if (ent8_rand32() & 1u)
+            ra.shr(r_cnt.r32(), 1);
+        else
+            ra.sar(r_cnt.r32(), 1);
+        emit_is_zero32(r_cnt.r32());
+        ra.jz(rm_next);
+        emit_mov_q(r_ptr, r_mod, 0x50u);
+        emit_is_zero64(r_ptr);
+        ra.jz(rm_next);
+        emit_imm32_eq(r_hash.r32(), seal_hash_basis);
+
+        ra.bind(rm_hl);
+        ra.movzx(r_ch.r32(), x86::word_ptr(r_ptr));
+        if (ent8_rand32() & 1u) {
+            ra.cmp(r_ch.r32(), 'A');
+            ra.jb(rm_lc);
+            ra.cmp(r_ch.r32(), 'Z');
+            ra.ja(rm_lc);
+        } else {
+            ra.lea(r_tmp.r32(), x86::dword_ptr(r_ch, -'A'));
+            ra.cmp(r_tmp.r32(), 'Z' - 'A');
+            ra.ja(rm_lc);
+        }
+        if (ent8_rand32() & 1u)
+            ra.or_(r_ch.r32(), 0x20);
+        else
+            ra.add(r_ch.r32(), 0x20);
+        ra.bind(rm_lc);
+        emit_hash_step(r_hash.r32(), r_ch.r32());
+        emit_step_ptr(r_ptr, 2);
+        emit_dec32(r_cnt.r32());
+        ra.jnz(rm_hl);
+
+        for (uint32_t dh : dll_hashes) {
+            if ((ent8_rand32() & 1u) == 0u) {
+                ra.cmp(r_hash.r32(), static_cast<int32_t>(dh));
+            } else {
+                emit_imm32_eq(r_tmp.r32(), dh);
+                ra.cmp(r_hash.r32(), r_tmp.r32());
+            }
+            ra.je(rm_match);
+        }
+
+        ra.bind(rm_next);
+        ra.mov(r_mod, x86::qword_ptr(r_mod));
+        ra.jmp(rm_lp);
+
+        ra.bind(rm_match);
+        emit_noise();
+        emit_mov_q(r_base, r_mod, 0x20u);
+        emit_is_zero64(r_base);
+        ra.jz(rm_next);
+        emit_mov_d(r_exp.r32(), r_base, 0x3Cu);
+        ra.add(r_exp, r_base);
+        emit_mov_d(r_exp.r32(), r_exp, 0x88u);
+        emit_is_zero32(r_exp.r32());
+        ra.jz(rm_next);
+        ra.add(r_exp, r_base);
+        emit_mov_d(r_cnt.r32(), r_exp, 0x18u);
+        emit_mov_d(r_tmp.r32(), r_exp, 0x20u);
+        ra.lea(r_tmp, x86::qword_ptr(r_tmp, r_base));
+
+        ra.bind(loop_n);
+        emit_is_zero32(r_cnt.r32());
+        ra.jz(rm_next);
+        emit_dec32(r_cnt.r32());
+        // Recompute AddressOfNames base inside loop only on r_ptr? No, cache in r_tmp!
+        // Note: reload r_ptr = r_base + AddressOfNames[r_cnt] using r_exp.
+        emit_mov_d(r_ptr.r32(), r_exp, 0x20u);
+        ra.add(r_ptr, r_base);
+        ra.mov(r_ptr.r32(), x86::dword_ptr(r_ptr, r_cnt, 2));
+        ra.add(r_ptr, r_base);
+        emit_imm32_eq(r_hash.r32(), seal_hash_basis);
+
+        ra.bind(hash_l);
+        ra.movzx(r_ch.r32(), x86::byte_ptr(r_ptr));
+        emit_is_zero32(r_ch.r32());
+        ra.jz(hash_done);
+        emit_hash_step(r_hash.r32(), r_ch.r32());
+        emit_step_ptr(r_ptr, 1);
+        ra.jmp(hash_l);
+
+        ra.bind(hash_done);
+        ra.cmp(r_hash.r32(), r_tgt.r32());
+        ra.jne(loop_n);
+
+        emit_mov_d(r_ptr.r32(), r_exp, 0x24u);
+        ra.add(r_ptr, r_base);
+        ra.movzx(r_cnt.r32(), x86::word_ptr(r_ptr, r_cnt, 1));
+        emit_mov_d(r_ptr.r32(), r_exp, 0x1Cu);
+        ra.add(r_ptr, r_base);
+        ra.mov(r_ch.r32(), x86::dword_ptr(r_ptr, r_cnt, 2));
+        emit_is_zero32(r_ch.r32());
+        ra.jz(rm_next);
+
+        if (skip_forwarders) {
+            emit_mov_d(r_ptr.r32(), r_base, 0x3Cu);
+            ra.add(r_ptr, r_base);
+            emit_mov_d(r_hash.r32(), r_ptr, 0x88u);
+            emit_mov_d(r_ptr.r32(), r_ptr, 0x8Cu);
+            ra.mov(r_cnt.r32(), r_ch.r32());
+            ra.sub(r_cnt.r32(), r_hash.r32());
+            ra.cmp(r_cnt.r32(), r_ptr.r32());
+            ra.jb(rm_next);
+        }
+
+        if (r_ch.id() == x86::rax.id()) {
+            ra.add(x86::rax, r_base);
+        } else {
+            ra.lea(x86::rax, x86::qword_ptr(r_base, r_ch));
+        }
+        emit_restore();
+        ra.ret();
+
+        ra.bind(not_found);
+        emit_zero32(x86::eax);
+        emit_restore();
+        ra.ret();
+    }
+
     vector<uint8_t> emit_peb_export_resolver(asmjit::JitRuntime& rt, uint32_t seal_hash_basis, uint32_t seal_hash_prime,
                                              uint8_t seal_hash_rot, uint32_t h_k32, uint32_t h_kb, uint32_t h_nt,
                                              uint32_t h_ws2) {
         asmjit::CodeHolder rch;
         rch.init(rt.environment());
         asmjit::x86::Assembler ra(&rch);
-        asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
-        peb_m.setSegment(x86::gs);
-        ra.mov(x86::rax, peb_m);
-        ra.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18));
-        ra.lea(x86::r8, x86::qword_ptr(x86::rax, 0x20));
-        ra.mov(x86::rax, x86::qword_ptr(x86::r8));
-        asmjit::Label rm_lp = ra.newLabel(), rm_hl = ra.newLabel(), rm_lc = ra.newLabel();
-        asmjit::Label rm_next = ra.newLabel(), rm_match = ra.newLabel(), not_found = ra.newLabel();
-        asmjit::Label loop_n = ra.newLabel(), hash_l = ra.newLabel(), hash_done = ra.newLabel();
-        ra.push(x86::rbx);
-        ra.push(x86::rsi);
-        ra.push(x86::r12);
-        ra.mov(x86::r12d, x86::ecx);
-        ra.mov(x86::rbx, x86::rax);
-        ra.bind(rm_lp);
-        ra.cmp(x86::rbx, x86::r8);
-        ra.je(not_found);
-        ra.movzx(x86::ecx, x86::word_ptr(x86::rbx, 0x48));
-        ra.shr(x86::ecx, 1);
-        ra.test(x86::ecx, x86::ecx);
-        ra.jz(rm_next);
-        ra.mov(x86::r10, x86::qword_ptr(x86::rbx, 0x50));
-        ra.test(x86::r10, x86::r10);
-        ra.jz(rm_next);
-        ra.mov(x86::eax, (int32_t)seal_hash_basis);
-        ra.bind(rm_hl);
-        ra.movzx(x86::esi, x86::word_ptr(x86::r10));
-        ra.cmp(x86::esi, 'A');
-        ra.jb(rm_lc);
-        ra.cmp(x86::esi, 'Z');
-        ra.ja(rm_lc);
-        ra.or_(x86::esi, 0x20);
-        ra.bind(rm_lc);
-        ra.xor_(x86::eax, x86::esi);
-        ra.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime);
-        ra.rol(x86::eax, seal_hash_rot);
-        ra.add(x86::r10, 2);
-        ra.dec(x86::ecx);
-        ra.jnz(rm_hl);
-        ra.cmp(x86::eax, (int32_t)h_k32);
-        ra.je(rm_match);
-        ra.cmp(x86::eax, (int32_t)h_kb);
-        ra.je(rm_match);
-        ra.cmp(x86::eax, (int32_t)h_nt);
-        ra.je(rm_match);
-        if (h_ws2 != 0u) {
-            ra.cmp(x86::eax, (int32_t)h_ws2);
-            ra.je(rm_match);
-        }
-        ra.bind(rm_next);
-        ra.mov(x86::rbx, x86::qword_ptr(x86::rbx));
-        ra.jmp(rm_lp);
-        ra.bind(rm_match);
-        ra.mov(x86::r9, x86::qword_ptr(x86::rbx, 0x20));
-        ra.test(x86::r9, x86::r9);
-        ra.jz(rm_next);
-        ra.mov(x86::edx, x86::dword_ptr(x86::r9, 0x3C));
-        ra.add(x86::rdx, x86::r9);
-        ra.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88));
-        ra.test(x86::edx, x86::edx);
-        ra.jz(rm_next);
-        ra.add(x86::rdx, x86::r9);
-        ra.mov(x86::ecx, x86::dword_ptr(x86::rdx, 0x18));
-        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20));
-        ra.add(x86::r10, x86::r9);
-        ra.bind(loop_n);
-        ra.test(x86::ecx, x86::ecx);
-        ra.jz(rm_next);
-        ra.dec(x86::ecx);
-        ra.mov(x86::r11d, x86::dword_ptr(x86::r10, x86::rcx, 2));
-        ra.add(x86::r11, x86::r9);
-        ra.mov(x86::eax, (int32_t)seal_hash_basis);
-        ra.bind(hash_l);
-        ra.movzx(x86::esi, x86::byte_ptr(x86::r11));
-        ra.test(x86::esi, x86::esi);
-        ra.jz(hash_done);
-        ra.xor_(x86::eax, x86::esi);
-        ra.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime);
-        ra.rol(x86::eax, seal_hash_rot);
-        ra.inc(x86::r11);
-        ra.jmp(hash_l);
-        ra.bind(hash_done);
-        ra.cmp(x86::eax, x86::r12d);
-        ra.jne(loop_n);
-        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x24));
-        ra.add(x86::r10, x86::r9);
-        ra.movzx(x86::ecx, x86::word_ptr(x86::r10, x86::rcx, 1));
-        ra.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C));
-        ra.add(x86::r10, x86::r9);
-        ra.mov(x86::eax, x86::dword_ptr(x86::r10, x86::rcx, 2));
-        ra.test(x86::eax, x86::eax);
-        ra.jz(rm_next);
-        // Skip forwarded exports (RVA inside DataDirectory[EXPORT]) so mixed core APIs resolve directly.
-        ra.mov(x86::r11d, x86::dword_ptr(x86::r9, 0x3C));
-        ra.add(x86::r11, x86::r9);
-        ra.mov(x86::esi, x86::dword_ptr(x86::r11, 0x88));
-        ra.mov(x86::r11d, x86::dword_ptr(x86::r11, 0x8C));
-        ra.mov(x86::ecx, x86::eax);
-        ra.sub(x86::ecx, x86::esi);
-        ra.cmp(x86::ecx, x86::r11d);
-        ra.jb(rm_next);
-        ra.add(x86::rax, x86::r9);
-        ra.pop(x86::r12);
-        ra.pop(x86::rsi);
-        ra.pop(x86::rbx);
-        ra.ret();
-        ra.bind(not_found);
-        ra.pop(x86::r12);
-        ra.pop(x86::rsi);
-        ra.pop(x86::rbx);
-        ra.xor_(x86::eax, x86::eax);
-        ra.ret();
+        emit_peb_resolver_asm(ra, seal_hash_basis, seal_hash_prime, seal_hash_rot, h_k32, h_kb, h_nt, h_ws2, true);
         const uint8_t* rb = rch.textSection()->buffer().data();
         const size_t rsz = rch.textSection()->buffer().size();
         return vector<uint8_t>(rb, rb + rsz);

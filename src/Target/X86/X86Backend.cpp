@@ -18,6 +18,7 @@
 #include "ent8/Core/Ent8Engine.hpp"
 #include "ent8/Core/OEPVM.hpp"
 #include "ent8/Support/Ent8Macros.hpp"
+#include "ent8/Support/PDBParser.hpp"
 #include <Zydis/Zydis.h>
 #include <algorithm>
 #include <array>
@@ -258,6 +259,31 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
             xf.skip = true;
     }
 
+    // Preserve MinGW/GCC x86-32 DWARF exception unwinding: if .eh_frame contains personality/LSDA
+    // CIEs, keep FDE-covered routines in original .text (still protected on disk by .text encryption).
+    {
+        vector<PdbReader::EhFrameFde> eh_fdes;
+        bool has_dwarf_eh = false;
+        if (PdbReader::parse_eh_frame(pe, eh_fdes, has_dwarf_eh) && has_dwarf_eh) {
+            uint32_t eh_kept = 0u;
+            for (auto& xf : xfuncs) {
+                if (xf.skip)
+                    continue;
+                const uint32_t xf_end = xf.orig_rva + xf.size;
+                auto it = lower_bound(eh_fdes.begin(), eh_fdes.end(), xf.orig_rva,
+                                      [](const PdbReader::EhFrameFde& f, uint32_t r) { return f.end_rva <= r; });
+                if (it != eh_fdes.end() && it->begin_rva < xf_end) {
+                    xf.skip = true;
+                    ++eh_kept;
+                }
+            }
+            if (eh_kept > 0u) {
+                dbg_log("[dbg] x86 DWARF EH detected (%zu FDEs): kept %u functions in place to preserve unwinding\n",
+                        eh_fdes.size(), eh_kept);
+            }
+        }
+    }
+
     // 3. Apply x86-32 obfuscation passes (multi-block threaded VM, mutation, opaque predicates, lazy/key-chained pack).
     Ent8FastRng rng{};
     uint32_t moved_hl_count = 0;
@@ -358,7 +384,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     }
     uint32_t x86_rt_off = PE_NDATA_TABLES_OFFSET;
     uint32_t x86_rt_key_rva = 0u, x86_rt_share_rva = 0u, x86_nt_prot_rva = 0u, x86_bad_delta_rva = 0u;
-    uint32_t x86_call_lock_rva = 0u, x86_pool_rva = 0u, x86_pool_cnt = 0u;
+    uint32_t x86_call_lock_rva = 0u, x86_tls_ep_rva = 0u, x86_pool_rva = 0u, x86_pool_cnt = 0u;
     uint32_t x86_call_ctx_rva = 0u, x86_call_ctx_cnt = 0u;
     uint32_t x86_lazy_state_rva = 0u, x86_lazy_dst_rva = 0u, x86_lazy_desc_rva = 0u;
     uint32_t x86_ephem_tbl_rva = 0u, x86_ephem_cnt_cap = 0u;
@@ -379,6 +405,8 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         x86_rt_off += 4u;
         x86_call_lock_rva = ndata_rva + x86_rt_off;
         x86_rt_off += 4u;
+        x86_tls_ep_rva = ndata_rva + x86_rt_off;
+        x86_rt_off += 4u;
         x86_pool_rva = ndata_rva + x86_rt_off;
         x86_pool_cnt = kMvmPoolCnt;
         x86_rt_off += kMvmPoolSz;
@@ -386,7 +414,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         x86_call_ctx_cnt = kMvmCallCtxCnt;
         x86_rt_off += kMvmCallCtxSz;
         // Fill runtime pool/call_ctx with PRNG decoys on disk (zeroed inside init_go after integrity check).
-        memset(buf + x86_rt_key_rva, 0, 20u);
+        memset(buf + x86_rt_key_rva, 0, 24u);
         fill_prng_decoy(buf + x86_pool_rva, kMvmPoolSz + kMvmCallCtxSz);
         x86_mvm_on = true;
     }
@@ -1453,22 +1481,33 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     const bool x86_code_enc_on = (!config_.no_pack && pe->subsystem() != IMAGE_SUBSYSTEM_NATIVE &&
                                   x86_funcs_end_off >= 32u && !x86_use_lazy_enc);
     bool x86_has_tls_cb = false;
+    uint32_t x86_tls_cb_arr_rva = 0u;
+    uint32_t x86_tls_cb0_rva = 0u;
+    uint32_t x86_tls_thunk_rva = 0u;
     if (pe->num_data_dirs() > IMAGE_DIRECTORY_ENTRY_TLS) {
         const auto tls_dd = pe->data_dir(IMAGE_DIRECTORY_ENTRY_TLS);
         if (tls_dd.VirtualAddress && static_cast<uint64_t>(tls_dd.VirtualAddress) + 16u <= buf_sz) {
             uint32_t cb_va = 0u;
             memcpy(&cb_va, buf + tls_dd.VirtualAddress + 12u, 4u);
             if (cb_va >= img_base32 && static_cast<uint64_t>(cb_va - img_base32) + 4u <= buf_sz) {
+                const uint32_t arr_rva = cb_va - img_base32;
                 uint32_t cb0 = 0u;
-                memcpy(&cb0, buf + (cb_va - img_base32), 4u);
-                if (cb0 != 0u)
+                memcpy(&cb0, buf + arr_rva, 4u);
+                if (cb0 > img_base32 && (cb0 - img_base32) < buf_sz) {
                     x86_has_tls_cb = true;
+                    x86_tls_cb_arr_rva = arr_rva;
+                    x86_tls_cb0_rva = cb0 - img_base32;
+                } else if (cb0 != 0u) {
+                    x86_has_tls_cb = true;
+                }
             }
         }
     }
+    const bool x86_wrap_tls = (x86_has_tls_cb && x86_user_ep && x86_tls_cb0_rva != 0u && x86_tls_cb_arr_rva != 0u);
+    const bool x86_tls_safe = (!x86_has_tls_cb || x86_wrap_tls);
     PIMAGE_SECTION_HEADER sec_orig_text = pe->section(".text");
     bool x86_txt_enc_on =
-        (x86_user_ep && !config_.no_pack && !x86_has_tls_cb && sec_orig_text && sec_orig_text != sec_code &&
+        (x86_user_ep && !config_.no_pack && x86_tls_safe && sec_orig_text && sec_orig_text != sec_code &&
          sec_orig_text != sec_keys && sec_orig_text != sec_stub &&
          (sec_orig_text->Characteristics & IMAGE_SCN_MEM_DISCARDABLE) == 0u && sec_orig_text->SizeOfRawData >= 64u &&
          static_cast<uint64_t>(sec_orig_text->VirtualAddress) + sec_orig_text->SizeOfRawData <= buf_sz);
@@ -2870,7 +2909,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     // Encrypt x86_ephem_helper + x86_lazy_fn_stub + lazy thunks on disk (decrypted RX->RW->RX inside init_go).
     uint32_t x86_helper_enc_fnv = 0u, x86_helper_key_obf = 0u, x86_helper_ks_mul = 0u, x86_helper_ks_add = 0u;
     const uint32_t x86_helper_enc_on =
-        (!config_.no_pack && x86_user_ep && !x86_has_tls_cb && x86_helper_enc_len >= 16u) ? 1u : 0u;
+        (!config_.no_pack && x86_user_ep && x86_tls_safe && x86_helper_enc_len >= 16u) ? 1u : 0u;
     if (x86_helper_enc_on) {
         const uint32_t hk = ent8_rand32() | 0x01010101u;
         x86_helper_key_obf = hk ^ x86_dos_hash ^ tbl_rt_mask;
@@ -2937,7 +2976,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     uint32_t x86_rd_enc_tbl_rva = 0u, x86_rd_enc_tbl_cnt = 0u;
     uint32_t x86_rd_enc_sec_rva = 0u, x86_rd_enc_sec_vsz = 0u;
     uint32_t x86_rd_enc_key_obf = 0u, x86_rd_enc_ks_mul = 0u, x86_rd_enc_ks_add = 0u;
-    if (x86_user_ep && !config_.no_pack && !x86_has_tls_cb) {
+    if (x86_user_ep && !config_.no_pack && x86_tls_safe) {
         if (auto* rd_es = pe->section(".rdata")) {
             const uint32_t rb = rd_es->VirtualAddress;
             const uint32_t rspan = min(rd_es->Misc.VirtualSize, rd_es->SizeOfRawData);
@@ -3205,7 +3244,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
 
     // 10. Emit pure PIC x86-32 polymorphic entry stub (zero relocations needed!).
     const uint32_t kPreInitCookiePoison = cookie_poison_;
-    const uint32_t x86_stub_off = (4u + (ent8_rand32() % 124u)) * 16u;
+    const uint32_t x86_stub_off = (4u + (ent8_rand32() % 96u)) * 16u;
     const uint32_t stub_rva = sec_stub->VirtualAddress + x86_stub_off;
     for (uint32_t p = 0; p < x86_stub_off;) {
         const uint32_t rem = x86_stub_off - p;
@@ -3228,7 +3267,7 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     const uint32_t x86_gap_len = PE_NDATA_TABLES_OFFSET - PE_NDATA_EXT_SEAL_OFF;
     const uint32_t x86_gap_fnv =
         x86_fnv1a_span(buf + x86_gap_off, x86_gap_len, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_);
-    const uint32_t x86_tbl_chk_off = x86_mvm_on ? (PE_NDATA_TABLES_OFFSET + 16u) : PE_NDATA_TABLES_OFFSET;
+    const uint32_t x86_tbl_chk_off = x86_mvm_on ? (PE_NDATA_TABLES_OFFSET + 24u) : PE_NDATA_TABLES_OFFSET;
     const uint32_t x86_tbl_chk_len = (x86_nd_limit > x86_tbl_chk_off) ? (x86_nd_limit - x86_tbl_chk_off) : 0u;
     const uint32_t x86_tbl_chk_fnv = (x86_tbl_chk_len > 0u)
                                          ? x86_fnv1a_span(buf + ndata_rva + x86_tbl_chk_off, x86_tbl_chk_len,
@@ -3416,17 +3455,64 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     asmjit::x86::Assembler a(&ch);
     namespace x = asmjit::x86;
 
-    // Save caller flags and registers; slot [esp+28]=orig_eax, reserve 4 bytes for OEP return target.
-    a.push(0);
-    a.pushfd();
-    a.pushad();
+    // Polymorphic x86-32 entry prologue (optional TLS pre-OEP thunk shares common_body via stack mode word).
+    auto emit_x86_stub_prologue = [&]() {
+        const uint32_t noise = ent8_rand32() % 4u;
+        if (noise == 1u) {
+            a.embed("\x66\x90", 2);
+        } else if (noise == 2u) {
+            a.xchg(x::eax, x::eax);
+        } else if (noise == 3u) {
+            a.lea(x::ecx, x::dword_ptr(x::ecx, 0));
+        }
+        const uint32_t slot_mode = ent8_rand32() % 3u;
+        if (slot_mode == 0u) {
+            a.push(0);
+        } else if (slot_mode == 1u) {
+            a.sub(x::esp, 4);
+            a.mov(x::dword_ptr(x::esp), 0);
+        } else {
+            a.push(x::eax);
+            a.mov(x::dword_ptr(x::esp), 0);
+        }
+        a.pushfd();
+        a.pushad();
+    };
+    const int32_t x86_ret_slot = x86_wrap_tls ? 40 : 36;
+    emit_x86_stub_prologue();
+    if (x86_wrap_tls) {
+        asmjit::Label x86_common_body = a.newLabel();
+        a.push(0); // mode = 0 (entry point path)
+        a.jmp(x86_common_body);
+        x86_tls_thunk_rva = stub_rva + static_cast<uint32_t>(ch.textSection()->buffer().size());
+        emit_x86_stub_prologue();
+        a.push(1); // mode = 1 (TLS pre-OEP callback -> return to cb0_rva)
+        a.bind(x86_common_body);
+    }
 
     asmjit::Label pic_l = a.newLabel();
     a.call(pic_l);
-    a.bind(pic_l);
     const uint32_t pic_off = (uint32_t)ch.textSection()->buffer().size();
+    const uint32_t pic_base = stub_rva + pic_off;
+    if ((ent8_rand32() & 1u) != 0u) {
+        const uint32_t jn = 1u + (ent8_rand32() % 6u);
+        uint8_t jb[6]{};
+        for (uint32_t ji = 0; ji < jn; ++ji)
+            jb[ji] = static_cast<uint8_t>(0x10u + (ent8_rand32() % 0xE0u));
+        a.embed(jb, jn);
+    }
+    a.bind(pic_l);
     a.pop(x::ebp);
-    a.sub(x::ebp, (int32_t)(stub_rva + pic_off)); // ebp = runtime image_base
+    const uint32_t sub_mode = ent8_rand32() % 3u;
+    if (sub_mode == 0u) {
+        a.sub(x::ebp, static_cast<int32_t>(pic_base));
+    } else if (sub_mode == 1u) {
+        a.lea(x::ebp, x::dword_ptr(x::ebp, -static_cast<int32_t>(pic_base)));
+    } else {
+        const uint32_t split = 0x1000u + (ent8_rand32() & 0x7FF0u);
+        a.sub(x::ebp, static_cast<int32_t>(pic_base + split));
+        a.add(x::ebp, static_cast<int32_t>(split));
+    } // ebp = runtime image_base
 
     asmjit::Label nt_find_lbl = a.newLabel();
     asmjit::Label x86_run_oep_lbl = a.newLabel();
@@ -3870,7 +3956,11 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         a.call(x86_run_oep_lbl);
         a.add(x::esp, 4);
         a.pop(x::ebp);
-        a.mov(x::dword_ptr(x::esp, 36), x::eax);
+        a.mov(x::dword_ptr(x::esp, x86_ret_slot), x::eax);
+        if (x86_wrap_tls && x86_tls_ep_rva != 0u) {
+            a.xor_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_rt_key_rva)));
+            a.mov(x::dword_ptr(x::ebp, static_cast<int32_t>(x86_tls_ep_rva)), x::eax);
+        }
     }
 
     // Reusable strict zero-RWX RX->RW->RX ARX stream decrypt + optional HIGHLOW reloc apply.
@@ -4883,18 +4973,36 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
 
     if (x86_mvm_on) {
         asmjit::Label need_oep = a.newLabel();
-        // [esp+36] is 0 on init_skip (re-entry) and orig_ep_va when init_go already ran OEP VM.
-        a.cmp(x::dword_ptr(x::esp, 36), 0);
+        // [esp+x86_ret_slot] is 0 on init_skip (re-entry) and orig_ep_va when init_go already ran OEP VM.
+        a.cmp(x::dword_ptr(x::esp, x86_ret_slot), 0);
         a.je(need_oep);
         a.jmp(x86_oep_done_lbl);
         a.bind(need_oep);
-        a.push(x::ebp);
-        a.push(x86_is_dll ? 0 : 2);
-        a.call(x86_run_oep_lbl);
-        a.add(x::esp, 4);
-        a.pop(x::ebp);
-        a.mov(x::dword_ptr(x::esp, 36), x::eax);
+        if (x86_wrap_tls && x86_tls_ep_rva != 0u) {
+            // TLS init_go already verified ciphertext windows/prologue and cached orig_ep_va ^ rt_vm_key.
+            a.mov(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_tls_ep_rva)));
+            a.xor_(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(x86_rt_key_rva)));
+        } else {
+            a.push(x::ebp);
+            a.push(x86_is_dll ? 0 : 2);
+            a.call(x86_run_oep_lbl);
+            a.add(x::esp, 4);
+            a.pop(x::ebp);
+        }
+        a.mov(x::dword_ptr(x::esp, x86_ret_slot), x::eax);
         a.bind(x86_oep_done_lbl);
+        if (x86_wrap_tls) {
+            asmjit::Label x86_ep_mode = a.newLabel();
+            a.pop(x::ecx);
+            a.test(x::ecx, x::ecx);
+            a.jz(x86_ep_mode);
+            a.mov(x::eax,
+                  x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ + offsetof(Ent8SealHeader, session_salt))));
+            a.xor_(x::eax, static_cast<int32_t>(x86_tls_cb0_rva ^ hdr.session_salt));
+            a.add(x::eax, x::ebp);
+            a.mov(x::dword_ptr(x::esp, 36), x::eax);
+            a.bind(x86_ep_mode);
+        }
         a.popad();
         a.popfd();
         a.ret();
@@ -5238,7 +5346,19 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
         if (x86_mvm_on) {
             a.ret();
         } else {
-            a.mov(x::dword_ptr(x::esp, 36), x::eax);
+            a.mov(x::dword_ptr(x::esp, x86_ret_slot), x::eax);
+            if (x86_wrap_tls) {
+                asmjit::Label x86_ep_mode2 = a.newLabel();
+                a.pop(x::ecx);
+                a.test(x::ecx, x::ecx);
+                a.jz(x86_ep_mode2);
+                a.mov(x::eax, x::dword_ptr(x::ebp, static_cast<int32_t>(ndata_seal_rva_ +
+                                                                        offsetof(Ent8SealHeader, session_salt))));
+                a.xor_(x::eax, static_cast<int32_t>(x86_tls_cb0_rva ^ hdr.session_salt));
+                a.add(x::eax, x::ebp);
+                a.mov(x::dword_ptr(x::esp, 36), x::eax);
+                a.bind(x86_ep_mode2);
+            }
             a.popad();
             a.popfd();
             a.ret();
@@ -5392,6 +5512,10 @@ void Ent8Engine::run_x86(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER s
     if ((uint64_t)x86_stub_off + sb.size() > 8192u || (uint64_t)stub_rva + sb.size() > buf_sz)
         throw runtime_error("x86: entry stub exceeded 8192 bytes");
     memcpy(buf + stub_rva, sb.data(), sb.size());
+    if (x86_wrap_tls && x86_tls_thunk_rva != 0u && static_cast<uint64_t>(x86_tls_cb_arr_rva) + 4u <= buf_sz) {
+        const uint32_t patched_cb0 = img_base32 + x86_tls_thunk_rva;
+        memcpy(buf + x86_tls_cb_arr_rva, &patched_cb0, 4u);
+    }
     {
         const uint32_t stub_end = x86_stub_off + static_cast<uint32_t>(sb.size());
         const uint32_t sg_rva = sec_stub->VirtualAddress + stub_end;

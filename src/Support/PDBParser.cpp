@@ -17,9 +17,7 @@
 
 #include "ent8/Support/PDBParser.hpp"
 #include "ent8/BinaryFormat/WinDefs.hpp"
-#ifndef _WIN32
 #include <fstream>
-#endif
 #include <filesystem>
 #include <algorithm>
 #include <stdexcept>
@@ -407,6 +405,337 @@ static size_t discover_pdbless_leaf_functions(PeFile* pe, vector<PdbReader::Func
     return added;
 }
 
+static bool read_uleb128(const uint8_t* p, size_t n, size_t& pos, uint64_t& out) {
+    out = 0;
+    unsigned shift = 0;
+    while (pos < n && shift < 64u) {
+        const uint8_t b = p[pos++];
+        out |= static_cast<uint64_t>(b & 0x7Fu) << shift;
+        if ((b & 0x80u) == 0u)
+            return true;
+        shift += 7u;
+    }
+    return false;
+}
+
+static bool read_sleb128(const uint8_t* p, size_t n, size_t& pos, int64_t& out) {
+    out = 0;
+    unsigned shift = 0;
+    uint8_t b = 0;
+    while (pos < n && shift < 64u) {
+        b = p[pos++];
+        out |= static_cast<int64_t>(b & 0x7Fu) << shift;
+        shift += 7u;
+        if ((b & 0x80u) == 0u) {
+            if (shift < 64u && (b & 0x40u) != 0u)
+                out |= -((int64_t)1 << shift);
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool decode_eh_ptr(const uint8_t* buf, size_t buf_len, size_t& pos, uint8_t enc, uint32_t field_rva,
+                          uint32_t eh_rva, uint64_t img_base, bool is_x86, uint64_t& out_rva) {
+    if (enc == 0xFFu || (enc & 0x80u) != 0u)
+        return false;
+    const uint8_t fmt = enc & 0x0Fu;
+    const uint8_t app = enc & 0x70u;
+    int64_t sval = 0;
+    uint64_t uval = 0;
+    bool is_signed = false;
+    switch (fmt) {
+    case 0x00u: // DW_EH_PE_absptr
+        if (is_x86) {
+            if (pos + 4u > buf_len)
+                return false;
+            uint32_t v = 0;
+            memcpy(&v, buf + pos, 4u);
+            pos += 4u;
+            uval = v;
+        } else {
+            if (pos + 8u > buf_len)
+                return false;
+            memcpy(&uval, buf + pos, 8u);
+            pos += 8u;
+        }
+        break;
+    case 0x03u: // udata4
+        if (pos + 4u > buf_len)
+            return false;
+        {
+            uint32_t v = 0;
+            memcpy(&v, buf + pos, 4u);
+            pos += 4u;
+            uval = v;
+        }
+        break;
+    case 0x0Bu: // sdata4
+        if (pos + 4u > buf_len)
+            return false;
+        {
+            int32_t v = 0;
+            memcpy(&v, buf + pos, 4u);
+            pos += 4u;
+            sval = v;
+            is_signed = true;
+        }
+        break;
+    case 0x04u: // udata8
+        if (pos + 8u > buf_len)
+            return false;
+        memcpy(&uval, buf + pos, 8u);
+        pos += 8u;
+        break;
+    case 0x0Cu: // sdata8
+        if (pos + 8u > buf_len)
+            return false;
+        memcpy(&sval, buf + pos, 8u);
+        pos += 8u;
+        is_signed = true;
+        break;
+    default:
+        return false;
+    }
+    if (app == 0x00u) {
+        const uint64_t va = is_signed ? static_cast<uint64_t>(sval) : uval;
+        if (va < img_base)
+            return false;
+        out_rva = va - img_base;
+        return true;
+    }
+    if (app == 0x10u) { // pcrel
+        const int64_t rel = is_signed ? sval : static_cast<int64_t>(uval);
+        const int64_t r = static_cast<int64_t>(field_rva) + rel;
+        if (r < 0)
+            return false;
+        out_rva = static_cast<uint64_t>(r);
+        return true;
+    }
+    if (app == 0x30u) { // datarel (relative to .eh_frame start)
+        const int64_t rel = is_signed ? sval : static_cast<int64_t>(uval);
+        const int64_t r = static_cast<int64_t>(eh_rva) + rel;
+        if (r < 0)
+            return false;
+        out_rva = static_cast<uint64_t>(r);
+        return true;
+    }
+    return false;
+}
+
+static bool decode_eh_range(const uint8_t* buf, size_t buf_len, size_t& pos, uint8_t enc, bool is_x86,
+                            uint64_t& out_len) {
+    const uint8_t fmt = enc & 0x0Fu;
+    if (fmt == 0x00u) {
+        if (is_x86) {
+            if (pos + 4u > buf_len)
+                return false;
+            uint32_t v = 0;
+            memcpy(&v, buf + pos, 4u);
+            pos += 4u;
+            out_len = v;
+            return true;
+        }
+        if (pos + 8u > buf_len)
+            return false;
+        memcpy(&out_len, buf + pos, 8u);
+        pos += 8u;
+        return true;
+    }
+    if (fmt == 0x03u || fmt == 0x0Bu) {
+        if (pos + 4u > buf_len)
+            return false;
+        uint32_t v = 0;
+        memcpy(&v, buf + pos, 4u);
+        pos += 4u;
+        out_len = v;
+        return true;
+    }
+    if (fmt == 0x04u || fmt == 0x0Cu) {
+        if (pos + 8u > buf_len)
+            return false;
+        memcpy(&out_len, buf + pos, 8u);
+        pos += 8u;
+        return true;
+    }
+    return false;
+}
+
+bool PdbReader::parse_eh_frame(PeFile* pe, vector<EhFrameFde>& out_fdes, bool& out_has_dwarf_eh) {
+    out_fdes.clear();
+    out_has_dwarf_eh = false;
+    if (!pe || !pe->buffer())
+        return false;
+    auto* txt = pe->section(".text");
+    if (!txt)
+        return false;
+    const size_t img_sz = pe->buffer()->size();
+    const uint8_t* img = pe->buffer()->data();
+    const uint32_t txt_start = txt->VirtualAddress;
+    const uint64_t txt_end =
+        min<uint64_t>(img_sz, static_cast<uint64_t>(txt_start) + max(txt->Misc.VirtualSize, txt->SizeOfRawData));
+    if (txt_end <= txt_start)
+        return false;
+
+    // Locate .eh_frame (COFF long name "/<off>" via on-disk string table when unstripped, or ".eh_fram" when stripped).
+    const IMAGE_SECTION_HEADER* eh_sec = nullptr;
+    auto* sh = pe->first_section();
+    const uint16_t nsec = pe->section_count();
+    vector<char> strtab;
+    bool loaded_strtab = false;
+    auto load_coff_strtab = [&]() {
+        if (loaded_strtab)
+            return;
+        loaded_strtab = true;
+        if (pe->path().empty())
+            return;
+        ifstream fin(ent8_path_from_utf8(pe->path()), ios::binary);
+        if (!fin)
+            return;
+        IMAGE_DOS_HEADER dos{};
+        if (!fin.read(reinterpret_cast<char*>(&dos), sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE)
+            return;
+        fin.seekg(dos.e_lfanew + sizeof(DWORD), ios::beg);
+        IMAGE_FILE_HEADER fh{};
+        if (!fin.read(reinterpret_cast<char*>(&fh), sizeof(fh)))
+            return;
+        if (fh.PointerToSymbolTable == 0u || fh.NumberOfSymbols == 0u)
+            return;
+        const uint64_t st_off =
+            static_cast<uint64_t>(fh.PointerToSymbolTable) + static_cast<uint64_t>(fh.NumberOfSymbols) * 18ULL;
+        fin.seekg(static_cast<streamoff>(st_off), ios::beg);
+        uint32_t st_sz = 0u;
+        if (!fin.read(reinterpret_cast<char*>(&st_sz), 4u) || st_sz < 4u || st_sz > 16u * 1024u * 1024u)
+            return;
+        strtab.resize(st_sz, '\0');
+        if (st_sz > 4u)
+            fin.read(strtab.data() + 4u, static_cast<streamsize>(st_sz - 4u));
+    };
+
+    for (uint16_t i = 0; i < nsec; ++i) {
+        const char* rn = reinterpret_cast<const char*>(sh[i].Name);
+        if (strncmp(rn, ".eh_fram", 8) == 0) {
+            eh_sec = &sh[i];
+            break;
+        }
+        if (rn[0] == '/' && rn[1] >= '0' && rn[1] <= '9') {
+            load_coff_strtab();
+            uint32_t off = 0u;
+            for (int k = 1; k < 8 && rn[k] >= '0' && rn[k] <= '9'; ++k)
+                off = off * 10u + static_cast<uint32_t>(rn[k] - '0');
+            if (off >= 4u && off < strtab.size()) {
+                const char* long_nm = strtab.data() + off;
+                const size_t max_l = strtab.size() - off;
+                if (strnlen(long_nm, max_l) >= 8u && strncmp(long_nm, ".eh_fram", 8) == 0) {
+                    eh_sec = &sh[i];
+                    break;
+                }
+            }
+        }
+    }
+    if (!eh_sec)
+        return false;
+    const uint32_t eh_rva = eh_sec->VirtualAddress;
+    const uint32_t eh_vsz = min(eh_sec->Misc.VirtualSize, eh_sec->SizeOfRawData);
+    if (eh_vsz < 12u || static_cast<uint64_t>(eh_rva) + eh_vsz > img_sz)
+        return false;
+
+    const bool is_x86 = pe->is_x86();
+    const uint64_t img_base = pe->image_base();
+    const uint8_t* buf = img + eh_rva;
+
+    struct CieInfo {
+        uint8_t fde_enc = 0x00u;
+        bool has_personality = false;
+        bool has_lsda = false;
+    };
+
+    unordered_map<uint32_t, CieInfo> cies;
+
+    uint32_t pos = 0u;
+    while (pos + 4u <= eh_vsz) {
+        uint32_t rec_len = 0u;
+        memcpy(&rec_len, buf + pos, 4u);
+        if (rec_len == 0u || rec_len == 0xFFFFFFFFu)
+            break;
+        if (static_cast<uint64_t>(pos) + 4u + rec_len > eh_vsz || rec_len < 4u)
+            break;
+        const uint32_t rec_end = pos + 4u + rec_len;
+        uint32_t cid = 0u;
+        memcpy(&cid, buf + pos + 4u, 4u);
+        if (cid == 0u) {
+            CieInfo ci{};
+            size_t bp = pos + 8u;
+            if (bp < rec_end) {
+                const uint8_t ver = buf[bp++];
+                const size_t aug_start = bp;
+                while (bp < rec_end && buf[bp] != 0u)
+                    ++bp;
+                if (bp < rec_end) {
+                    const string aug(reinterpret_cast<const char*>(buf + aug_start), bp - aug_start);
+                    ++bp; // NUL
+                    uint64_t tmp_u = 0;
+                    int64_t tmp_s = 0;
+                    if (read_uleb128(buf, rec_end, bp, tmp_u) && read_sleb128(buf, rec_end, bp, tmp_s)) {
+                        if (ver >= 3u)
+                            read_uleb128(buf, rec_end, bp, tmp_u);
+                        else if (bp < rec_end)
+                            ++bp;
+                        if (!aug.empty() && aug[0] == 'z') {
+                            uint64_t aug_len = 0;
+                            if (read_uleb128(buf, rec_end, bp, aug_len) && bp + aug_len <= rec_end) {
+                                size_t ap = bp;
+                                const size_t aend = bp + static_cast<size_t>(aug_len);
+                                for (size_t ai = 1; ai < aug.size() && ap < aend; ++ai) {
+                                    if (aug[ai] == 'L') {
+                                        ci.has_lsda = true;
+                                        ++ap;
+                                    } else if (aug[ai] == 'R') {
+                                        ci.fde_enc = buf[ap++];
+                                    } else if (aug[ai] == 'P') {
+                                        ci.has_personality = true;
+                                        const uint8_t penc = buf[ap++];
+                                        uint64_t dummy = 0;
+                                        if (!decode_eh_range(buf, aend, ap, penc, is_x86, dummy))
+                                            break;
+                                    }
+                                }
+                            }
+                        }
+                        if (ci.has_personality || ci.has_lsda)
+                            out_has_dwarf_eh = true;
+                        cies[pos] = ci;
+                    }
+                }
+            }
+        } else {
+            const uint32_t id_pos = pos + 4u;
+            if (cid <= id_pos) {
+                auto cit = cies.find(id_pos - cid);
+                if (cit != cies.end()) {
+                    const CieInfo& ci = cit->second;
+                    size_t bp = pos + 8u;
+                    const uint32_t f_rva = eh_rva + static_cast<uint32_t>(bp);
+                    uint64_t pc_beg = 0, pc_len = 0;
+                    if (decode_eh_ptr(buf, rec_end, bp, ci.fde_enc, f_rva, eh_rva, img_base, is_x86, pc_beg) &&
+                        decode_eh_range(buf, rec_end, bp, ci.fde_enc, is_x86, pc_len) && pc_len > 0u &&
+                        pc_beg >= txt_start && pc_beg + pc_len <= txt_end) {
+                        out_fdes.push_back({static_cast<uint32_t>(pc_beg), static_cast<uint32_t>(pc_beg + pc_len),
+                                            ci.has_lsda, ci.has_personality});
+                    }
+                }
+            }
+        }
+        pos = rec_end;
+    }
+    sort(out_fdes.begin(), out_fdes.end(), [](const EhFrameFde& a, const EhFrameFde& b) {
+        if (a.begin_rva != b.begin_rva)
+            return a.begin_rva < b.begin_rva;
+        return a.end_rva > b.end_rva;
+    });
+    return !out_fdes.empty();
+}
+
 static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
     vector<PdbReader::FuncInfo> functions;
     auto* txt = pe->section(".text");
@@ -433,6 +762,23 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
     };
 
     add_seed(pe->entry_rva(), true);
+
+    // Seed exact function boundaries from MinGW/GCC .eh_frame (or stripped .eh_fram) FDEs.
+    vector<PdbReader::EhFrameFde> eh_fdes;
+    bool has_dwarf_eh = false;
+    unordered_map<uint32_t, uint32_t> eh_exact_ends;
+    if (PdbReader::parse_eh_frame(pe, eh_fdes, has_dwarf_eh)) {
+        for (const auto& fde : eh_fdes) {
+            if (fde.begin_rva >= txt_start && fde.end_rva > fde.begin_rva && fde.end_rva <= txt_start + txt_len) {
+                const uint32_t s = fde.begin_rva - txt_start;
+                const uint32_t e = fde.end_rva - txt_start;
+                starts.insert(s);
+                strong_starts.insert(s);
+                eh_exact_ends[s] = e;
+            }
+        }
+    }
+
     const auto exp_dir = pe->data_dir(IMAGE_DIRECTORY_ENTRY_EXPORT);
     if (exp_dir.VirtualAddress && exp_dir.Size >= sizeof(IMAGE_EXPORT_DIRECTORY) &&
         (uint64_t)exp_dir.VirtualAddress + sizeof(IMAGE_EXPORT_DIRECTORY) <= img_size) {
@@ -481,6 +827,22 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
             starts.insert(off);
             if (pad_bnd || off == 0u)
                 strong_starts.insert(off);
+        } else if (code[off] == 0x55u &&
+                   ((code[off + 1u] == 0x57u && code[off + 2u] == 0x56u && code[off + 3u] == 0x53u) ||
+                    (code[off + 1u] == 0x56u && code[off + 2u] == 0x53u) || (code[off + 1u] == 0x53u) ||
+                    (code[off + 1u] == 0x57u))) {
+            // GCC x86-32 callee-saved register-push prologue without `mov ebp, esp`.
+            if (pad_bnd || off == 0u) {
+                starts.insert(off);
+                strong_starts.insert(off);
+            }
+        } else if (off + 7u <= txt_len && code[off] == 0x8Du && code[off + 1u] == 0x4Cu && code[off + 2u] == 0x24u &&
+                   code[off + 3u] == 0x04u && code[off + 4u] == 0x83u && code[off + 5u] == 0xE4u &&
+                   code[off + 6u] == 0xF0u) {
+            // GCC x86-32 stack-aligning main() prologue: `lea ecx, [esp+4]; and esp, -16`.
+            starts.insert(off);
+            if (pad_bnd || off == 0u)
+                strong_starts.insert(off);
         } else if (pad_bnd || (aligned && prev == 0xC3u)) {
             if (code[off] == 0x83u && code[off + 1u] == 0xECu && code[off + 2u] > 0u && code[off + 2u] <= 0x7Fu &&
                 (code[off + 2u] & 3u) == 0u) {
@@ -514,11 +876,17 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
 
     unordered_map<uint32_t, uint32_t> decoded_ends;
+    for (const auto& kv : eh_exact_ends) {
+        if (kv.second > kv.first + 4u)
+            decoded_ends[kv.first] = kv.second;
+    }
     unordered_set<uint32_t> visited(starts.begin(), starts.end());
     vector<uint32_t> worklist(starts.begin(), starts.end());
     size_t wi = 0;
     while (wi < worklist.size() && starts.size() < 32768u) {
         const uint32_t start = worklist[wi++];
+        if (eh_exact_ends.count(start) != 0u)
+            continue;
         uint32_t cur = start;
         uint32_t max_br = start;
         bool clean_end = false;
@@ -617,10 +985,12 @@ static vector<PdbReader::FuncInfo> enumerate_x86_pdbless(PeFile* pe) {
         if (end <= start + 4u)
             continue;
         bool split_by_strong = false;
-        for (size_t j = i + 1u; j < confirmed.size() && confirmed[j] < end; ++j) {
-            if (strong_starts.count(confirmed[j]) != 0u) {
-                split_by_strong = true;
-                break;
+        if (eh_exact_ends.count(start) == 0u) {
+            for (size_t j = i + 1u; j < confirmed.size() && confirmed[j] < end; ++j) {
+                if (strong_starts.count(confirmed[j]) != 0u) {
+                    split_by_strong = true;
+                    break;
+                }
             }
         }
         if (split_by_strong)
@@ -884,6 +1254,79 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
                       min<uint64_t>(max(txt->Misc.VirtualSize, txt->SizeOfRawData), img_sz - txt->VirtualAddress))
                 : 0u;
         const uint8_t* txt_ptr = (txt && txt_limit > 0) ? (pe_->buffer()->data() + txt->VirtualAddress) : nullptr;
+        auto measure_unsized_fn = [&](uint32_t start, uint32_t max_end) -> uint32_t {
+            if (!txt_ptr || max_end <= start)
+                return 0u;
+            uint32_t win_sz = min<uint32_t>(max_end - start, 65536u);
+            ZydisDecoder dec{};
+            const bool init_ok =
+                pe_->is_x86() ? ZYAN_SUCCESS(ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LEGACY_32, ZYDIS_STACK_WIDTH_32))
+                              : ZYAN_SUCCESS(ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64));
+            if (init_ok) {
+                ZydisDecodedInstruction ins{};
+                ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+                uint32_t cur = start;
+                uint32_t max_br = start;
+                uint32_t last_term_end = 0u;
+                while (cur < start + win_sz) {
+                    if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&dec, txt_ptr + cur, (start + win_sz) - cur, &ins, ops))) {
+                        break;
+                    }
+                    if (ins.mnemonic == ZYDIS_MNEMONIC_INT3) {
+                        if (last_term_end > start)
+                            return last_term_end - start;
+                        if (cur > start)
+                            return cur - start;
+                        break;
+                    }
+                    if ((ins.mnemonic == ZYDIS_MNEMONIC_JMP || ins.meta.category == ZYDIS_CATEGORY_COND_BR) &&
+                        ins.operand_count >= 1 && ops[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
+                        ops[0].imm.is_relative) {
+                        const int64_t bt = static_cast<int64_t>(cur) + ins.length + ops[0].imm.value.s;
+                        if (bt >= static_cast<int64_t>(start) && bt < static_cast<int64_t>(start + win_sz)) {
+                            if (static_cast<uint32_t>(bt) > max_br)
+                                max_br = static_cast<uint32_t>(bt);
+                        }
+                    }
+                    cur += ins.length;
+                    const bool is_term = ins.mnemonic == ZYDIS_MNEMONIC_RET || ins.mnemonic == ZYDIS_MNEMONIC_JMP ||
+                                         ins.mnemonic == ZYDIS_MNEMONIC_UD2 || ins.mnemonic == ZYDIS_MNEMONIC_IRET ||
+                                         ins.mnemonic == ZYDIS_MNEMONIC_IRETD || ins.mnemonic == ZYDIS_MNEMONIC_HLT;
+                    if (is_term && cur > max_br) {
+                        last_term_end = cur;
+                        if (cur < start + win_sz) {
+                            const uint8_t nxt = txt_ptr[cur];
+                            const bool next_is_cc = (nxt == 0xCCu);
+                            const bool next_is_nop_run =
+                                (nxt == 0x90u && cur + 1u < start + win_sz && txt_ptr[cur + 1u] == 0x90u);
+                            bool pad_to_align = false;
+                            if (!next_is_cc && !next_is_nop_run && nxt == 0x90u) {
+                                const uint32_t cur_rva = txt->VirtualAddress + cur;
+                                const uint32_t rem = (16u - (cur_rva & 0xFu)) & 0xFu;
+                                if (rem > 0u && cur + rem <= start + win_sz) {
+                                    pad_to_align = true;
+                                    for (uint32_t k = 0u; k < rem; ++k) {
+                                        if (txt_ptr[cur + k] != 0x90u && txt_ptr[cur + k] != 0xCCu) {
+                                            pad_to_align = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (next_is_cc || next_is_nop_run || pad_to_align)
+                                return last_term_end - start;
+                        } else {
+                            return last_term_end - start;
+                        }
+                    }
+                }
+                if (last_term_end > start)
+                    return last_term_end - start;
+            }
+            while (win_sz > 5u && (txt_ptr[start + win_sz - 1u] == 0xCCu || txt_ptr[start + win_sz - 1u] == 0x90u))
+                --win_sz;
+            return win_sz;
+        };
         for (size_t i = 0; i < functions.size(); ++i) {
             if (functions[i].offset >= txt_limit) {
                 functions[i].code_size = 0;
@@ -892,15 +1335,8 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
             if (functions[i].code_size == 0) {
                 const uint32_t max_end =
                     (i + 1 < functions.size()) ? min(txt_limit, functions[i + 1].offset) : txt_limit;
-                if (max_end > functions[i].offset) {
-                    uint32_t sz = min<uint32_t>(max_end - functions[i].offset, 65536u);
-                    if (txt_ptr && static_cast<uint64_t>(functions[i].offset) + sz <= txt_limit) {
-                        while (sz > 5 && (txt_ptr[functions[i].offset + sz - 1] == 0xCC ||
-                                          txt_ptr[functions[i].offset + sz - 1] == 0x90))
-                            --sz;
-                    }
-                    functions[i].code_size = sz;
-                }
+                if (max_end > functions[i].offset)
+                    functions[i].code_size = measure_unsized_fn(functions[i].offset, max_end);
             } else if (i + 1 < functions.size() &&
                        static_cast<uint64_t>(functions[i].offset) + functions[i].code_size > functions[i + 1].offset) {
                 functions[i].code_size = functions[i + 1].offset - functions[i].offset;

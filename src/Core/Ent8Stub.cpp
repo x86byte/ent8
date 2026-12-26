@@ -1186,10 +1186,10 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
     const uint32_t pre_stub_fnv =
         (stub_entry_off_ > 0u) ? fnv1a_span(buf + sec_stub->VirtualAddress, stub_entry_off_) : 0u;
 
-    const uint32_t kResolverOff = 11520u + ((ent8_rand32() % 25u) * 16u);
+    const uint32_t kResolverOff = 11456u + ((ent8_rand32() % 17u) * 16u);
     const uint32_t kPackMetaOff = 12288u; // dedicated 4 KB data page [12288..16384), masked on disk & wiped post-init
     const uint32_t kPackMetaSpansOff = 256u;
-    const uint32_t kMaxRdataSpans = 448u;
+    const uint32_t kMaxRdataSpans = 480u;
     const uint32_t pack_meta_rva = sec_stub->VirtualAddress + kPackMetaOff;
     const uint32_t pm_mask_salt = ent8_rand32() | 0x01010101u;
     const uint32_t pm_mask_mul = (ent8_rand32() | 1u) | 0x01000001u;
@@ -1252,6 +1252,8 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             resolver_rva_sealed = resolver_rva;
             resolver_sz_sealed = static_cast<uint32_t>(res_limit - resolver_rva);
             resolver_fnv_sealed = fnv1a_span(buf + resolver_rva, resolver_sz_sealed);
+        } else {
+            throw runtime_error("inject_entry_trampoline: no space for PEB export resolver");
         }
     }
 
@@ -1469,110 +1471,12 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
             emit_ngf_fold();
         }
 
-        // Helper inline walker over PEB -> Ldr -> InMemoryOrderModuleList matching ntdll.dll by hash
+        // Polymorphic inline walker over PEB -> Ldr -> InMemoryOrderModuleList matching ntdll.dll by hash
         const uint32_t h_ntdll = keyed_hash_cstr("ntdll.dll");
         asmjit::Label nt_after = a.newLabel();
         a.jmp(nt_after);
         a.bind(nt_find);
-        {
-            asmjit::Label mod_loop = a.newLabel(), mod_hl = a.newLabel(), mod_lc = a.newLabel();
-            asmjit::Label mod_next = a.newLabel(), mod_found = a.newLabel(), mod_nf = a.newLabel();
-            asmjit::Label nl = a.newLabel(), nf = a.newLabel(), hl = a.newLabel(), hd = a.newLabel();
-            a.push(x86::rbx);
-            a.push(x86::r12);
-            a.mov(x86::r12d, x86::ecx);
-            asmjit::x86::Mem peb_nt = x86::qword_ptr(0x60);
-            peb_nt.setSegment(x86::gs);
-            a.mov(x86::rax, peb_nt);
-            a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18)); // Ldr
-            a.lea(x86::rdx, x86::qword_ptr(x86::rax, 0x20)); // &InMemoryOrderModuleList head
-            a.mov(x86::rbx, x86::qword_ptr(x86::rdx));       // first entry
-            a.mov(x86::r11d, 64);
-            a.bind(mod_loop);
-            a.cmp(x86::rbx, x86::rdx);
-            a.je(mod_nf);
-            a.test(x86::r11d, x86::r11d);
-            a.jz(mod_nf);
-            a.dec(x86::r11d);
-            a.movzx(x86::ecx, x86::word_ptr(x86::rbx, 0x48)); // BaseDllName.Length (bytes)
-            a.shr(x86::ecx, 1);
-            a.test(x86::ecx, x86::ecx);
-            a.jz(mod_next);
-            a.mov(x86::r10, x86::qword_ptr(x86::rbx, 0x50)); // BaseDllName.Buffer
-            a.test(x86::r10, x86::r10);
-            a.jz(mod_next);
-            a.mov(x86::eax, (int32_t)seal_hash_basis_);
-            a.bind(mod_hl);
-            a.movzx(x86::esi, x86::word_ptr(x86::r10));
-            a.cmp(x86::esi, 'A');
-            a.jb(mod_lc);
-            a.cmp(x86::esi, 'Z');
-            a.ja(mod_lc);
-            a.or_(x86::esi, 0x20);
-            a.bind(mod_lc);
-            a.xor_(x86::eax, x86::esi);
-            a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
-            a.rol(x86::eax, seal_hash_rot_);
-            a.add(x86::r10, 2);
-            a.dec(x86::ecx);
-            a.jnz(mod_hl);
-            a.cmp(x86::eax, (int32_t)h_ntdll);
-            a.je(mod_found);
-            a.bind(mod_next);
-            a.mov(x86::rbx, x86::qword_ptr(x86::rbx));
-            a.jmp(mod_loop);
-            a.bind(mod_nf);
-            a.pop(x86::r12);
-            a.pop(x86::rbx);
-            a.xor_(x86::eax, x86::eax);
-            a.ret();
-            a.bind(mod_found);
-            a.mov(x86::r8, x86::qword_ptr(x86::rbx, 0x20)); // DllBase
-            a.mov(x86::ecx, x86::r12d);
-            a.pop(x86::r12);
-            a.pop(x86::rbx);
-            a.test(x86::r8, x86::r8);
-            a.jz(nf);
-            a.mov(x86::edx, x86::dword_ptr(x86::r8, 0x3C));
-            a.add(x86::rdx, x86::r8);
-            a.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88));
-            a.test(x86::edx, x86::edx);
-            a.jz(nf);
-            a.add(x86::rdx, x86::r8);
-            a.mov(x86::r9d, x86::dword_ptr(x86::rdx, 0x18));
-            a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20));
-            a.add(x86::r10, x86::r8);
-            a.bind(nl);
-            a.test(x86::r9d, x86::r9d);
-            a.jz(nf);
-            a.dec(x86::r9d);
-            a.mov(x86::r11d, x86::dword_ptr(x86::r10, x86::r9, 2));
-            a.add(x86::r11, x86::r8);
-            a.mov(x86::eax, (int32_t)seal_hash_basis_);
-            a.bind(hl);
-            a.movzx(x86::esi, x86::byte_ptr(x86::r11));
-            a.test(x86::esi, x86::esi);
-            a.jz(hd);
-            a.xor_(x86::eax, x86::esi);
-            a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
-            a.rol(x86::eax, seal_hash_rot_);
-            a.inc(x86::r11);
-            a.jmp(hl);
-            a.bind(hd);
-            a.cmp(x86::eax, x86::ecx);
-            a.jne(nl);
-            a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x24));
-            a.add(x86::r10, x86::r8);
-            a.movzx(x86::r9d, x86::word_ptr(x86::r10, x86::r9, 1));
-            a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C));
-            a.add(x86::r10, x86::r8);
-            a.mov(x86::eax, x86::dword_ptr(x86::r10, x86::r9, 2));
-            a.add(x86::rax, x86::r8);
-            a.ret();
-            a.bind(nf);
-            a.xor_(x86::eax, x86::eax);
-            a.ret();
-        }
+        emit_peb_resolver_asm(a, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_, 0u, 0u, h_ntdll, 0u, false);
         a.bind(nt_after);
     }
 
@@ -4023,14 +3927,37 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         a.xor_(x86::eax, static_cast<int32_t>(cookie_ok));
         a.or_(x86::ebp, x86::eax);
         if (opt->Subsystem != IMAGE_SUBSYSTEM_NATIVE) {
-            asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
+            const uint32_t k_peb = 0x10u + (ent8_rand32() & 0x3Fu);
+            const uint32_t k_bd = 0x11u + (ent8_rand32() & 0x3Fu);
+            const uint32_t k_ngf = 0x19u + (ent8_rand32() & 0x7Fu);
+            const bool swap_r = (ent8_rand32() & 1u) != 0u;
+            const x86::Gp pr = swap_r ? x86::rcx : x86::rax;
+            const x86::Gp pt = swap_r ? x86::rax : x86::rcx;
+            a.mov(pt.r32(), static_cast<int32_t>(0x60u + k_peb));
+            a.sub(pt.r32(), static_cast<int32_t>(k_peb));
+            asmjit::x86::Mem peb_m = x86::qword_ptr(pt);
             peb_m.setSegment(x86::gs);
-            a.mov(x86::rax, peb_m);
-            a.movzx(x86::ecx, x86::byte_ptr(x86::rax, 2));
-            a.or_(x86::ebp, x86::ecx);
-            a.mov(x86::ecx, x86::dword_ptr(x86::rax, 0xBC));
-            a.and_(x86::ecx, 0x70);
-            a.or_(x86::ebp, x86::ecx);
+            a.mov(pr, peb_m);
+            auto emit_bd = [&]() {
+                a.mov(pt.r32(), static_cast<int32_t>(2u + k_bd));
+                a.sub(pt.r32(), static_cast<int32_t>(k_bd));
+                a.movzx(pt.r32(), x86::byte_ptr(pr, pt));
+                a.or_(x86::ebp, pt.r32());
+            };
+            auto emit_ngf = [&]() {
+                a.mov(pt.r32(), static_cast<int32_t>(0xBCu + k_ngf));
+                a.sub(pt.r32(), static_cast<int32_t>(k_ngf));
+                a.mov(pt.r32(), x86::dword_ptr(pr, pt));
+                a.and_(pt.r32(), 0x70);
+                a.or_(x86::ebp, pt.r32());
+            };
+            if (ent8_rand32() & 1u) {
+                emit_ngf();
+                emit_bd();
+            } else {
+                emit_bd();
+                emit_ngf();
+            }
         }
 
         // Unmask vm_code_rva via non-invertible 3-round ARX PRF(win_mix, tail_fnv, key_sh0).
@@ -4304,137 +4231,7 @@ void Ent8Engine::inject_entry_trampoline(PIMAGE_SECTION_HEADER sec_keys, PIMAGE_
         const uint32_t h_nt = keyed_hash_cstr("ntdll.dll");
         const uint32_t h_ws2 = keyed_hash_cstr("ws2_32.dll");
         a.bind(resolver_lbl);
-        a.push(x86::rbx);
-        a.push(x86::r12);
-        a.push(x86::r13);
-        a.push(x86::r14);
-        a.mov(x86::r12d, x86::ecx); // target export hash
-
-        asmjit::x86::Mem peb_m = x86::qword_ptr(0x60);
-        peb_m.setSegment(x86::gs);
-        a.mov(x86::rax, peb_m);
-        a.mov(x86::rax, x86::qword_ptr(x86::rax, 0x18)); // Ldr
-        a.lea(x86::r14, x86::qword_ptr(x86::rax, 0x20)); // &InMemoryOrderModuleList head
-        a.mov(x86::rbx, x86::qword_ptr(x86::r14));       // first entry
-        a.mov(x86::r13d, 64);                            // module cap
-
-        asmjit::Label m_loop = a.newLabel(), m_hl = a.newLabel(), m_lc = a.newLabel();
-        asmjit::Label m_match = a.newLabel(), m_next = a.newLabel(), not_found = a.newLabel();
-        asmjit::Label loop_n = a.newLabel(), hash_l = a.newLabel(), hash_done = a.newLabel();
-
-        a.bind(m_loop);
-        a.cmp(x86::rbx, x86::r14);
-        a.je(not_found);
-        a.test(x86::r13d, x86::r13d);
-        a.jz(not_found);
-        a.dec(x86::r13d);
-
-        a.movzx(x86::ecx, x86::word_ptr(x86::rbx, 0x48)); // BaseDllName.Length (bytes)
-        a.shr(x86::ecx, 1);
-        a.test(x86::ecx, x86::ecx);
-        a.jz(m_next);
-        a.mov(x86::r10, x86::qword_ptr(x86::rbx, 0x50)); // BaseDllName.Buffer
-        a.test(x86::r10, x86::r10);
-        a.jz(m_next);
-        a.mov(x86::eax, (int32_t)seal_hash_basis_);
-        a.bind(m_hl);
-        a.movzx(x86::esi, x86::word_ptr(x86::r10));
-        a.cmp(x86::esi, 'A');
-        a.jb(m_lc);
-        a.cmp(x86::esi, 'Z');
-        a.ja(m_lc);
-        a.or_(x86::esi, 0x20);
-        a.bind(m_lc);
-        a.xor_(x86::eax, x86::esi);
-        a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
-        a.rol(x86::eax, seal_hash_rot_);
-        a.add(x86::r10, 2);
-        a.dec(x86::ecx);
-        a.jnz(m_hl);
-
-        a.cmp(x86::eax, (int32_t)h_k32);
-        a.je(m_match);
-        a.cmp(x86::eax, (int32_t)h_kb);
-        a.je(m_match);
-        a.cmp(x86::eax, (int32_t)h_nt);
-        a.je(m_match);
-        a.cmp(x86::eax, (int32_t)h_ws2);
-        a.je(m_match);
-        a.jmp(m_next);
-
-        a.bind(m_match);
-        a.mov(x86::r8, x86::qword_ptr(x86::rbx, 0x20)); // DllBase
-        a.test(x86::r8, x86::r8);
-        a.jz(m_next);
-        a.mov(x86::edx, x86::dword_ptr(x86::r8, 0x3C));
-        a.add(x86::rdx, x86::r8);
-        a.mov(x86::ecx, x86::dword_ptr(x86::rdx, 0x8C)); // Export directory size
-        a.mov(x86::edx, x86::dword_ptr(x86::rdx, 0x88)); // Export directory RVA
-        a.test(x86::edx, x86::edx);
-        a.jz(m_next);
-        a.push(x86::rdx); // [rsp+8] = exp_rva
-        a.push(x86::rcx); // [rsp+0] = exp_sz
-        a.add(x86::rdx, x86::r8);
-        a.mov(x86::r9d, x86::dword_ptr(x86::rdx, 0x18));
-        a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x20));
-        a.add(x86::r10, x86::r8);
-        a.bind(loop_n);
-        a.test(x86::r9d, x86::r9d);
-        asmjit::Label m_next_pop = a.newLabel();
-        a.jz(m_next_pop);
-        a.dec(x86::r9d);
-        a.mov(x86::r11d, x86::dword_ptr(x86::r10, x86::r9, 2));
-        a.add(x86::r11, x86::r8);
-        a.mov(x86::eax, (int32_t)seal_hash_basis_);
-        a.bind(hash_l);
-        a.movzx(x86::esi, x86::byte_ptr(x86::r11));
-        a.test(x86::esi, x86::esi);
-        a.jz(hash_done);
-        a.xor_(x86::eax, x86::esi);
-        a.imul(x86::eax, x86::eax, (int32_t)seal_hash_prime_);
-        a.rol(x86::eax, seal_hash_rot_);
-        a.inc(x86::r11);
-        a.jmp(hash_l);
-        a.bind(hash_done);
-        a.cmp(x86::eax, x86::r12d);
-        a.jne(loop_n);
-        a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x24));
-        a.add(x86::r10, x86::r8);
-        a.movzx(x86::r9d, x86::word_ptr(x86::r10, x86::r9, 1));
-        a.mov(x86::r10d, x86::dword_ptr(x86::rdx, 0x1C));
-        a.add(x86::r10, x86::r8);
-        a.mov(x86::eax, x86::dword_ptr(x86::r10, x86::r9, 2));
-        // Skip forwarder string RVAs inside [exp_rva, exp_rva + exp_sz)
-        a.mov(x86::r10d, x86::dword_ptr(x86::rsp, 8)); // exp_rva
-        a.mov(x86::r11d, x86::dword_ptr(x86::rsp, 0)); // exp_sz
-        a.add(x86::r11d, x86::r10d);                   // exp_end
-        a.cmp(x86::eax, x86::r10d);
-        asmjit::Label direct_ok = a.newLabel();
-        a.jb(direct_ok);
-        a.cmp(x86::eax, x86::r11d);
-        a.jb(m_next_pop);
-        a.bind(direct_ok);
-        a.add(x86::rsp, 16);
-        a.add(x86::rax, x86::r8);
-        a.pop(x86::r14);
-        a.pop(x86::r13);
-        a.pop(x86::r12);
-        a.pop(x86::rbx);
-        a.ret();
-
-        a.bind(m_next_pop);
-        a.add(x86::rsp, 16);
-        a.bind(m_next);
-        a.mov(x86::rbx, x86::qword_ptr(x86::rbx));
-        a.jmp(m_loop);
-
-        a.bind(not_found);
-        a.pop(x86::r14);
-        a.pop(x86::r13);
-        a.pop(x86::r12);
-        a.pop(x86::rbx);
-        a.xor_(x86::eax, x86::eax);
-        a.ret();
+        emit_peb_resolver_asm(a, seal_hash_basis_, seal_hash_prime_, seal_hash_rot_, h_k32, h_kb, h_nt, h_ws2, true);
     }
 
     const uint32_t gap_end_limit = kResolverOff;

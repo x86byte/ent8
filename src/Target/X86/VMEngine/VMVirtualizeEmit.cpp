@@ -91,32 +91,80 @@ namespace ent8_vm {
         a.mov(x86::qword_ptr(x86::r14, 136), x86::r12);
 
         auto emit_multi_anti_dbg_fold = [&](const x86::Gp& acc32) {
-            asmjit::x86::Mem peb_mem = x86::qword_ptr(0x60);
-            peb_mem.setSegment(x86::gs);
-            a.mov(x86::rdx, peb_mem);
-            // 1. PEB.BeingDebugged
-            a.movzx(x86::ecx, x86::byte_ptr(x86::rdx, 2));
-            a.neg(x86::ecx);
-            a.sbb(x86::ecx, x86::ecx);
-            a.xor_(acc32, x86::ecx);
-            // 2. PEB.NtGlobalFlag (0x70 = heap tail/free/param debug checks)
-            a.mov(x86::ecx, x86::dword_ptr(x86::rdx, 0xBC));
-            a.and_(x86::ecx, 0x70);
-            a.neg(x86::ecx);
-            a.sbb(x86::ecx, x86::ecx);
-            a.xor_(acc32, x86::ecx);
-            // 3. Saved caller RFLAGS.TF + live RFLAGS.TF (0x100 = single-step trap flag)
-            a.mov(x86::ecx, x86::dword_ptr(x86::r14, 128));
-            a.and_(x86::ecx, 0x100);
-            a.neg(x86::ecx);
-            a.sbb(x86::ecx, x86::ecx);
-            a.xor_(acc32, x86::ecx);
-            a.pushfq();
-            a.pop(x86::rcx);
-            a.and_(x86::ecx, 0x100);
-            a.neg(x86::ecx);
-            a.sbb(x86::ecx, x86::ecx);
-            a.xor_(acc32, x86::ecx);
+            const bool swap_sc = (rng() & 1u) != 0u;
+            const x86::Gp p_r = swap_sc ? x86::rcx : x86::rdx;
+            const x86::Gp t_r = swap_sc ? x86::rdx : x86::rcx;
+            const x86::Gp t32 = t_r.r32();
+            const uint32_t k_peb = 0x10u + (rng() & 0x3Fu);
+            const uint32_t k_bd = 0x13u + (rng() & 0x3Fu);
+            const uint32_t k_ngf = 0x1Bu + (rng() & 0x7Fu);
+            const uint32_t k_tf = 0x07u + (rng() & 0x3Fu);
+            const uint32_t k_off = 0x05u + (rng() & 0x3Fu);
+            auto emit_nz_mask = [&](const x86::Gp& v32) {
+                const uint32_t m = rng() % 3u;
+                if (m == 0u) {
+                    a.neg(v32);
+                    a.sbb(v32, v32);
+                } else if (m == 1u) {
+                    a.test(v32, v32);
+                    a.setnz(v32.r8());
+                    a.movzx(v32, v32.r8());
+                    a.neg(v32);
+                } else {
+                    a.cmp(v32, 0);
+                    a.setne(v32.r8());
+                    a.movzx(v32, v32.r8());
+                    a.imul(v32, v32, -1);
+                }
+                a.xor_(acc32, v32);
+            };
+            auto load_peb = [&]() {
+                if (rng() & 1u) {
+                    asmjit::x86::Mem peb_mem = x86::qword_ptr(0x60);
+                    peb_mem.setSegment(x86::gs);
+                    a.mov(p_r, peb_mem);
+                } else {
+                    a.mov(t32, static_cast<int32_t>(0x60u + k_peb));
+                    a.sub(t32, static_cast<int32_t>(k_peb));
+                    asmjit::x86::Mem peb_mem = x86::qword_ptr(t_r);
+                    peb_mem.setSegment(x86::gs);
+                    a.mov(p_r, peb_mem);
+                }
+            };
+            array<int, 4> order = {0, 1, 2, 3};
+            shuffle(order.begin(), order.end(), rng);
+            for (int kind : order) {
+                if (kind == 0) {
+                    load_peb();
+                    a.mov(t32, static_cast<int32_t>(2u + k_bd));
+                    a.sub(t32, static_cast<int32_t>(k_bd));
+                    a.movzx(t32, x86::byte_ptr(p_r, t_r));
+                    emit_nz_mask(t32);
+                } else if (kind == 1) {
+                    load_peb();
+                    a.mov(t32, static_cast<int32_t>(0xBCu + k_ngf));
+                    a.sub(t32, static_cast<int32_t>(k_ngf));
+                    a.mov(t32, x86::dword_ptr(p_r, t_r));
+                    a.and_(t32, 0x70);
+                    emit_nz_mask(t32);
+                } else if (kind == 2) {
+                    a.mov(t32, static_cast<int32_t>(128u + k_off));
+                    a.sub(t32, static_cast<int32_t>(k_off));
+                    a.mov(t32, x86::dword_ptr(x86::r14, t_r));
+                    a.and_(t32, 0x100);
+                    emit_nz_mask(t32);
+                } else {
+                    a.pushfq();
+                    a.pop(t_r);
+                    if (rng() & 1u) {
+                        a.and_(t32, 0x100);
+                    } else {
+                        a.shr(t32, 8);
+                        a.and_(t32, 1);
+                    }
+                    emit_nz_mask(t32);
+                }
+            }
         };
 
         if (seal_bind) {
@@ -230,14 +278,36 @@ namespace ent8_vm {
             }
         };
 
+        const uint8_t vreg_rekey_rot = static_cast<uint8_t>(5u + (rng() % 25u));
+        const uint64_t vreg_rekey_mul = ((static_cast<uint64_t>(rng()) << 32) | static_cast<uint64_t>(rng())) | 1ULL;
+        const bool vreg_rekey_swap = (rng() & 1u) != 0u;
+        const bool vflags_alt = (rng() & 1u) != 0u;
         auto save_vflags = [&]() {
-            a.pushfq();
-            a.pop(x86::qword_ptr(x86::r14, 128));
+            if (!vflags_alt) {
+                a.pushfq();
+                a.pop(x86::qword_ptr(x86::r14, 128));
+            } else {
+                a.pushfq();
+                a.push(x86::rax);
+                a.mov(x86::rax, x86::qword_ptr(x86::rsp, 8));
+                a.mov(x86::qword_ptr(x86::r14, 128), x86::rax);
+                a.pop(x86::rax);
+                a.lea(x86::rsp, x86::ptr(x86::rsp, 8));
+            }
         };
 
         auto load_vflags = [&]() {
-            a.push(x86::qword_ptr(x86::r14, 128));
-            a.popfq();
+            if (!vflags_alt) {
+                a.push(x86::qword_ptr(x86::r14, 128));
+                a.popfq();
+            } else {
+                a.sub(x86::rsp, 8);
+                a.push(x86::rax);
+                a.mov(x86::rax, x86::qword_ptr(x86::r14, 128));
+                a.mov(x86::qword_ptr(x86::rsp, 8), x86::rax);
+                a.pop(x86::rax);
+                a.popfq();
+            }
         };
 
         auto verify_no_frame_alias = [&](const x86::Gp& addr_reg) {
@@ -252,13 +322,15 @@ namespace ent8_vm {
         };
 
         auto emit_vreg_rekey = [&]() {
-            a.mov(x86::rax, x86::qword_ptr(x86::r14, 144));
-            a.rol(x86::rax, 13);
-            a.mov(x86::rdx, (int64_t)0xBF58476D1CE4E5B9ULL);
-            a.imul(x86::rax, x86::rdx);
-            a.mov(x86::edx, x86::r13d);
-            a.xor_(x86::rax, x86::rdx);
-            a.mov(x86::qword_ptr(x86::r14, 144), x86::rax);
+            const x86::Gp vr_a = vreg_rekey_swap ? x86::rdx : x86::rax;
+            const x86::Gp vr_b = vreg_rekey_swap ? x86::rax : x86::rdx;
+            a.mov(vr_a, x86::qword_ptr(x86::r14, 144));
+            a.rol(vr_a, vreg_rekey_rot);
+            a.mov(vr_b, static_cast<int64_t>(vreg_rekey_mul));
+            a.imul(vr_a, vr_b);
+            a.mov(vr_b.r32(), x86::r13d);
+            a.xor_(vr_a, vr_b);
+            a.mov(x86::qword_ptr(x86::r14, 144), vr_a);
         };
 
         auto emit_vreg_toggle = [&]() {
@@ -301,12 +373,20 @@ namespace ent8_vm {
         a.bind(loop_lbl);
         if (anti_dbg) {
             // Branchlessly fold live RFLAGS.TF into rolling bytecode key on every dispatch step.
+            const x86::Gp tf_r = (rng() & 1u) ? x86::rdx : x86::rax;
+            const x86::Gp tf32 = tf_r.r32();
             a.pushfq();
-            a.pop(x86::rax);
-            a.and_(x86::eax, 0x100);
-            a.neg(x86::eax);
-            a.sbb(x86::eax, x86::eax);
-            a.xor_(x86::r13d, x86::eax);
+            a.pop(tf_r);
+            if (rng() & 1u) {
+                a.and_(tf32, 0x100);
+                a.neg(tf32);
+                a.sbb(tf32, tf32);
+            } else {
+                a.shr(tf32, 8);
+                a.and_(tf32, 1);
+                a.imul(tf32, tf32, -1);
+            }
+            a.xor_(x86::r13d, tf32);
         }
         emit_vreg_rekey();
         emit_vreg_toggle();

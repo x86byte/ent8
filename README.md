@@ -1,5 +1,7 @@
 # ent8: Windows PE Obfuscation, Deobfuscation, and Devirtualizing
 
+![ent8: Before vs. After (hello.exe)](doc/assets/article/hello_before_after.webp)
+
 **ent8** is a **Bin2Bin** **Obfuscator** for compiled Windows PE64 / PE32 binaries (`.exe`, `.dll`, `.sys`, x64 and x86) built with C, C++, or Rust. It covers layered **Obfuscation**, **Deobfuscation**, **Devirtualization**, LLVM IR **Lifting**, **Recovering**, Z3 SMT equivalence, OEP VM execution, Control-Flow Flattening, Mixed Boolean-Arithmetic (MBA), and LLVM optimization passes (`mem2reg`, `InstCombine`, `SCCP`, `DeadStoreElimination`, `opt -O3`). It operates directly on compiled binaries with no source code, SDK, or compiler plugins required, preserving Windows `.pdata` unwinding, relocations, and runtime behavior. A CLI and Qt6 desktop GUI ship for Windows (`ent8_gui.exe`) and Linux (unified `ent8` binary).
 
 ## Protections and Source-Truth Reference

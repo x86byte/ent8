@@ -684,7 +684,6 @@ class Ent8Engine {
     bool index_reloc_refs();
     void assign_vmoffsets(PIMAGE_SECTION_HEADER sec);
     bool widen_short_branches(CodeUnit* fn);
-    bool fixup_all_branches();
     bool patch_vmcode(PIMAGE_SECTION_HEADER sec);
     void emit_trampolines(PIMAGE_SECTION_HEADER sec);
     void emit_textx_pdata(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_pdata);

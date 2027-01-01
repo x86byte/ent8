@@ -321,10 +321,16 @@ bool Ent8Engine::mba_mutate_add(vector<CodeUnit>::iterator& func, vector<CodeIns
     const FuncAnalysis* fa = get_active_fa(func->unit_id);
     const bool fast_loop = (config_.profile != ProtectionProfile::Max) && fa && ins->block_id >= 0 &&
                            (size_t)ins->block_id < fa->blocks.size() && fa->blocks[ins->block_id].loop_depth > 0;
-    auto& ch = acquire_code_holder();
-    x86::Assembler a(&ch);
     static const uint32_t kFastAdd[4] = {0u, 1u, 2u, 4u};
     const uint32_t variant = fast_loop ? kFastAdd[mba_rng() % 4u] : (mba_rng() % 6u);
+    x86::Gp u64;
+    if (variant == 4u) {
+        u64 = pick_scratch_gp64(x, y, t64);
+        if (!u64.isValid())
+            return false;
+    }
+    auto& ch = acquire_code_holder();
+    x86::Assembler a(&ch);
     a.push(t64);
     if (variant == 0u) {
         a.mov(t, x);
@@ -355,15 +361,19 @@ bool Ent8Engine::mba_mutate_add(vector<CodeUnit>::iterator& func, vector<CodeIns
         emit_affine_wrap(a, x, t, is64);
     } else if (variant == 4u) {
         // Nested complement identity: x + y = (x ^ ~y) - 2*(~x & ~y) - 1
+        // A 32-bit NOT on y would discard its upper half.
+        x86::Gp u = as_width(u64, is64);
+        a.push(u64);
+        a.mov(u, y);
+        a.not_(u);
         a.mov(t, x);
         a.not_(t);
-        a.not_(y);
-        a.and_(t, y);
-        a.xor_(x, y);
-        a.not_(y);
+        a.and_(t, u);
+        a.xor_(x, u);
         a.shl(t, 1);
         a.sub(x, t);
         a.sub(x, 1);
+        a.pop(u64);
     } else {
         // Unique 2-stage SPN-wrapped MBA ADD: SPN((x | y) + (x & y))
         a.mov(t, x);

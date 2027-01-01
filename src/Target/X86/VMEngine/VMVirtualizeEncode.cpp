@@ -1347,7 +1347,8 @@ namespace ent8_vm {
                          uint64_t img_buf_base, uint64_t img_buf_size, bool allow_rip_lea,
                          const vector<pair<uint32_t, uint32_t>>* lazy_str_spans,
                          const vector<pair<uint32_t, uint32_t>>* nonexec_ranges) {
-        for (size_t idx = lo; idx < hi && s.plain_bc.size() < 440;) {
+        size_t idx = lo;
+        for (; idx < hi && s.plain_bc.size() < 440;) {
             if ((rng() % 4u) == 0u && s.plain_bc.size() < 420u) {
                 const uint8_t skip_n = (uint8_t)(2u + (rng() % 4u));
                 s.plain_bc.push_back(s.op_map[VM_SKIP_FWD]);
@@ -1386,7 +1387,7 @@ namespace ent8_vm {
                 s.plain_bc.push_back((uint8_t)(rng() & 0xFFu));
             }
         }
-        return true;
+        return idx == hi;
     }
 
     void finalize_vm_site(VmSite& s, Ent8FastRng& rng) {

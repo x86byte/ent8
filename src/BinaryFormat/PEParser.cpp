@@ -73,8 +73,13 @@ PeFile::PeFile(const string& path) : path_(path) {
     const bool is_i386 = (fh_raw->Machine == IMAGE_FILE_MACHINE_I386);
     if (!is_amd64 && !is_i386)
         throw runtime_error("PeFile: only AMD64 (x64) and I386 (x86) binaries are supported");
+    if (fh_raw->NumberOfSections == 0)
+        throw runtime_error("PeFile: image has no sections");
 
     const size_t min_nt_sz = is_amd64 ? sizeof(IMAGE_NT_HEADERS64) : sizeof(IMAGE_NT_HEADERS32);
+    const size_t min_opt_sz = is_amd64 ? sizeof(IMAGE_OPTIONAL_HEADER64) : sizeof(IMAGE_OPTIONAL_HEADER32);
+    if (fh_raw->SizeOfOptionalHeader < min_opt_sz)
+        throw runtime_error("PeFile: optional header too small");
     if ((size_t)dos_raw->e_lfanew + min_nt_sz > raw_.size())
         throw runtime_error("PeFile: NT headers out of bounds");
 
@@ -84,7 +89,8 @@ PeFile::PeFile(const string& path) : path_(path) {
         throw runtime_error("PeFile: optional header out of bounds");
     const size_t sec_table_off = opt_hdr_end;
     const size_t sec_table_bytes = (size_t)fh_raw->NumberOfSections * sizeof(IMAGE_SECTION_HEADER);
-    if (sec_table_off + sec_table_bytes > raw_.size() || sec_table_off + sec_table_bytes < sec_table_off)
+    const size_t sec_table_end = sec_table_off + sec_table_bytes;
+    if (sec_table_end > raw_.size() || sec_table_end < sec_table_off)
         throw runtime_error("PeFile: section table out of bounds");
 
     uint32_t image_size = 0;
@@ -115,24 +121,24 @@ PeFile::PeFile(const string& path) : path_(path) {
     }
 
     constexpr uint32_t kMaxInputImageSize = 512u * 1024u * 1024u;
+    if (n_data_dirs > IMAGE_NUMBEROF_DIRECTORY_ENTRIES)
+        throw runtime_error("PeFile: too many data directories");
     if (image_size == 0 || image_size > kMaxInputImageSize)
         throw runtime_error("PeFile: invalid or oversized SizeOfImage");
+    if (hdr_bytes < sec_table_end || hdr_bytes > raw_.size() || hdr_bytes > image_size)
+        throw runtime_error("PeFile: SizeOfHeaders does not cover PE headers");
     buf_.assign(image_size, 0);
-    if (hdr_bytes > raw_.size())
-        hdr_bytes = (uint32_t)raw_.size();
-    if (hdr_bytes > image_size)
-        hdr_bytes = image_size;
     memcpy(buf_.data(), raw_.data(), hdr_bytes);
     for (int i = 0; i < fh_raw->NumberOfSections; ++i) {
         auto& s = first_sec[i];
-        if (s.SizeOfRawData == 0 || s.PointerToRawData == 0)
+        if ((s.Misc.VirtualSize != 0 || s.SizeOfRawData != 0) && s.VirtualAddress < hdr_bytes)
+            throw runtime_error("PeFile: section overlaps PE headers");
+        if (s.SizeOfRawData == 0)
             continue;
         const uint64_t raw_end = (uint64_t)s.PointerToRawData + (uint64_t)s.SizeOfRawData;
         const uint64_t va_end = (uint64_t)s.VirtualAddress + (uint64_t)s.SizeOfRawData;
-        if (raw_end > raw_.size() || va_end > image_size)
-            continue;
-        if (s.VirtualAddress > image_size)
-            continue;
+        if (s.PointerToRawData == 0 || raw_end > raw_.size() || va_end > image_size)
+            throw runtime_error("PeFile: section data out of bounds");
         memcpy(buf_.data() + s.VirtualAddress, raw_.data() + s.PointerToRawData, s.SizeOfRawData);
     }
 

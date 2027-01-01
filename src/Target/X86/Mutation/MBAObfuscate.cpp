@@ -361,7 +361,7 @@ bool Ent8Engine::mba_mutate_add(vector<CodeUnit>::iterator& func, vector<CodeIns
         emit_affine_wrap(a, x, t, is64);
     } else if (variant == 4u) {
         // Nested complement identity: x + y = (x ^ ~y) - 2*(~x & ~y) - 1
-        // A 32-bit NOT on y would discard its upper half.
+        // a 32-bit not on y would discard its upper half.
         x86::Gp u = as_width(u64, is64);
         a.push(u64);
         a.mov(u, y);

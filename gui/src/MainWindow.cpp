@@ -715,7 +715,7 @@ QString MainWindow::defaultEnginePath() const {
 QString MainWindow::resolveOutputPath() const {
     const QString explicitOut = outputEdit_->text().trimmed();
     if (!explicitOut.isEmpty())
-        return explicitOut;
+        return QDir::current().absoluteFilePath(explicitOut);
     QFileInfo fi(report_.filePath);
     return fi.absolutePath() + "/" + fi.completeBaseName() + ".ent8." + fi.suffix();
 }
@@ -832,7 +832,7 @@ void MainWindow::browseEngine() {
 }
 
 void MainWindow::loadBinary(const QString& path) {
-    const PeReport rep = inspectPeFile(path);
+    const PeReport rep = inspectPeFile(QDir::current().absoluteFilePath(path));
     if (!rep.valid) {
         QMessageBox::warning(this, "ent8", "Could not parse PE file:\n" + rep.error);
         return;
@@ -1171,15 +1171,17 @@ void MainWindow::startProtection() {
     if (!report_.valid || report_.alreadyProtected || report_.isDotNet)
         return;
     const QString engine = engineEdit_->text().trimmed();
+    const QString enginePath = QFileInfo::exists(engine) ? QDir::current().absoluteFilePath(engine) : engine;
+    const QString inputPath = QDir::current().absoluteFilePath(report_.filePath);
 #ifdef _WIN32
-    const bool engineMissing = engine.isEmpty() || (engine != "ent8.exe" && !QFileInfo::exists(engine));
+    const bool engineMissing = engine.isEmpty() || (engine != "ent8.exe" && !QFileInfo::exists(enginePath));
     if (engineMissing) {
         QMessageBox::warning(this, "ent8", "Locate ent8.exe in Options before protecting.");
         navList_->setCurrentRow(2);
         return;
     }
 #else
-    const bool engineMissing = engine.isEmpty() || (engine != "ent8" && !QFileInfo::exists(engine));
+    const bool engineMissing = engine.isEmpty() || (engine != "ent8" && !QFileInfo::exists(enginePath));
     if (engineMissing) {
         QMessageBox::warning(this, "ent8", "Locate ent8 in Options before protecting.");
         navList_->setCurrentRow(2);
@@ -1188,7 +1190,7 @@ void MainWindow::startProtection() {
 #endif
 
     const QString outPath = resolveOutputPath();
-    if (QFileInfo(outPath).canonicalFilePath().compare(QFileInfo(report_.filePath).canonicalFilePath(),
+    if (QFileInfo(outPath).canonicalFilePath().compare(QFileInfo(inputPath).canonicalFilePath(),
                                                        Qt::CaseInsensitive) == 0 &&
         !QFileInfo(outPath).canonicalFilePath().isEmpty()) {
         QMessageBox::warning(this, "ent8", "Output path must differ from input path.");
@@ -1208,21 +1210,21 @@ void MainWindow::startProtection() {
         if (!t.isEmpty())
             args << "--exclude-fn" << t;
     }
-    args << report_.filePath;
+    args << inputPath;
 
     dockLog_->clear();
     fullLog_->clear();
     partialLine_.clear();
     cancelRequested_ = false;
     lastProtectedPath_ = outPath;
-    appendLog("Executing: " + engine + " " + args.join(' '));
+    appendLog("Executing: " + enginePath + " " + args.join(' '));
     statusState_->setText("Protecting...");
     runTimer_.start();
     runTickTimer_->start();
     setRunning(true);
-    openProtectDialog(QFileInfo(report_.filePath).fileName(), outPath);
-    proc_->setWorkingDirectory(QFileInfo(report_.filePath).absolutePath());
-    proc_->start(engine, args);
+    openProtectDialog(QFileInfo(inputPath).fileName(), outPath);
+    proc_->setWorkingDirectory(QFileInfo(inputPath).absolutePath());
+    proc_->start(enginePath, args);
 }
 
 void MainWindow::cancelProtection() {

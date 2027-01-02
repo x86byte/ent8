@@ -1085,6 +1085,13 @@ vector<PdbReader::FuncInfo> PdbReader::enumerate_functions() {
     vector<FuncInfo> functions;
 
     try {
+#ifdef _WIN32
+        const size_t pdb_size = file_size;
+#else
+        const size_t pdb_size = pdb_bytes.size();
+#endif
+        if (PDB::ValidateFile(mapped_data, pdb_size) != PDB::ErrorCode::Success)
+            throw runtime_error("Invalid PDB file: " + pdb_path);
         const PDB::RawFile rawPdbFile(mapped_data);
         const PDB::DBIStream dbiStream = PDB::CreateDBIStream(rawPdbFile);
         const PDB::ImageSectionStream imageSectionStream = dbiStream.CreateImageSectionStream(rawPdbFile);

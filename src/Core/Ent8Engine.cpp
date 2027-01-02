@@ -22,6 +22,7 @@
 #include <set>
 #include <chrono>
 #include <algorithm>
+#include <limits>
 #include <random>
 #include <string>
 #ifdef _WIN32
@@ -252,6 +253,36 @@ void Ent8Engine::register_function_table(vector<PdbReader::FuncInfo> syms) {
     const uint32_t rd_end = (sec_rdata && sec_rdata->VirtualAddress < buf_sz)
                                 ? (uint32_t)min<uint64_t>(buf_sz, (uint64_t)rd_start + rd_span)
                                 : 0u;
+    vector<uint32_t> text_base_relocs;
+    if (opt->NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_BASERELOC) {
+        const auto& dir = opt->DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+        if (dir.VirtualAddress && dir.Size) {
+            if ((uint64_t)dir.VirtualAddress + dir.Size > buf_sz)
+                throw runtime_error("base relocation directory outside image buffer");
+            uint32_t pos = 0;
+            while (pos + sizeof(IMAGE_BASE_RELOCATION) <= dir.Size) {
+                const auto* blk = reinterpret_cast<const IMAGE_BASE_RELOCATION*>(buf + dir.VirtualAddress + pos);
+                if (blk->SizeOfBlock < sizeof(IMAGE_BASE_RELOCATION) || blk->SizeOfBlock > dir.Size - pos ||
+                    (blk->SizeOfBlock & 1u) != 0u)
+                    break;
+                const uint32_t count = (blk->SizeOfBlock - sizeof(IMAGE_BASE_RELOCATION)) / sizeof(uint16_t);
+                const auto* entries = reinterpret_cast<const uint16_t*>(blk + 1);
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint16_t entry = entries[i];
+                    if ((entry >> 12) == IMAGE_REL_BASED_ABSOLUTE)
+                        continue;
+                    const uint64_t rva = (uint64_t)blk->VirtualAddress + (entry & 0x0FFFu);
+                    if (rva >= sec->VirtualAddress && rva < sec_va_end)
+                        text_base_relocs.push_back((uint32_t)rva);
+                }
+                pos += blk->SizeOfBlock;
+            }
+            if (any_of(buf + dir.VirtualAddress + pos, buf + dir.VirtualAddress + dir.Size,
+                       [](uint8_t byte) { return byte != 0; }))
+                throw runtime_error("invalid base relocation block");
+        }
+    }
+    sort(text_base_relocs.begin(), text_base_relocs.end());
 
     auto is_printable_ascii = [](uint8_t c) -> bool {
         return (c >= 0x20 && c <= 0x7E) || c == '\n' || c == '\r' || c == '\t';
@@ -281,6 +312,12 @@ void Ent8Engine::register_function_table(vector<PdbReader::FuncInfo> syms) {
         }
         fn.first_runtime_va = tmp.front().orig_va;
         fn.first_inst_id = tmp.front().op_id;
+        const uint32_t fn_rva = sec->VirtualAddress + fn.offset;
+        const auto reloc = lower_bound(text_base_relocs.begin(), text_base_relocs.end(),
+                                       fn_rva >= 7u ? fn_rva - 7u : 0u);
+        // absolute operands need loader relocations at their original rva.
+        if (reloc != text_base_relocs.end() && (uint64_t)*reloc < (uint64_t)fn_rva + fn.size)
+            fn.set_pass(CodeUnit::kSkipUnsafe, true);
         const auto last_m = tmp.back().decoded->info.mnemonic;
         fn.ends_terminating = last_m == ZYDIS_MNEMONIC_RET || last_m == ZYDIS_MNEMONIC_JMP ||
                               last_m == ZYDIS_MNEMONIC_IRET || last_m == ZYDIS_MNEMONIC_UD2 ||
@@ -455,7 +492,11 @@ void Ent8Engine::register_function_table(vector<PdbReader::FuncInfo> syms) {
             va_table.push_back({(uint32_t)(ins.orig_va - fb), fn.unit_id, ins.op_id,
                                 ins.is_first_instruction ? (uint8_t)1u : (uint8_t)0u});
 
-            if (ins.decoded->info.mnemonic == ZYDIS_MNEMONIC_JMP && ins.decoded->info.operand_count_visible >= 1) {
+            const auto mnemonic = ins.decoded->info.mnemonic;
+            if (mnemonic == ZYDIS_MNEMONIC_LOOP || mnemonic == ZYDIS_MNEMONIC_LOOPE ||
+                mnemonic == ZYDIS_MNEMONIC_LOOPNE)
+                fn.set_pass(CodeUnit::kSkipUnsafe, true);
+            if (mnemonic == ZYDIS_MNEMONIC_JMP && ins.decoded->info.operand_count_visible >= 1) {
                 const auto& op0 = ins.decoded->operands[0];
                 if (op0.type == ZYDIS_OPERAND_TYPE_REGISTER ||
                     (op0.type == ZYDIS_OPERAND_TYPE_MEMORY && op0.mem.base != ZYDIS_REGISTER_RIP)) {
@@ -1341,10 +1382,6 @@ bool Ent8Engine::widen_short_branches(CodeUnit* fn) {
     return true;
 }
 
-bool Ent8Engine::fixup_all_branches() {
-    return true;
-}
-
 bool Ent8Engine::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
     assign_vmoffsets(sec);
     sort(cross_target_offs.begin(), cross_target_offs.end(),
@@ -1354,12 +1391,18 @@ bool Ent8Engine::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
     auto write_disp_mem = [](uint8_t* ptr, uint32_t width, int64_t disp) -> bool {
         switch (width) {
         case 8:
+            if (disp < numeric_limits<int8_t>::min() || disp > numeric_limits<int8_t>::max())
+                return false;
             *(int8_t*)ptr = (int8_t)disp;
             return true;
         case 16:
+            if (disp < numeric_limits<int16_t>::min() || disp > numeric_limits<int16_t>::max())
+                return false;
             *(int16_t*)ptr = (int16_t)disp;
             return true;
         case 32:
+            if (disp < numeric_limits<int32_t>::min() || disp > numeric_limits<int32_t>::max())
+                return false;
             *(int32_t*)ptr = (int32_t)disp;
             return true;
         default:
@@ -1472,7 +1515,11 @@ bool Ent8Engine::patch_vmcode(PIMAGE_SECTION_HEADER sec) {
                 new_disp = (int64_t)(cr.addr - ins_va - cr.len);
             }
 
-            write_disp_mem(disp_ptr, cr.rel_size, new_disp);
+            if (!write_disp_mem(disp_ptr, cr.rel_size, new_disp)) {
+                println(MSG_PATCH_VM "fn '%s': displacement %lld does not fit %u bits", fn.name.c_str(),
+                        (long long)new_disp, cr.rel_size);
+                return false;
+            }
         }
 
         vector<uint8_t>().swap(fn.compacted_code);
@@ -2732,9 +2779,6 @@ void Ent8Engine::run(PIMAGE_SECTION_HEADER sec_code, PIMAGE_SECTION_HEADER sec_k
     dbg_log(MSG_EP_FOCUS "ep_rva=0x%08X in_text=%d func_found=%d\n", original_ep_rva, ep_in_text ? 1 : 0,
             ep_function_found ? 1 : 0);
     dbg_log("[dbg] shuffle_basic_blocks: %d functions shuffled\n", total_stats.shuffle);
-
-    if (!fixup_all_branches())
-        throw runtime_error("couldn't convert relative jmps");
 
     dbg_log("[dbg] patch_vmcode: starting...\n");
     if (!patch_vmcode(sec_code))

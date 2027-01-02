@@ -472,12 +472,6 @@ QStringList verifyProtectedPe(const QString& path) {
     if (rep.is64 && rep.sections.size() >= 3) {
         const auto* stub = &rep.sections[rep.sections.size() - 2];
         const auto* textx = &rep.sections[rep.sections.size() - 1];
-        for (const auto& s : rep.sections) {
-            if (s.name == ".ent81")
-                stub = &s;
-            else if (s.name == ".ent82")
-                textx = &s;
-        }
         if (stub && textx) {
             const QByteArray sb = data.mid(static_cast<int>(stub->rawOffset), min<int>(12288, stub->rawSize));
             const QByteArray tb =

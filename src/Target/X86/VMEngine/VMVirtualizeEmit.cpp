@@ -1947,6 +1947,7 @@ namespace ent8_vm {
             a.mov(x86::r15, x86::qword_ptr(x86::r14, x86::rdx, 3));
             next_byte();
             a.movzx(x86::edx, x86::al);
+            a.mov(x86::qword_ptr(x86::r14, x86::rcx, 3), x86::r15);
             a.mov(x86::rax, x86::qword_ptr(x86::r14, x86::rdx, 3));
             a.sub(x86::r15, x86::rax);
             save_vflags();

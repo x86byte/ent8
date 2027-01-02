@@ -1190,8 +1190,8 @@ void MainWindow::startProtection() {
 #endif
 
     const QString outPath = resolveOutputPath();
-    if (QFileInfo(outPath).canonicalFilePath().compare(QFileInfo(inputPath).canonicalFilePath(),
-                                                       Qt::CaseInsensitive) == 0 &&
+    if (QFileInfo(outPath).canonicalFilePath().compare(QFileInfo(inputPath).canonicalFilePath(), Qt::CaseInsensitive) ==
+            0 &&
         !QFileInfo(outPath).canonicalFilePath().isEmpty()) {
         QMessageBox::warning(this, "ent8", "Output path must differ from input path.");
         return;

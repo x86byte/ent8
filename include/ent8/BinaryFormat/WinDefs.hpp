@@ -551,6 +551,11 @@ static inline long long _InterlockedIncrement64(volatile long long* dst) {
     return __atomic_add_fetch(dst, 1, __ATOMIC_SEQ_CST);
 }
 
+static inline long long _InterlockedCompareExchange64(volatile long long* dst, long long exch, long long cmp) {
+    __atomic_compare_exchange_n(dst, &cmp, exch, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return cmp;
+}
+
 #ifndef _stricmp
 #include <strings.h>
 #define _stricmp strcasecmp

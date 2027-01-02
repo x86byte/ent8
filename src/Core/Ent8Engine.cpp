@@ -313,8 +313,8 @@ void Ent8Engine::register_function_table(vector<PdbReader::FuncInfo> syms) {
         fn.first_runtime_va = tmp.front().orig_va;
         fn.first_inst_id = tmp.front().op_id;
         const uint32_t fn_rva = sec->VirtualAddress + fn.offset;
-        const auto reloc = lower_bound(text_base_relocs.begin(), text_base_relocs.end(),
-                                       fn_rva >= 7u ? fn_rva - 7u : 0u);
+        const auto reloc =
+            lower_bound(text_base_relocs.begin(), text_base_relocs.end(), fn_rva >= 7u ? fn_rva - 7u : 0u);
         // absolute operands need loader relocations at their original rva.
         if (reloc != text_base_relocs.end() && (uint64_t)*reloc < (uint64_t)fn_rva + fn.size)
             fn.set_pass(CodeUnit::kSkipUnsafe, true);
